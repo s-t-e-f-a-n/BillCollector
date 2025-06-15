@@ -1,0 +1,106 @@
+$schema: /home/stefan/projects/BillCollector/apps/recipes_playwright/recipe-pw-schema.yaml
+services:
+- serviceName: datev
+  description: ''
+  steps:
+  - step: 1
+    description: ''
+    methods:
+    - method: goto
+      arguments:
+      - url: "https://apps.datev.de/ano/"
+  - step: 2
+    description: ''
+    methods:
+    - method: get_by_role
+      arguments:
+      - role: "main"
+    - method: get_by_role
+      arguments:
+      - role: "button"
+      - name: "Login"
+    - method: click
+  - step: 3
+    description: ''
+    methods:
+    - method: locator
+      arguments:
+      - selector: "[data-test-id=\"totp-login-button\"]"
+    - method: click
+  - step: 4
+    description: ''
+    methods:
+    - method: get_by_label
+      arguments:
+      - text: "E-mail address"
+    - method: click
+  - step: 5
+    description: ''
+    methods:
+    - method: get_by_label
+      arguments:
+      - text: "E-mail address"
+    - method: fill
+      arguments:
+      - value: "{{USERNAME}}"
+  - step: 6
+    description: ''
+    methods:
+    - method: get_by_label
+      arguments:
+      - text: "Password"
+      - exact: true
+    - method: click
+  - step: 7
+    description: ''
+    methods:
+    - method: get_by_label
+      arguments:
+      - text: "Password"
+      - exact: true
+    - method: fill
+      arguments:
+      - value: "{{PASSWORD}}"
+  - step: 8
+    description: ''
+    methods:
+    - method: get_by_role
+      arguments:
+      - role: "button"
+      - name: "Login"
+    - method: click
+  - step: 9
+    description: ''
+    methods:
+    - method: get_by_label
+      arguments:
+      - text: "6-digit code from"
+    - method: fill
+      arguments:
+      - value: "{{OTP}}"
+  - step: 10
+    description: ''
+    methods:
+    - method: get_by_role
+      arguments:
+      - role: "button"
+      - name: "Check and log in"
+    - method: click
+  - step: 11
+    description: ''
+    methods:
+    - method: expect_download
+    steps:
+    - step: 12
+      description: ''
+      methods:
+      - method: get_by_role
+        arguments:
+        - role: "link"
+        - name: "Brutto-Netto-Abrechnung"
+      - method: first
+      - method: click
+  - step: 13
+    description: ''
+    methods:
+    - method: close

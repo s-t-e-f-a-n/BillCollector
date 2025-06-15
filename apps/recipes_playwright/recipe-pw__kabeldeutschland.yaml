@@ -1,0 +1,82 @@
+$schema: /home/stefan/projects/BillCollector/apps/recipes_playwright/recipe-pw-schema.yaml
+services:
+- serviceName: kabeldeutschland
+  description: ''
+  steps:
+  - step: 1
+    description: ''
+    methods:
+    - method: goto
+      arguments:
+      - url: "https://www.vodafone.de/meinvodafone/account/login"
+  - step: 2
+    description: ''
+    methods:
+    - method: get_by_role
+      arguments:
+      - role: "button"
+      - name: "Alle ablehnen"
+    - method: click
+  - step: 3
+    description: ''
+    methods:
+    - method: locator
+      arguments:
+      - selector: "#loginCredintialsId input[type=\"text\"]"
+    - method: click
+  - step: 4
+    description: ''
+    methods:
+    - method: locator
+      arguments:
+      - selector: "#loginCredintialsId input[type=\"text\"]"
+    - method: fill
+      arguments:
+      - value: "{{USERNAME}}"
+  - step: 5
+    description: ''
+    methods:
+    - method: locator
+      arguments:
+      - selector: "#loginCredintialsId input[type=\"password\"]"
+    - method: click
+  - step: 6
+    description: ''
+    methods:
+    - method: locator
+      arguments:
+      - selector: "#loginCredintialsId input[type=\"password\"]"
+    - method: fill
+      arguments:
+      - value: "{{PASSWORD}}"
+  - step: 7
+    description: ''
+    methods:
+    - method: get_by_role
+      arguments:
+      - role: "button"
+      - name: "Login"
+    - method: click
+  - step: 8
+    description: ''
+    methods:
+    - method: get_by_text
+      arguments:
+      - text: "Weiter ohne Einwilligung"
+    - method: click
+  - step: 9
+    description: ''
+    methods:
+    - method: expect_download
+    steps:
+    - step: 10
+      description: ''
+      methods:
+      - method: get_by_text
+        arguments:
+        - text: "€Aktuelle"
+      - method: click
+  - step: 11
+    description: ''
+    methods:
+    - method: close

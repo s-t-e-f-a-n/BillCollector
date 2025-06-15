@@ -1,0 +1,109 @@
+$schema: /home/stefan/projects/BillCollector/apps/recipes_playwright/recipe-pw-schema.yaml
+services:
+- serviceName: nuernberger
+  description: ''
+  steps:
+  - step: 1
+    description: ''
+    methods:
+    - method: goto
+      arguments:
+      - url: "https://meine.nuernberger.de/kunde/pages/startseite.html"
+  - step: 2
+    description: ''
+    methods:
+    - method: get_by_placeholder
+      arguments:
+      - text: "z. B. meinBenutzername"
+    - method: click
+  - step: 3
+    description: ''
+    methods:
+    - method: get_by_placeholder
+      arguments:
+      - text: "z. B. meinBenutzername"
+    - method: fill
+      arguments:
+      - value: "{{USERNAME}}"
+  - step: 4
+    description: ''
+    methods:
+    - method: get_by_placeholder
+      arguments:
+      - text: "Passwort"
+    - method: click
+  - step: 5
+    description: ''
+    methods:
+    - method: get_by_placeholder
+      arguments:
+      - text: "Passwort"
+    - method: fill
+      arguments:
+      - value: "{{PASSWORD}}"
+  - step: 6
+    description: ''
+    methods:
+    - method: get_by_role
+      arguments:
+      - role: "button"
+      - name: "Anmelden"
+    - method: click
+  - step: 7
+    description: ''
+    methods:
+    - method: get_by_role
+      arguments:
+      - role: "link"
+      - name: "Postfach "
+    - method: click
+  - step: 8
+    description: ''
+    methods:
+    - method: get_by_role
+      arguments:
+      - role: "cell"
+      - name: "Leistungsabrechnung"
+      - exact: true
+    - method: first
+    - method: click
+  - step: 9
+    description: ''
+    methods:
+    - method: expect_download
+    steps:
+    - step: 10
+      description: ''
+      methods:
+      - method: get_by_text
+        arguments:
+        - text: "Leistungsabrechnung_"
+      - method: first
+      - method: click
+  - step: 11
+    description: ''
+    methods:
+    - method: get_by_role
+      arguments:
+      - role: "cell"
+      - name: "Vertragsinformation"
+      - exact: true
+    - method: first
+    - method: click
+  - step: 12
+    description: ''
+    methods:
+    - method: expect_download
+    steps:
+    - step: 13
+      description: ''
+      methods:
+      - method: get_by_text
+        arguments:
+        - text: "Vertragsinformation_"
+      - method: first
+      - method: click
+  - step: 14
+    description: ''
+    methods:
+    - method: close

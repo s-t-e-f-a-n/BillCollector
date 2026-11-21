@@ -1,8 +1,9 @@
 # UI Navigation, Icon Actions & Manual Pause
 
-> The file name predates the 2026-11-16 split: the dark-theme half moved to the
-> companion plan `.kilo/plans/completed/1794866943286-ui-dark-theme.md`
-> (delivered 2026-11-21, its D7 manual verification user-gated).
+ > The file name predates the 2026-11-16 split: the dark-theme half moved to the
+ > companion plan `.kilo/plans/completed/1794866943286-ui-dark-theme.md`
+ > (fully delivered 2026-11-21, D7 verified on the NAS dev deployment).
+ > This plan is complete and archived (N16 closed 2026-11-21).
 > Refined 2026-11-17: settings single-Save restructure (N9 rewritten, the
 > per-key Saves are gone), the table-column convention (N17),
 > run-review reachability (N4/N5 — the session page's ended view was the
@@ -647,7 +648,9 @@ green.
   Verified live on the NAS dev deployment after redeploy (2026-11-21): the
   `/recipes` index re-walk confirmed both link types work (service name →
   editor, evidence badge/date → run page).
-- N16 remaining (browser-side, on the deployment): re-check the row click on
-  `/tasks` and the dashboard, the settings all-or-nothing walk, the ntfy push
-  deep link (a manual pause already fires the push — no portal failure
-  needed), and the phone-on-LAN smoke.
+ - N16 complete (2026-11-21, user-verified on the dark-skin NAS dev
+   deployment, the combined walk of the closing drive): row click on `/tasks`
+   and the dashboard, the `/recipes` index details (both link types, evidence
+   badges, overlay badge, no-recipe-file row, polling), the settings
+   all-or-nothing walk, the ntfy push deep link, and the phone-on-LAN smoke
+   all passed. **All plan tasks delivered; the plan is closed.**

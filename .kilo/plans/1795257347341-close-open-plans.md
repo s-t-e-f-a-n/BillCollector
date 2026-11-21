@@ -121,10 +121,15 @@ Commit via the dev-commits skill (user confirms each item), push `origin/dev`.
    (promote `dev` → Gitea `main`, GitHub mirror, optional tag v0.7, optional
    NAS production deploy). The user decides; the drive continues either way.
 
-Status 2026-11-21: steps 1–2 done (nav plan Status updated + moved to
+Status 2026-11-21: steps 1–3 done (nav plan Status updated + moved to
 `completed/`; dark plan D7 marked verified; README active row dropped; the
-two completed-plan cross-references gained the `completed/` prefix); step 3
-is this doc commit; step 4 awaits the user's decision.
+two completed-plan cross-references gained the `completed/` prefix; doc
+commits `905f43f` + `6107ea7` pushed to `origin/dev`). Step 4, user
+decision 2026-11-21: **promote to `main` + GitHub mirror now, no release
+yet** — dev tip `6107ea7` ff-promoted to Gitea `main` (pushed), GitHub
+mirror synced (`8cacc59`, sanitized, no tag). Tag v0.7 + release notes +
+NAS production deploy stay deferred to a later release decision.
+**Phase 3 complete; the drive's UI half (Phases 1–3) is closed.**
 
 ## Phase 4 — Portal batch: doctor remainder + C7 (plans `1792819039884` +
 `1792861675256`)

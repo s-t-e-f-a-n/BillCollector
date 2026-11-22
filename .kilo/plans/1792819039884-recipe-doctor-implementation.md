@@ -288,6 +288,17 @@ current tree first. The options doc is archived to `completed/` (no
 remaining execution steps there); this plan stays Active until all seven
 are green.
 
+### Status (2026-11-21)
+
+**1und1 is out of scope (user decision 2026-11-21): the account no longer
+exists, so there are no credentials and the service cannot be tested.**
+The task is marked inactive — Task `enabled=0` — in both the local dev DB
+and the NAS deployment (verified 2026-11-21); the shipped built-in recipe
+file stays. The remaining batch is **freenet_mobilfunk and
+kabeldeutschland**; the green target for closing this plan is the six
+active services (buhl, datev, nuernberger, winsim, freenet_mobilfunk,
+kabeldeutschland).
+
 ### Per-service checklist (order: cheap wins first)
 
 1. **nuernberger** — re-target (not an overlay case).
@@ -313,10 +324,11 @@ are green.
    (cookie consent) `graceful: true` so the run survives when the
     banner is absent (buhl precedent). Next stale step unknown (e.g.
     step 10 `test_id "invoice-link"` in the Control-Center) — iterate.
-    — IN PROGRESS (2026-10-25): the two expected fixes are applied
-    in the working tree, but runs 22–25 still pause
-    `step_failed`; the next doctor iteration is pending (re-capture a
-    fresh pause first).
+     — INACTIVE (user decision 2026-11-21): the 1und1 account no longer
+     exists, so the service cannot be tested; the task is disabled
+     (`enabled=0`) in the local dev DB and the NAS deployment. Excluded
+     from the green target (see Status 2026-11-21). The in-progress
+     state above (fixes applied, runs 22–25 paused) is superseded.
 3. **winsim** — drop a hidden-dialog step, then re-target.
    Forensics: step 8's link "Dialog Schließen" has rect 0×0 in the
    pause snapshot (the dialog is no longer shown) → the click times
@@ -368,7 +380,7 @@ Task run completes, PDF downloaded (verify via the Downloads page /
 consumer folder), recipe change landed through the validation gate
 with the reviewed diff.
 
-### Wrap-up (after all seven are green)
+### Wrap-up (after all six active services are green; 1und1 inactive)
 
 1. Commit the recipe fixes + the doctor prompt enhancement
    (dev-commits, user confirms).

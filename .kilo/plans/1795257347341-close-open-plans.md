@@ -147,12 +147,19 @@ Per-provider access window = doctor iteration (if the service still needs
 one) **+** the C7 protected-login conversion in the same live session (the
 issue-27 plan locks this reuse). Order — cheap wins first:
 
-1. **1und1** — re-capture a fresh pause (fix `c29d978` was never re-run;
+1. **1und1** — ~~re-capture a fresh pause (fix `c29d978` was never re-run;
    runs 22–25 stale) → doctor iteration(s) → green (PDF in Downloads).
    Then convert the recipe to the phased `login` method (`doc/SAFE_LOGIN.md`)
    with a valid final-session proof; preserve session/optional-TOTP/timeout
    behavior; real-provider validation; synthetic tests for no-resubmit and
-   persistent-budget behavior.
+   persistent-budget behavior.~~
+   **Dropped 2026-11-21 (user decision): 1und1 is inactive — there are no
+   credentials / user account at the service any more, so it cannot be
+   tested. Marked disabled (Task `enabled=0`) in both the local dev DB and
+   the NAS deployment (verified 2026-11-21); the shipped built-in recipe
+   stays. It is excluded from the batch's green target: the batch closes
+   with the six remaining active services green + converted, 1und1
+   documented as inactive.**
 2. **freenet_mobilfunk** — overlay/consent case: re-enable the commented-out
    consent step as `graceful: true`, iterate; noVNC inspection fallback for
    the iframe banner; watch step 4's frozen Keycloak `state` (re-record the
@@ -182,7 +189,8 @@ distinguishes protected (`login` method) vs. legacy login recipes.
 
 ## Phase 5 — Close the doctor + issue-27 plans
 
-1. All 7 services green + converted:
+1. All six active services green + converted (1und1 inactive per the
+   2026-11-21 user decision — excluded, not green):
    - doctor plan wrap-up: commit any remaining recipe fixes (dev-commits),
      update Status, move to `completed/`.
    - issue-27 plan: update C7 Status (date, commits), Status → all

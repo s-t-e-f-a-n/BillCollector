@@ -61,6 +61,10 @@ services:
       # The daemon binds 127.0.0.1 by default; inside the container the UI
       # must be reachable from the LAN (this wins over apps/.env).
       BC_UI_HOST: "0.0.0.0"
+      # Bot-challenged portals (e.g. freenet's Cloudflare): set to "chrome" in
+      # the root .env to launch the Google Chrome bundled in the image instead
+      # of the bundled Chromium build. Leave empty for stock behavior (README).
+      BC_BROWSER_CHANNEL: ${BC_BROWSER_CHANNEL:-}
       # Push server for pause notifications: the public ntfy.sh unless the
       # bundled ntfy profile is in use (see the header).
       NTFY_HOST: ${NTFY_HOST:-https://ntfy.sh}

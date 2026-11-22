@@ -45,6 +45,16 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     fonts-tlwg-loma-otf fonts-ubuntu \
     && rm -rf /var/lib/apt/lists/*
 
+# Install Google Chrome (the Playwright "chrome" channel). Bot-challenged
+# portals (e.g. freenet's Cloudflare) flag the bundled Chromium build; a
+# genuine Chrome binary passes. Opt-in at runtime via BC_BROWSER_CHANNEL=chrome
+# (see README). Its own cached layer so a Chrome update invalidates only this
+# step, never the pip/playwright/app layers above.
+RUN apt-get update && apt-get install -y --no-install-recommends wget ca-certificates \
+    && wget -qO /tmp/google-chrome.deb https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb \
+    && apt-get install -y /tmp/google-chrome.deb \
+    && rm -f /tmp/google-chrome.deb && rm -rf /var/lib/apt/lists/*
+
 # Validate installed dependencies before removing build-only Python installers.
 # Keep runtime libraries and headed/debug browser support intact.
 RUN python3 -m pip check && apt-get purge -y python3-pip python3-wheel

@@ -801,7 +801,13 @@ class DisplayLifecycleTests(unittest.TestCase):
         with mock.patch.object(display, "start_display_stack",
                                return_value=[]):
             self._run_task(manager=manager)
-        self.assertEqual(manager.display_at_launch, ":99")
+        # The display reference depends on the live transport (the unix
+        # socket on a normal host, the loopback TCP listener on WSL2/WSLg);
+        # either form must point at the allocated display number.
+        self.assertIn(
+            manager.display_at_launch,
+            (display.x_display_ref(99, "unix"),
+             display.x_display_ref(99, "tcp")))
 
     def test_run_task_starts_and_reaps_the_display_stack(self):
         child = self._sleep_child()
@@ -824,7 +830,11 @@ class DisplayLifecycleTests(unittest.TestCase):
         self.assertEqual(run["display"], 130)
         self.assertEqual(run["novnc_port"], 6080)
         start.assert_called_once_with(130, rfb_auth_file=None)
-        self.assertEqual(manager.display_at_launch, ":130")
+        # Transport-agnostic display reference (see the lifecycle test above).
+        self.assertIn(
+            manager.display_at_launch,
+            (display.x_display_ref(130, "unix"),
+             display.x_display_ref(130, "tcp")))
 
     def test_run_task_fails_without_creating_a_run_when_no_display_is_free(self):
         self.db.set_setting("display_count", "0")

@@ -41,3 +41,15 @@ def test_locale_and_timezone_match_german_portals(monkeypatch, tmp_path):
     # The HTTP Accept-Language header (the --lang launch flag) must agree
     # with the context locale.
     assert "--lang=de-DE" in kwargs["args"]
+
+
+def test_launch_disables_automation_controlled(monkeypatch, tmp_path):
+    # Cloudflare-managed-challenge portals (e.g. freenet) read
+    # navigator.webdriver=true (Playwright's CDP default) as a hard
+    # automation signal and fail the Turnstile widget even on a human tick,
+    # while a real browser auto-passes. The daemon's persistent per-user
+    # profile must present as a normal user session, so the blink
+    # AutomationControlled feature is disabled at launch.
+    monkeypatch.delenv("BC_CHROMIUM_ARGS", raising=False)
+    kwargs = _launch_kwargs(monkeypatch, tmp_path)
+    assert "--disable-blink-features=AutomationControlled" in kwargs["args"]

@@ -419,7 +419,19 @@ def _launch_browser(ctx, p):
         timezone_id="Europe/Berlin",
         # --lang keeps the HTTP Accept-Language header consistent with the
         # de-DE context locale (Playwright sets the locale via CDP only).
-        args=["--lang=de-DE", *config.chromium_args()],
+        # --disable-blink-features=AutomationControlled flips
+        # navigator.webdriver from Playwright's CDP default (true) to false:
+        # Cloudflare-managed-challenge portals (e.g. freenet) treat
+        # webdriver=true as a hard automation signal and fail the Turnstile
+        # widget even on a human tick, whereas a real browser (any platform)
+        # auto-passes. The persistent per-user profile is driven on the
+        # user's behalf and must present as a normal user session, not a
+        # webdriver.
+        args=[
+            "--lang=de-DE",
+            "--disable-blink-features=AutomationControlled",
+            *config.chromium_args(),
+        ],
     )
     ctx.page = ctx.context.new_page()
     ctx.bcs.page = ctx.page  # the step loop dispatches methods on bcs.page

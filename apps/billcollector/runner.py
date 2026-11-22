@@ -1235,7 +1235,11 @@ def _run_task(task_id: int, debug: bool = False, *, date_from=None) -> int:
             db.set_task_status(task_id, "running")
             try:
                 children = _start_display_stack(db, run_id, display_number)
-                os.environ["DISPLAY"] = f":{display_number}"
+                # Point the headful browser at the display on whichever
+                # transport Xvfb actually bound: the unix socket on a normal
+                # host, the loopback TCP listener on WSL2/WSLg where the X
+                # socket dir is not writable (display.x_display_ref_for).
+                os.environ["DISPLAY"] = display.x_display_ref_for(display_number)
                 credentials = _vault_preflight(task, db)
                 ctx = _RunContext(task, run_id, db, debug, credentials, api_url)
                 ctx.bcs.date_context = dates

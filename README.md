@@ -329,7 +329,7 @@ On the first start (while the task list is still empty), the `[Playwright]` sect
 - `BC_UI_PASSWORD` (optional): seeds the UI password hash on the first start (a hash set via the UI is never overwritten)
 - `NTFY_HOST`: push server for the ntfy notifications (default `https://ntfy.sh`)
 - `BC_CHROMIUM_ARGS=--disable-software-rasterizer`: dev-host launch workaround only; leave unset for stock behavior
-- `BC_BROWSER_CHANNEL=chrome`: launch the installed browser binary (e.g. `google-chrome-stable` on a WSL2 host) instead of the bundled Chromium build; leave unset for stock behavior. The channel binary must be installed on the machine running the browser
+- `BC_BROWSER_CHANNEL=chrome`: launch the installed browser binary (e.g. `google-chrome-stable`) instead of the bundled Chromium build; leave unset for stock behavior. The Docker image ships Google Chrome, so the `chrome` channel is available out of the box; on a bare host the channel binary must be installed first. Useful for bot-challenged portals (e.g. freenet's Cloudflare) that flag the bundled Chromium build
 - `VAULT_HOST` is no longer used, see [doc/vault_transport.md](doc/vault_transport.md)
 
 The vault API can also be configured from the UI (the onboarding wizard's vault step or the Settings page, fields `vault_api_url` / `vault_api_host`): a non-empty Settings value wins over the environment, so a wrong URL can be fixed from the browser even though `apps/.env` is mounted read-only. An empty value falls back to the environment (legacy env-only deployments are unchanged).

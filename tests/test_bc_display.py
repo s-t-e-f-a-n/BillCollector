@@ -272,7 +272,13 @@ class DisplayStackTests(DisplayTestBase):
         try:
             for proc in children:
                 self.assertIsNone(proc.poll())
-            self.assertTrue((display.X_SOCKET_DIR / f"X{n}").exists())
+            # the display is live on whichever transport Xvfb bound: the
+            # unix socket on a normal host, the loopback TCP listener on
+            # WSL2/WSLg where the X socket dir is not writable
+            self.assertTrue(
+                (display.X_SOCKET_DIR / f"X{n}").exists()
+                or display._tcp_port_open(display.X_TCP_PORT_BASE + n),
+                f"display :{n} is neither unix-socket nor TCP ready")
         finally:
             display.stop_display_stack(children)
             display.release_display(n)
@@ -295,6 +301,54 @@ class DisplayStackTests(DisplayTestBase):
             with self.assertRaises(display.DisplayError):
                 display.write_rfb_auth(self.tmp / "auth", "secret")
         self.assertFalse((self.tmp / "auth").exists())
+
+
+class XTransportTests(DisplayTestBase):
+    """The Xvfb transport detection: the unix socket is preferred, the
+    loopback TCP listener is the WSL2/WSLg fallback where the X socket
+    dir is not writable (so Xvfb cannot bind the unix socket)."""
+
+    def test_x_display_ref_maps_unix_and_tcp(self):
+        self.assertEqual(display.x_display_ref(99, "unix"), ":99")
+        self.assertEqual(display.x_display_ref(99, "tcp"), "127.0.0.1:99")
+        self.assertEqual(display.x_display_ref(120, "tcp"), "127.0.0.1:120")
+
+    def test_detect_transport_prefers_the_unix_socket(self):
+        sockdir = self.tmp / "xsock"
+        sockdir.mkdir()
+        (sockdir / "X99").touch()
+        with mock.patch.object(display, "X_SOCKET_DIR", sockdir):
+            self.assertEqual(display._detect_transport(99), "unix")
+
+    def test_detect_transport_falls_back_to_tcp_without_the_socket(self):
+        sockdir = self.tmp / "xsock"
+        sockdir.mkdir()  # empty: no unix socket
+        with mock.patch.object(display, "X_SOCKET_DIR", sockdir):
+            self.assertEqual(display._detect_transport(99), "tcp")
+            self.assertEqual(display.x_display_ref_for(99), "127.0.0.1:99")
+
+    def test_wait_prefers_unix_when_both_transports_are_up(self):
+        sockdir = self.tmp / "xsock"
+        sockdir.mkdir()
+        (sockdir / "X99").touch()
+        with mock.patch.object(display, "X_SOCKET_DIR", sockdir), \
+                mock.patch.object(display, "_tcp_port_open", return_value=True):
+            self.assertEqual(display._wait_for_x_display(99, timeout=2), "unix")
+
+    def test_wait_falls_back_to_tcp_when_only_the_listener_is_up(self):
+        sockdir = self.tmp / "xsock"
+        sockdir.mkdir()  # empty: the unix socket never appears
+        with mock.patch.object(display, "X_SOCKET_DIR", sockdir), \
+                mock.patch.object(display, "_tcp_port_open", return_value=True):
+            self.assertEqual(display._wait_for_x_display(99, timeout=2), "tcp")
+
+    def test_wait_raises_when_neither_transport_comes_up(self):
+        sockdir = self.tmp / "xsock"
+        sockdir.mkdir()
+        with mock.patch.object(display, "X_SOCKET_DIR", sockdir), \
+                mock.patch.object(display, "_tcp_port_open", return_value=False):
+            with self.assertRaises(display.DisplayError):
+                display._wait_for_x_display(99, timeout=0.5)
 
 
 if __name__ == "__main__":

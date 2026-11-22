@@ -141,6 +141,20 @@ def chromium_args() -> list[str]:
     return args
 
 
+def browser_channel() -> str | None:
+    """Playwright browser channel (e.g. ``chrome``) from ``BC_BROWSER_CHANNEL``.
+
+    Opt-in: when unset, Playwright uses its bundled Chromium build (stock
+    behavior). Set it to ``chrome`` (or another Playwright channel) to launch
+    the locally installed browser binary instead — e.g.
+    ``google-chrome-stable`` on a WSL2 host — for portals whose bot challenge
+    flags the bundled Chromium build but passes Google Chrome. The channel
+    binary must be installed on the machine running the browser; an unknown
+    value fails at browser launch with Playwright's channel error."""
+    channel = str(os.environ.get("BC_BROWSER_CHANNEL") or "").strip()
+    return channel or None
+
+
 def recipe_filename_for(service: str) -> str:
     """Per-service recipe file name, e.g. recipe-pw__winsim.yaml
     (lowercased, spaces -> underscores)."""

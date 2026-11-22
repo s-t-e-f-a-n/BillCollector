@@ -401,7 +401,11 @@ def _clear_stale_singleton(profile_dir):
 
 def _launch_browser(ctx, p):
     """Launch the persistent per-task browser context (headful on the run's
-    allocated display, C6) and open the run's page."""
+    allocated display, C6) and open the run's page.
+
+    The German locale/timezone keep the browser consistent with the (German)
+    service portals. ``BC_BROWSER_CHANNEL`` optionally selects an installed
+    browser binary (e.g. Google Chrome) over the bundled Chromium build."""
     profile_dir = config.profile_dir_for(ctx.task["service"], ctx.task["user"])
     _ensure_pdf_preference(profile_dir)
     _clear_stale_history(profile_dir)
@@ -410,7 +414,12 @@ def _launch_browser(ctx, p):
         user_data_dir=str(profile_dir),
         headless=False,
         chromium_sandbox=True,
-        args=config.chromium_args(),
+        channel=config.browser_channel(),
+        locale="de-DE",
+        timezone_id="Europe/Berlin",
+        # --lang keeps the HTTP Accept-Language header consistent with the
+        # de-DE context locale (Playwright sets the locale via CDP only).
+        args=["--lang=de-DE", *config.chromium_args()],
     )
     ctx.page = ctx.context.new_page()
     ctx.bcs.page = ctx.page  # the step loop dispatches methods on bcs.page

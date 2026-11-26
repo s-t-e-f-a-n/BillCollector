@@ -46,23 +46,29 @@ import fcntl
 import json
 import logging
 import os
+import shutil
 import signal
 import sqlite3
+import subprocess
 import sys
+import threading
+import time
 from datetime import datetime
+from pathlib import Path
 
 from helpers import ServiceObj, VARIABLE_MAP
 from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
 from playwright.sync_api import sync_playwright
 
-from . import collection, config, display, downloads
+from . import collection, config, display, downloads, notify
 from .db import Database, now
 from .interrupt import RunInterrupted
 from .login import is_login, login_options, settle_attempt, validate_login_recipe
 from .methods import locator_arguments
 from .pagestate import PageState
-from .pause import pause_loop
-from .redaction import failure_category, failure_record, launch_failure_record
+from .pause import pause_loop, scan_elements
+from .redaction import (failure_category, failure_record,
+                        launch_failure_record, sanitize_url)
 from .recipes import load_recipe
 from .variables import DateContext, expand_argument, validate_variable_recipe
 from .vault import (
@@ -209,6 +215,12 @@ def run_result(completed: bool, rows: list, empty_proven: bool,
         return "cancelled"
     if pause_outcome == "timeout":
         return "needs_attention"
+    # A manual session that ends because the user closed the browser window
+    # without a tracked download is an ambiguous end (a closed window is not
+    # a confirmed empty portal): needs attention, not a proved-empty
+    # success. The same end with downloads is a normal completion.
+    if pause_outcome == "browser_closed" and not rows:
+        return "needs_attention"
     outcome = derive_outcome(completed, rows, empty_proven,
                              all_items_known=all_items_known)
     return "success" if outcome in HEALTHY_OUTCOMES else "failure"
@@ -259,19 +271,23 @@ class _RunContext:
         self.all_items_known = False
         self.context = None
         self.page = None
+        # Manual sessions may hold without vault credentials (the preflight
+        # is optional there): the credential fields stay None, the rest of
+        # the context (pause state, db, run identity) works unchanged.
+        creds = credentials or {}
         self.bcs = ServiceObj(
             service=task["service"],
-            usr=credentials["user"],
-            pwd=credentials["password"],
-            otp=credentials["otp"],
+            usr=creds.get("user"),
+            pwd=creds.get("password"),
+            otp=creds.get("otp"),
             dbg=debug,
             dld=str(downloads.download_dir(db)),
         )
         # Extra attributes used by _fresh_otp at substitution time.
         self.bcs.api_url = api_url
         self.bcs.vault_item_name = f"{task['service']} {task['user']}".strip()
-        self.bcs.vault_item_id = credentials.get("item_id")
-        self.bcs.otp_fallback = credentials["otp"]
+        self.bcs.vault_item_id = creds.get("item_id")
+        self.bcs.otp_fallback = creds.get("otp")
         # Pause state (C5): the pause loop and the Copilot context handler
         # read these off the context.
         self.pause_count = 0
@@ -397,6 +413,812 @@ def _clear_stale_singleton(profile_dir):
         logger.info(
             f"Cleared stale profile singletons before launch: "
             f"{', '.join(removed)}")
+
+
+def _manual_vault_preflight(task, db):
+    """Optional vault preflight for a manual session: the clipboard-assist
+    credentials, never a session blocker.
+
+    A manual user may know the password: when the vault is unreachable,
+    locked, or has no exact ``<service> <user>`` item, the session still
+    starts (the assist panel shows "credentials unavailable"). Returns the
+    fetch_credentials dict, or None."""
+    try:
+        return _vault_preflight(task, db)
+    except (VaultAPIError, VaultTransportError) as e:
+        logger.info(
+            "Manual session vault preflight unavailable (%s): clipboard "
+            "assist disabled for this session", type(e).__name__)
+        return None
+
+
+# The system browser names of the Playwright "chrome" channel, in the order
+# the channel resolution tries them (the container and the dev WSL2 host
+# both ship google-chrome-stable).
+_CHROME_CHANNEL_NAMES = ("google-chrome-stable", "google-chrome",
+                         "google-chrome-beta", "google-chrome-unstable",
+                         "chromium-browser", "chromium")
+
+
+def _manual_browser_binary():
+    """The plain browser binary a manual session launches (no Playwright).
+
+    With ``BC_BROWSER_CHANNEL=chrome`` the same system Chrome the
+    ``chrome`` channel resolves; without a channel the bundled Playwright
+    Chromium executable (the PLAYWRIGHT_BROWSERS_PATH layout). Raises
+    RuntimeError when no binary is found (the run ends failed with a
+    logged error)."""
+    if config.browser_channel() == "chrome":
+        for name in _CHROME_CHANNEL_NAMES:
+            path = shutil.which(name)
+            if path:
+                return path
+        raise RuntimeError(
+            "no system Chrome binary found for BC_BROWSER_CHANNEL=chrome")
+    base = Path(os.environ.get("PLAYWRIGHT_BROWSERS_PATH") or "")
+    for pattern in ("chromium-*/chrome-linux64/chrome",
+                    "chromium-*/chrome-linux/chrome"):
+        if base.is_dir():
+            candidates = sorted(base.glob(pattern), reverse=True)
+            if candidates:
+                return str(candidates[0])
+    raise RuntimeError("no Playwright Chromium executable found")
+
+
+def _stop_manual_browser(proc):
+    """Kill the manual session's plain-Chrome child if it is still running.
+
+    Chrome is a plain child of the runner's process group (no setsid): a
+    normal session end kills it here, a shutdown signal is covered by the
+    orchestrator's group killpg (and by this same call when the signal
+    propagates through the session hold). Idempotent for an already-exited
+    child (the user closed the window)."""
+    if proc is None or proc.poll() is not None:
+        return
+    proc.terminate()
+    try:
+        proc.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            pass
+
+
+def _x11_clipboard(value):
+    """Set the session display's X11 CLIPBOARD to ``value`` via xclip.
+
+    The value goes over the xclip subprocess's stdin (never argv), so it
+    never appears in the process list. DISPLAY is inherited from the
+    runner process (the session's display, set by ``_run_task`` before the
+    browser launch). The xclip owner stays a child of the runner's process
+    group, so the session end and the shutdown killpg reap it. Raises
+    RuntimeError with a clean message (never the value) when xclip is
+    missing or fails."""
+    xclip = shutil.which("xclip")
+    if not xclip:
+        raise RuntimeError("xclip is not available on this host")
+    try:
+        proc = subprocess.run(
+            [xclip, "-selection", "clipboard"],
+            input=value.encode("utf-8"),
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            timeout=10,
+        )
+    except subprocess.TimeoutExpired:
+        raise RuntimeError(
+            "xclip timed out while setting the clipboard") from None
+    except OSError:
+        raise RuntimeError("xclip could not be started") from None
+    if proc.returncode != 0:
+        detail = proc.stderr.decode("utf-8", "replace").strip()[:200]
+        if detail:
+            raise RuntimeError(f"xclip failed to set the clipboard: {detail}")
+        raise RuntimeError("xclip failed to set the clipboard")
+
+
+def _manual_clipboard_value(db, credentials, field):
+    """Resolve one clipboard-assist field to its value.
+
+    ``username`` and ``password`` come from the session-start preflight
+    cache (locked decision 5: the static fields are not re-fetched per
+    click); ``otp`` triggers a fresh ``vault.get_totp`` at click time (a
+    TOTP's 30 s validity makes the preflight copy unusable). Raises a
+    clean error - the value is never part of any message - when the field
+    is unavailable: no preflight credentials (the vault was absent at
+    session start), a field missing from the vault item, or a failed TOTP
+    fetch."""
+    if field not in ("username", "password", "otp"):
+        raise ValueError(f"unknown clipboard field {field!r}")
+    if credentials is None:
+        raise RuntimeError(
+            "no vault credentials for this session (the vault was "
+            "unavailable at session start; restart the session after "
+            "unlocking the vault)")
+    if field == "username":
+        value = credentials.get("user")
+        if not value:
+            raise RuntimeError("the vault item has no username")
+        return value
+    if field == "password":
+        value = credentials.get("password")
+        if not value:
+            raise RuntimeError("the vault item has no password")
+        return value
+    api_url, _ = config.vault_settings(db)
+    if not api_url:
+        raise RuntimeError("vault API URL is not set")
+    totp = get_totp(f"{api_url}/object/totp/{credentials.get('item_id')}")
+    if not totp:
+        raise RuntimeError("the vault item has no TOTP entry")
+    return totp
+
+
+class _ManualDownloadAdapter:
+    """A duck-typed Playwright Download over a file in the manual
+    session's ``--download-path`` staging dir (the
+    :func:`billcollector.downloads.track_download` contract:
+    ``suggested_filename``, ``url``, ``save_as``).
+
+    The URL is fed by the capture's CDP download event when one was
+    recorded for this file ("" before the capture phase, or without a
+    matching download event); ``sanitize_url`` tolerates the empty
+    value."""
+
+    def __init__(self, path):
+        self.path = Path(path)
+        self.suggested_filename = self.path.name
+        self.url = ""
+
+    def save_as(self, target):
+        shutil.copy2(self.path, target)
+
+
+class _ManualDownloadWatcher:
+    """Watch the manual session's Chrome ``--download-path`` staging dir
+    and track every completed file through
+    :func:`billcollector.downloads.track_download` (dedup, consumers, and
+    the run's result accounting work unchanged).
+
+    Chrome writes ``<name>.crdownload`` while a download is in flight and
+    renames it to ``<name>`` on completion; the rename-away (the
+    crdownload is gone, the final file exists) is the primary completion
+    signal. A final file that appears without a visible crdownload phase
+    (missed between polls) is tracked once its size is stable for
+    ``stable_seconds``. Each completion is tracked exactly once per
+    (name, size, mtime) identity: a second download of the same name and
+    content yields the usual duplicate row (no second publication), and
+    an unchanged file is never re-tracked. A tracking failure is logged
+    as one safe record and never stops the watch; the same file identity
+    is not retried, a changed one is. :meth:`stop` ends the watch at
+    session end and joins the thread, so an in-flight track finishes
+    before the run's result accounting."""
+
+    def __init__(self, staging_dir, run_id, task, db,
+                 poll_interval=0.5, stable_seconds=3.0, url_source=None):
+        self._staging_dir = Path(staging_dir)
+        self._run_id = run_id
+        self._task = task
+        self._db = db
+        self._poll_interval = poll_interval
+        self._stable_seconds = stable_seconds
+        self._url_source = url_source
+        self._stop = threading.Event()
+        self._thread = None
+        self._crdownload_seen = set()
+        self._stable = {}
+        self._last_tracked = {}
+        self._failed = {}
+
+    def start(self):
+        self._thread = threading.Thread(
+            target=self._run, name=f"manual-download-{self._run_id}",
+            daemon=True)
+        self._thread.start()
+
+    def stop(self):
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=15)
+
+    def _run(self):
+        while not self._stop.wait(self._poll_interval):
+            try:
+                entries = sorted(self._staging_dir.iterdir())
+            except OSError:
+                continue
+            self._poll(entries, time.monotonic())
+
+    def _poll(self, entries, now):
+        present = {entry.name for entry in entries if entry.is_file()}
+        crdownload_bases = {
+            name[: -len(".crdownload")]
+            for name in present if name.endswith(".crdownload")}
+        finals = {name for name in present
+                  if not name.endswith(".crdownload")}
+        # A crdownload gone with no final file: the download was cancelled
+        # (Chrome removes both) - drop the pending rename.
+        for base in self._crdownload_seen - crdownload_bases:
+            if base not in finals:
+                self._crdownload_seen.discard(base)
+        self._crdownload_seen.update(crdownload_bases)
+        for base in sorted(finals):
+            if base in crdownload_bases:
+                continue  # still in flight
+            if base in self._crdownload_seen:
+                # Rename-away: Chrome finished this download.
+                self._crdownload_seen.discard(base)
+                self._stable.pop(base, None)
+                self._maybe_track(base)
+                continue
+            path = self._staging_dir / base
+            try:
+                stat = path.stat()
+            except OSError:
+                continue
+            identity = (stat.st_size, stat.st_mtime_ns)
+            if self._last_tracked.get(base) == identity:
+                self._stable.pop(base, None)
+                continue
+            state = self._stable.get(base)
+            if state is not None and state[0] == stat.st_size:
+                if now - state[1] >= self._stable_seconds:
+                    self._stable.pop(base, None)
+                    self._maybe_track(base)
+            else:
+                self._stable[base] = (stat.st_size, now)
+        for base in list(self._stable):
+            if base not in finals:
+                self._stable.pop(base, None)
+
+    def _maybe_track(self, base):
+        path = self._staging_dir / base
+        try:
+            stat = path.stat()
+        except OSError:
+            return
+        identity = (stat.st_size, stat.st_mtime_ns)
+        if self._failed.get(base) == identity:
+            return
+        adapter = _ManualDownloadAdapter(path)
+        if self._url_source is not None:
+            adapter.url = self._url_source(base) or ""
+        try:
+            downloads.track_download(
+                adapter, self._run_id, self._task, self._db)
+        except Exception as e:
+            logger.error(
+                "Manual session download tracking failed (run %s): %s",
+                self._run_id, failure_record("manual_download", e))
+            self._failed[base] = identity
+            return
+        self._failed.pop(base, None)
+        self._last_tracked[base] = identity
+
+
+# Console prefix of the capture listener's delivery channel: the in-page
+# listener posts every captured event as
+# ``console.debug(_CAPTURE_CONSOLE_PREFIX + JSON)`` and the runner-side
+# ``console`` handler picks up only the prefixed messages.
+_CAPTURE_CONSOLE_PREFIX = "bc-capture:"
+
+# Phase B capture listener, installed in every frame (init script for all
+# future navigations, one-shot evaluate for already-open frames). Records
+# ``click`` and ``change`` events as element metadata only: tag, role,
+# accessible name, label/placeholder, text excerpt, frame URL, bounding
+# rect - never a field value (input values live in the ``value`` property,
+# which the script never reads). Idempotent per document.
+_CAPTURE_INSTALLER_JS = r"""
+(() => {
+  if (window.__bcCaptureInstalled) { return; }
+  window.__bcCaptureInstalled = true;
+  const PREFIX = "bc-capture:";
+  const clean = (v, n) => {
+    try {
+      const s = v === null || v === undefined ? "" : String(v);
+      return s.replace(/\s+/g, " ").trim().slice(0, n);
+    } catch (e) { return ""; }
+  };
+  const meta = (el) => {
+    if (!el || !el.tagName) { return null; }
+    const m = { tag: el.tagName.toLowerCase(), role: null, name: null,
+                label: null, text: "", url: "", rect: null };
+    try { m.url = location.href; } catch (e) {}
+    try {
+      const role = el.getAttribute("role");
+      if (role) { m.role = clean(role, 60); }
+    } catch (e) {}
+    try {
+      let name = el.getAttribute("aria-label");
+      if (!name && el.getAttribute("aria-labelledby")) {
+        name = el.getAttribute("aria-labelledby").split(/\s+/)
+          .map((i) => {
+            const t = document.getElementById(i);
+            return t && t.textContent ? t.textContent : "";
+          })
+          .join(" ");
+      }
+      if (!name && el.hasAttribute("title")) {
+        name = el.getAttribute("title");
+      }
+      if (!name) { name = el.textContent; }
+      m.name = clean(name, 120) || null;
+    } catch (e) {}
+    try {
+      let label = null;
+      if (el.id) {
+        const safe = el.id.replace(/"/g, "");
+        const lab = document.querySelector('label[for="' + safe + '"]');
+        if (lab) { label = lab.textContent; }
+      }
+      if (!label && el.closest) {
+        const wrap = el.closest("label");
+        if (wrap) { label = wrap.textContent; }
+      }
+      if (!label && el.getAttribute) {
+        label = (el.getAttribute("placeholder")
+                 || el.getAttribute("name") || el.id) || null;
+      }
+      m.label = clean(label, 120) || null;
+    } catch (e) {}
+    try { m.text = clean(el.textContent, 80); } catch (e) {}
+    try {
+      const r = el.getBoundingClientRect();
+      m.rect = { x: Math.round(r.x), y: Math.round(r.y),
+                 w: Math.round(r.width), h: Math.round(r.height) };
+    } catch (e) {}
+    return m;
+  };
+  const report = (type, el) => {
+    try {
+      const m = meta(el);
+      if (m && typeof console !== "undefined" && console.debug) {
+        console.debug(PREFIX + JSON.stringify(
+          { type: type, ts: Date.now() / 1000, el: m }));
+      }
+    } catch (e) {}
+  };
+  document.addEventListener("click", (e) => { report("click", e.target); }, true);
+  document.addEventListener("change", (e) => { report("change", e.target); }, true);
+})();
+""".strip()
+
+
+class _ManualCapture:
+    """Phase B trace capture for a manual session (one-shot per run).
+
+    Attaches to the session's plain Chrome over CDP (the
+    ``--remote-debugging-port`` enabled at launch; nothing connects
+    during the phase A hold) and records a deterministic trace for
+    recipe training:
+
+    - **click / change** - ``_CAPTURE_INSTALLER_JS`` reports element
+      metadata (never field values) over prefixed ``console.debug``
+      messages; the ``console`` handler (Playwright's loop thread) parses
+      and appends them to a locked in-memory list. The handler makes no
+      sync Playwright calls, so it cannot deadlock the loop's greenlet.
+    - **navigations** - polled on the runner's main thread (the
+      waiting-loop ``tick``): one record per URL change per page (plus
+      the URL at attach time as the starting record) with the sanitized
+      URL, the title, and a ``pause.scan_elements`` snapshot.
+    - **downloads** - ``page.on("download")`` records the download URL
+      and suggested filename (loop thread, direct event properties only);
+      the download watcher consumes the URL for the row it tracks.
+
+    The trace is written as JSON to the run's data dir on :meth:`close`
+    (an empty trace when capture never started is the record that phase B
+    was unused). :meth:`close` runs before the Chrome child is killed so
+    the CDP connection tears down against a live browser.
+    """
+
+    def __init__(self, run_id):
+        self._run_id = run_id
+        self._lock = threading.Lock()
+        self._events = []       # flat chronological trace
+        self._downloads = []    # download records (watcher URL matching)
+        self._pages = []        # attached pages
+        self._pending_pages = []  # new pages queued by the loop thread
+        self._last_urls = {}    # id(page) -> last seen URL
+        self._pw = None         # the playwright instance (None until attach)
+        self._started = False
+        self._started_at = None
+
+    @property
+    def active(self):
+        """True while the CDP attach is live (the ``status`` payload)."""
+        return self._pw is not None
+
+    def start(self, port):
+        """One-shot CDP attach (main thread only).
+
+        Raises RuntimeError with a clean message (no values, no internals)
+        when the attach is impossible; the control action reports it and
+        the session continues without capture.
+        """
+        if self._pw is not None:
+            raise RuntimeError("capture is already started for this session")
+        pw = sync_playwright().start()
+        try:
+            browser = pw.chromium.connect_over_cdp(
+                f"http://127.0.0.1:{int(port)}")
+            context = browser.contexts[0]
+            context.add_init_script(_CAPTURE_INSTALLER_JS)
+            for page in context.pages:
+                self._attach_page(page)
+            context.on("page", self._on_new_page)
+        except RunInterrupted:
+            raise
+        except IndexError:
+            self._stop_pw(pw)
+            raise RuntimeError(
+                "no browser context in the session browser") from None
+        except Exception:
+            self._stop_pw(pw)
+            raise RuntimeError(
+                "CDP attach to the session browser failed") from None
+        with self._lock:
+            self._started = True
+            self._started_at = now()
+        self._pw = pw
+
+    def pump(self):
+        """Advance the capture (main thread, from the waiting-loop tick):
+        attach newly opened pages, record one trace entry per URL change
+        per page. Best-effort per page: a dead page is dropped, the
+        capture continues."""
+        with self._lock:
+            pending = self._pending_pages
+            self._pending_pages = []
+            pages = list(self._pages)
+        for page in pending:
+            try:
+                self._attach_page(page)
+            except RunInterrupted:
+                raise
+            except Exception:
+                continue
+            pages.append(page)  # a new page gets its start record now
+        for page in pages:
+            try:
+                if page.is_closed():
+                    with self._lock:
+                        self._pages.remove(page)
+                    self._last_urls.pop(id(page), None)
+                    continue
+                url = page.url
+            except RunInterrupted:
+                raise
+            except Exception:
+                continue
+            if self._last_urls.get(id(page)) != url:
+                self._record_navigation(page, url)
+            self._last_urls[id(page)] = url
+
+    def close(self):
+        """Tear down the CDP attach and write the trace (idempotent, safe
+        when capture never started). Must run before the Chrome child is
+        killed: a disconnect against a live browser is clean."""
+        pw = self._pw
+        self._pw = None
+        if pw is not None:
+            self._stop_pw(pw)
+        self._write_trace()
+
+    def download_url_for(self, filename):
+        """The CDP download URL of the newest not-yet-consumed download
+        whose suggested filename matches ``filename`` ("" when there is
+        none). Called by the download watcher thread."""
+        with self._lock:
+            for record in reversed(self._downloads):
+                if record.get("consumed"):
+                    continue
+                if record.get("suggested_filename") == filename:
+                    record["consumed"] = True
+                    return record.get("url") or ""
+        return ""
+
+    # -- internals -----------------------------------------------------
+
+    @staticmethod
+    def _stop_pw(pw):
+        try:
+            pw.stop()
+        except Exception:
+            pass
+
+    def _attach_page(self, page):
+        """Subscribe one page to the trace (main thread): the installer
+        runs in every already-open frame (future loads are covered by the
+        init script), the console and download events are subscribed."""
+        try:
+            frames = list(page.frames)
+        except RunInterrupted:
+            raise
+        except Exception:
+            frames = []
+        for frame in frames:
+            try:
+                frame.evaluate(_CAPTURE_INSTALLER_JS)
+            except RunInterrupted:
+                raise
+            except Exception:
+                continue  # detached frame: its next load gets the init script
+        page.on("console", self._on_console)
+        page.on("download", self._on_download)
+        with self._lock:
+            if page not in self._pages:
+                self._pages.append(page)
+
+    def _record_navigation(self, page, url):
+        title = None
+        try:
+            title = page.title()
+        except RunInterrupted:
+            raise
+        except Exception:
+            pass
+        record = {
+            "type": "navigation",
+            "url": sanitize_url(url),
+            "title": title,
+            "ts": time.time(),
+            "elements": scan_elements(page),
+        }
+        with self._lock:
+            self._events.append(record)
+
+    def _on_console(self, msg):
+        """Console handler (Playwright's loop thread): the delivery
+        channel of the in-page listener. No sync Playwright calls here -
+        the handler runs on the loop's greenlet."""
+        try:
+            if msg.type != "debug":
+                return
+            text = msg.text
+        except Exception:
+            return
+        if not text.startswith(_CAPTURE_CONSOLE_PREFIX):
+            return
+        try:
+            event = json.loads(text[len(_CAPTURE_CONSOLE_PREFIX):])
+        except ValueError:
+            return
+        if not isinstance(event, dict) or not isinstance(event.get("el"), dict):
+            return
+        with self._lock:
+            self._events.append(event)
+
+    def _on_download(self, download):
+        """Download handler (loop thread): records the download URL and
+        suggested filename (direct event properties, no dispatcher
+        round-trip)."""
+        try:
+            url = str(download.url)
+            name = str(download.suggested_filename)
+        except Exception:
+            return
+        record = {"type": "download", "url": url,
+                  "suggested_filename": name, "ts": time.time()}
+        with self._lock:
+            self._downloads.append(dict(record))
+            self._events.append(record)
+
+    def _on_new_page(self, page):
+        """New page (loop thread): queued for the main-thread pump."""
+        with self._lock:
+            self._pending_pages.append(page)
+
+    def _write_trace(self):
+        path = config.RUN_DIR / str(self._run_id) / "capture_trace.json"
+        with self._lock:
+            events = list(self._events)
+            started = self._started
+            started_at = self._started_at
+        payload = {
+            "run_id": self._run_id,
+            "captured": started,
+            "started_at": started_at,
+            "ended_at": now(),
+            "events": events,
+        }
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps(payload, ensure_ascii=False),
+                            encoding="utf-8")
+        except OSError as e:
+            logger.warning(
+                "Manual capture trace write failed (run %s): %s",
+                self._run_id, failure_record("capture_trace", e))
+
+
+def _run_manual_session(task, db, run_id, display_number, debug, api_url):
+    """One manual task run (task mode ``manual``): a user-driven plain
+    browser on the run's display stack, held open until the operator
+    finishes.
+
+    Phase A is CDP-free by design: Chrome launches with
+    ``--remote-debugging-port`` enabled (the mid-session capture attach
+    connects to it later; attaching after a passed challenge cannot
+    re-trigger it) but nothing connects during the hold, so the user
+    passes any challenge and logs in exactly like a desktop operator.
+    The run is held open by :func:`billcollector.pause.pause_loop`
+    (reason='manual') until the operator resumes ("Finish session"),
+    cancels, the ``manual_session_deadline_seconds`` deadline passes, or
+    the user closes the browser window (the child exit ends the run).
+    While it is held, a :class:`_ManualDownloadWatcher` tracks every file
+    that completes in the ``--download-path`` staging dir through
+    :func:`billcollector.downloads.track_download`.
+
+    Returns ``(files, aborted, pause_outcome, empty_proven)`` like
+    :func:`_run_recipe`: files is the run's new download filenames; a
+    cancel or a deadline timeout returns aborted=True with the terminal
+    pause_outcome; a browser close returns pause_outcome='browser_closed'
+    (needs attention without downloads, a normal end with them)."""
+    credentials = _manual_vault_preflight(task, db)
+
+    # Start URL: the vault item's login URL wins (the portal the item
+    # points at), then the task's optional start URL, then a blank new tab
+    # (the session page hints to navigate manually).
+    start_url = None
+    if credentials and credentials.get("url"):
+        start_url = str(credentials["url"])
+    if not start_url:
+        start_url = task["start_url"] or None
+
+    profile_dir = config.profile_dir_for(task["service"], task["user"])
+    # The per-run staging dir under the run's data dir: Chrome's
+    # --download-path target the download watcher tracks while the
+    # session is open.
+    staging_dir = config.RUN_DIR / str(run_id) / "downloads"
+    staging_dir.mkdir(parents=True, exist_ok=True)
+    display_start, _ = display.display_range(db)
+    # The loopback-only CDP port of the allocated display family: enabled
+    # at launch (phase B may attach mid-session), never connected during
+    # the phase A hold.
+    cdp_port = display.cdp_port_for(display_number, display_start)
+    binary = _manual_browser_binary()
+    # The shared persistent per-task profile: a manual login persists for
+    # later auto runs (and vice versa). Stale singletons from a dead
+    # previous session are cleared exactly like the auto launch.
+    _ensure_pdf_preference(profile_dir)
+    _clear_stale_singleton(profile_dir)
+    args = [
+        binary,
+        f"--user-data-dir={profile_dir}",
+        f"--download-path={staging_dir}",
+        f"--remote-debugging-port={cdp_port}",
+        "--no-first-run",
+        "--no-default-browser-check",
+        # de-DE / Europe/Berlin like the auto launch: the (German) service
+        # portals expect a consistent locale and timezone.
+        "--lang=de-DE",
+        "--time-zone-for-testing=Europe/Berlin",
+        *config.chromium_args(),
+    ]
+    if start_url:
+        args.append(start_url)
+    # No setsid: Chrome stays in the runner's process group, so the
+    # orchestrator's shutdown killpg and the runner's own SIGTERM teardown
+    # reach it, like the display-stack children.
+    proc = subprocess.Popen(
+        args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    # The phase B capture (one-shot CDP attach) and the download watcher,
+    # which tracks every file that completes in the staging dir through
+    # the normal downloads pipeline while the session is open (dedup,
+    # consumers, run accounting unchanged). The watcher asks the capture
+    # for the CDP download URL of each tracked file. start() runs inside
+    # the try: if thread creation fails, the finally still kills the
+    # Chrome child (stop() is a no-op for a never-started watcher).
+    capture = _ManualCapture(run_id)
+    watcher = _ManualDownloadWatcher(
+        staging_dir, run_id, task, db, url_source=capture.download_url_for)
+
+    def clipboard(field=None):
+        """Control action ``clipboard {field}`` (protocol v2): the value
+        lands on the daemon display's X11 CLIPBOARD via xclip; the response
+        carries the protocol frame only, never the value (the operator
+        pastes with Ctrl+V in the noVNC view)."""
+        value = _manual_clipboard_value(db, credentials, field)
+        _x11_clipboard(value)
+        return {}
+
+    def capture_start():
+        """Control action ``capture_start`` (protocol v2): the one-shot
+        CDP attach to the session browser; from then on the trace (clicks,
+        changes, navigations, download URLs) is recorded for recipe
+        training. A second call fails with a clean error (the capture is
+        never re-attached mid-session); a failed attach leaves the session
+        running without capture."""
+        capture.start(cdp_port)
+        return {"capture": True}
+
+    def status():
+        """Control action ``status`` (protocol v2): the session page's
+        live status line (tracked download count, capture state)."""
+        rows = db.list_downloads(run_id=run_id)
+        return {
+            "downloads": len(
+                [row for row in rows if row["duplicate_of_id"] is None]),
+            "capture": capture.active,
+        }
+
+    def tick():
+        # The capture pump runs on the main thread (the waiting loop), so
+        # the sync Playwright calls of the navigation record are safe; it
+        # is best-effort - a degraded capture must not end the session
+        # hold. Then the child-exit check (a closed browser window ends
+        # the run).
+        if capture.active:
+            try:
+                capture.pump()
+            except RunInterrupted:
+                raise
+            except Exception as e:
+                logger.warning(
+                    "Manual capture pump degraded (run %s): %s",
+                    run_id, failure_record("capture_pump", e))
+        return "browser_closed" if proc.poll() is not None else None
+
+    try:
+        watcher.start()
+        # page stays None: the pause context degrades best-effort (no
+        # screenshot, no element scan) - the session page is the noVNC
+        # view, not the Copilot view.
+        ctx = _RunContext(task, run_id, db, debug, credentials, api_url)
+        prompt = (f"manual session for {task['service']} {task['user']} is "
+                  "live — work in noVNC, then Finish")
+        outcome = pause_loop(
+            ctx, "manual", prompt, None, None,
+            deadline_setting="manual_session_deadline_seconds",
+            deadline_default=int(
+                config.DEFAULT_SETTINGS["manual_session_deadline_seconds"]),
+            notify_fn=notify.notify_manual_ready,
+            # The session hold serves resume/cancel, the clipboard assist
+            # (3c), and the capture + status actions (3d).
+            handlers={"clipboard": clipboard,
+                      "capture_start": capture_start,
+                      "status": status},
+            tick=tick,
+        )
+    finally:
+        # Stop tracking before Chrome is killed: a download that finished
+        # before the end decision is still tracked (the join waits for an
+        # in-flight track), nothing after it is.
+        watcher.stop()
+        # The CDP capture connection is torn down before the Chrome child
+        # is killed (a disconnect against a live browser is clean); the
+        # trace is written to the run's data dir as part of the close.
+        capture.close()
+        # The assist values (username/password/TOTP) are wiped from the
+        # X11 CLIPBOARD at session end (a single space); best-effort - a
+        # failed clear must not disturb the run end.
+        try:
+            _x11_clipboard(" ")
+        except RuntimeError as e:
+            logger.warning(
+                "Manual session end: could not clear the X11 clipboard: %s",
+                e)
+        # A normal end (resume/cancel/timeout) still has Chrome running:
+        # kill it. A child exit (browser_closed) already reaped it, and a
+        # shutdown signal propagating through the hold takes this path
+        # before the run teardown reaps the display stack.
+        _stop_manual_browser(proc)
+
+    rows = db.list_downloads(run_id=run_id)
+    files = [row["filename"] for row in rows if row["duplicate_of_id"] is None]
+    if outcome == "cancel":
+        return files, True, "cancel", False
+    if outcome == "timeout":
+        return files, True, "timeout", False
+    # resume or browser_closed: the run completed from the runner's view.
+    # A resume with zero downloads is the user-confirmed empty portal
+    # (proved_empty); a browser close without downloads is ambiguous
+    # (run_result maps it to needs_attention).
+    pause_outcome = None if outcome == "resume" else outcome
+    empty_proven = outcome == "resume" and not rows
+    return files, False, pause_outcome, empty_proven
 
 
 def _launch_browser(ctx, p):
@@ -1187,24 +2009,34 @@ def _run_task(task_id: int, debug: bool = False, *, date_from=None) -> int:
             print("runner: task login is blocked or unresolved; no run started", file=sys.stderr)
             return 1
 
-        recipe_file = config.resolve_recipe_path(
-            task["recipe_file"], task["service"])
-        ok, error, _text, recipe = load_recipe(recipe_file)
-        if not ok:
-            print(f"runner: {error}", file=sys.stderr)
-            return 1
-        try:
-            validate_login_recipe(recipe)
-        except ValueError as e:
-            print(f"runner: invalid login contract: {e}", file=sys.stderr)
-            return 1
+        # Manual task mode skips recipe resolution entirely: no recipe is
+        # required (the operator drives the browser), so the recipe gate is
+        # auto-only.
+        recipe = None
+        if task["mode"] != "manual":
+            recipe_file = config.resolve_recipe_path(
+                task["recipe_file"], task["service"])
+            ok, error, _text, recipe = load_recipe(recipe_file)
+            if not ok:
+                print(f"runner: {error}", file=sys.stderr)
+                return 1
+            try:
+                validate_login_recipe(recipe)
+            except ValueError as e:
+                print(f"runner: invalid login contract: {e}", file=sys.stderr)
+                return 1
 
         try:
             dates = DateContext.capture(task["date_window_days"], date_from)
-            validate_variable_recipe(recipe, dates)
         except ValueError as e:
             print(f"runner: invalid variable contract: {e}", file=sys.stderr)
             return 1
+        if task["mode"] != "manual":
+            try:
+                validate_variable_recipe(recipe, dates)
+            except ValueError as e:
+                print(f"runner: invalid variable contract: {e}", file=sys.stderr)
+                return 1
 
         # C6: the runner owns the per-run display: claim a display from the
         # configured range before the Run row exists (the row records it),
@@ -1252,23 +2084,36 @@ def _run_task(task_id: int, debug: bool = False, *, date_from=None) -> int:
                 # host, the loopback TCP listener on WSL2/WSLg where the X
                 # socket dir is not writable (display.x_display_ref_for).
                 os.environ["DISPLAY"] = display.x_display_ref_for(display_number)
-                credentials = _vault_preflight(task, db)
-                ctx = _RunContext(task, run_id, db, debug, credentials, api_url)
-                ctx.bcs.date_context = dates
-                files, aborted, pause_outcome = _run_recipe(ctx, recipe)
-                completed = not aborted
-                rows = db.list_downloads(run_id=run_id)
-                # The empty proof holds when at least one collection action
-                # ran and every started download_all completed empty under
-                # allow_empty (0/0 - no actions - is no proof).
-                ran = ctx.collection_actions_ran
-                proven = ctx.collection_actions_proven
-                empty_proven = ran > 0 and ran == proven
-                all_items_known = ctx.all_items_known
-                result = run_result(
-                    completed, rows, empty_proven, pause_outcome,
-                    all_items_known=all_items_known,
-                )
+                if task["mode"] == "manual":
+                    # Manual task mode: the user drives a plain browser on
+                    # the display stack (session hold); the recipe path
+                    # above never runs and no recipe is required.
+                    files, aborted, pause_outcome, empty_proven = \
+                        _run_manual_session(
+                            task, db, run_id, display_number, debug, api_url)
+                    completed = not aborted
+                    rows = db.list_downloads(run_id=run_id)
+                    result = run_result(completed, rows, empty_proven,
+                                        pause_outcome)
+                else:
+                    credentials = _vault_preflight(task, db)
+                    ctx = _RunContext(task, run_id, db, debug, credentials,
+                                      api_url)
+                    ctx.bcs.date_context = dates
+                    files, aborted, pause_outcome = _run_recipe(ctx, recipe)
+                    completed = not aborted
+                    rows = db.list_downloads(run_id=run_id)
+                    # The empty proof holds when at least one collection action
+                    # ran and every started download_all completed empty under
+                    # allow_empty (0/0 - no actions - is no proof).
+                    ran = ctx.collection_actions_ran
+                    proven = ctx.collection_actions_proven
+                    empty_proven = ran > 0 and ran == proven
+                    all_items_known = ctx.all_items_known
+                    result = run_result(
+                        completed, rows, empty_proven, pause_outcome,
+                        all_items_known=all_items_known,
+                    )
             except RunInterrupted:
                 # A shutdown signal (SIGTERM/SIGINT) reached the run: the
                 # teardown below reaps the display stack and finalizes the

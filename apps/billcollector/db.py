@@ -23,6 +23,32 @@ def now() -> str:
     return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
 
+# Task execution modes: 'auto' runs the recipe's step loop; 'manual' opens a
+# user-driven browser session (runner._run_manual_session) with vault
+# clipboard assist and recipe training.
+TASK_MODES = ("auto", "manual")
+
+
+def _normalize_mode(value):
+    """The task's execution mode, normalized and validated.
+
+    Whitespace- and case-insensitive; anything other than auto/manual is an
+    error (a silent default would hide a typo the operator typed)."""
+    mode = str(value if value is not None else "auto").strip().lower()
+    if mode not in TASK_MODES:
+        raise ValueError(
+            f"task mode must be one of {', '.join(TASK_MODES)} (got {mode!r})")
+    return mode
+
+
+def _normalize_start_url(value):
+    """The optional session start URL: None/blank -> None, else a stripped string."""
+    if value is None:
+        return None
+    url = str(value).strip()
+    return url or None
+
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS Task (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -42,6 +68,8 @@ CREATE TABLE IF NOT EXISTS Task (
     login_locked INTEGER NOT NULL DEFAULT 0,
     login_cycle_active INTEGER NOT NULL DEFAULT 0,
     login_pending_run_id INTEGER,
+    mode TEXT NOT NULL DEFAULT 'auto',
+    start_url TEXT,
     created_at TEXT,
     updated_at TEXT,
     UNIQUE (service, user)
@@ -144,6 +172,8 @@ class Database:
                 "login_locked": "INTEGER NOT NULL DEFAULT 0",
                 "login_cycle_active": "INTEGER NOT NULL DEFAULT 0",
                 "login_pending_run_id": "INTEGER",
+                "mode": "TEXT NOT NULL DEFAULT 'auto'",
+                "start_url": "TEXT",
             }.items():
                 if name not in cols:
                     self.conn.execute(
@@ -188,16 +218,19 @@ class Database:
 
     # ---- Task -------------------------------------------------------------
     def create_task(self, service, user, recipe_file=None, enabled=False,
-                    cron=None, profile_dir=None, date_window_days=90):
+                    cron=None, profile_dir=None, date_window_days=90,
+                    mode="auto", start_url=None):
         validate_window(date_window_days)
+        task_mode = _normalize_mode(mode)
+        start = _normalize_start_url(start_url)
         with self._lock:
             cur = self.conn.execute(
                 """INSERT INTO Task (service, user, recipe_file, enabled, cron, status,
-                                      profile_dir, date_window_days, created_at,
-                                      updated_at)
-                    VALUES (?, ?, ?, ?, ?, 'idle', ?, ?, ?, ?)""",
+                                      profile_dir, date_window_days, mode, start_url,
+                                      created_at, updated_at)
+                    VALUES (?, ?, ?, ?, ?, 'idle', ?, ?, ?, ?, ?, ?)""",
                 (service, user, recipe_file, int(bool(enabled)), cron,
-                 profile_dir, date_window_days, now(), now()),
+                 profile_dir, date_window_days, task_mode, start, now(), now()),
             )
             lastrowid = cur.lastrowid
             self.conn.commit()
@@ -223,6 +256,10 @@ class Database:
             return
         if "date_window_days" in fields:
             validate_window(fields["date_window_days"])
+        if "mode" in fields:
+            fields["mode"] = _normalize_mode(fields["mode"])
+        if "start_url" in fields:
+            fields["start_url"] = _normalize_start_url(fields["start_url"])
         fields["updated_at"] = now()
         cols = ", ".join(f"{k}=?" for k in fields)
         vals = list(fields.values()) + [task_id]

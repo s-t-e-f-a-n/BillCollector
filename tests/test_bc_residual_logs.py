@@ -67,7 +67,7 @@ elif source == "task":
     task_db.get_task.return_value = {
         "recipe_file": "synthetic", "service": "synthetic",
         "login_locked": 0, "login_pending_run_id": None,
-        "date_window_days": 90,
+        "date_window_days": 90, "mode": "auto", "start_url": None,
     }
     with patch.object(runner, "Database", return_value=task_db), \\
             patch.object(runner, "load_recipe", return_value=(True, None, None, {"services": []})), \\

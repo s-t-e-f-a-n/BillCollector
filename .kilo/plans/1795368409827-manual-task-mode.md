@@ -269,6 +269,27 @@ task-mock update (new `mode`/`start_url` columns). Baseline re-run
 (969 passed, 10 skipped, incl. the previously failing watcher test).
 Remaining: 3e (after task 4, per the protocol), 5, 6, 7.
 
+## Working-tree state (2026-11-26, after 3e)
+
+3a–3d and 4 are committed (f74dd95 db, 1313738 control, 24c464a
+runner manual branch, 5cf0e21 trainer, plus d3657b7/ccdc400 docs).
+3e is in the working tree (uncommitted): `runner.py`
+(`_manual_train_proposal` hook — never raises; no-op for missing/
+unparsable trace or a trace without a download event; on an invalid
+training result the raw trace is kept and the failure reported — plus
+the `capture_trace.json` / `recipe_proposal.yaml` naming constants,
+wired after the hold loop so every normal outcome trains the
+proposal) and `tests/test_bc_runner_manual.py` (9
+`TrainerHookTests` + `_DyingChromeProc` / `_FakeDownload` fakes,
+`_FakeCdpPlaywright.stop_error`). The proposal-step assertions are
+order-robust: the start-navigation record races the injected click +
+download across threads, so that goto may land before or after the
+wrapped trigger — the test asserts the invariants (skeleton, exactly
+one `expect_download` step wrapping the trigger click, closing
+`close`), not exact step indices. ruff clean; substep tests green
+(65 passed); full suite green (978 passed, 10 skipped, 142
+subtests). Remaining: 5, 6, 7.
+
 ## Implementation tasks (ordered)
 
 **Execution protocol (2026-11-23, after the context-limit failures):**
@@ -281,8 +302,9 @@ in one pass is what blew the previous two runs.
 
 1. **DB** — DONE (working tree, see state above).
 2. **Control protocol v2** — DONE (working tree, see state above).
- 3. **Runner manual branch** — 3a–3d DONE (working tree, 2026-11-26,
-    ruff + full pytest green); 3e stays after task 4. Broken down:
+ 3. **Runner manual branch** — 3a–3e DONE (2026-11-26, ruff + full
+     pytest green; 3a–3d + trainer committed, 3e in the working tree).
+     Broken down:
    - **3a Dispatch + minimal hold** (runner.py only): `_run_task`
      (runner.py:1160) routes `task['mode'] == 'manual'` to a new
      `_run_manual_session` BEFORE the recipe gate (runner.py:1190-1207
@@ -353,7 +375,7 @@ in one pass is what blew the previous two runs.
      deadline timeout with a trace (trace + proposal still written).
      Tests: trace with download -> proposal file written; none -> no
      proposal; timeout path writes the trace.
- 4. **Trainer** — DONE (working tree, 2026-11-26, ruff + full pytest
+ 4. **Trainer** — DONE (committed 2026-11-26, ruff + full pytest
     green): `trainer.py` (event mapping, wait_user skeleton,
     `expect_download` wrap, variable mapping, challenge-frame skip,
     `validate_recipe` gate) + `tests/test_bc_trainer.py` (13 tests).

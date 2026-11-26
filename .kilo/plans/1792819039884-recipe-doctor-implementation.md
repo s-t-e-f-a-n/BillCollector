@@ -299,6 +299,175 @@ kabeldeutschland**; the green target for closing this plan is the six
 active services (buhl, datev, nuernberger, winsim, freenet_mobilfunk,
 kabeldeutschland).
 
+### freenet_mobilfunk: Cloudflare Turnstile forensics (2026-11-21 → 2026-11-22)
+
+New failure mode (the 2026-10-24 triage predates it): the Auth0-hosted
+Keycloak password page (`id.freenet.de/u/login/password`) now carries a
+Cloudflare Turnstile widget (sitekey `0x4AAAAAAB4dArD76InbSj4t`,
+`appearance=interaction-only`, `retry=auto`) gating the "Anmelden"
+button. The run now reaches step 8 (password filled) — the old step-3
+overlay issue (checklist item 4) is superseded, the SP-consent iframe
+accepts cleanly — then stalls in the widget until the run times out.
+
+**Failure mechanism** (file-captured console+net, reproducible in every
+run): widget renders (`data-rendered=true`) → challenge issued
+(`POST .../h/b/fo/...` 200) → the client-computed attestation proof
+`GET .../h/b/pat/{id}/{ms}/{hash}` → **401** → `auto_timeout` retry →
+401 again. No token, button stays disabled, the interactive checkbox
+iframe never appears (the challenge fails before any interaction is
+demanded). Two worker console signals appear after the 401 in all runs
+(unknown whether a passing browser shows them too):
+`console error %c%d font-size:0;color:transparent NaN` (×2) and a CSP
+violation `Fetch API cannot load data:,.` (the challenge iframe's own
+CSP `connect-src` has no `data:`).
+
+**Environment facts**
+
+- Container = new image (deployed 2026-11-22 10:11Z),
+  `BC_BROWSER_CHANNEL=chrome`, real Chrome 158.0.8127.36 — the same
+  version as the local dev machine's Chrome.
+- Public IP identical on dev machine and NAS (79.198.232.152) → IP
+  reputation is not the differentiator between the user's passing
+  Windows browser and the failing Linux browsers.
+- Container fonts: 160 fonts installed 2026-11-22 12:40
+  (`ttf-mscorefonts-installer` → real Arial/Times/Comic Sans, plus
+  dejavu/liberation/ubuntu) — i.e. the 15:19/15:34 failing probe runs
+  already ran with fonts. `document.fonts.size` = 0 is NOT an anomaly:
+  it is 0 on example.com on every machine, fonts installed or not.
+- WebAudio works (`audio_ok`, `AudioContext` "running"), `plugins=5`,
+  `window.chrome` present, `webdriver=false`, UA-CH consistent in the
+  honest-Linux control (platform "Linux", Chrome 158 brands).
+- **WebGL = SwiftShader in both failing environments**:
+  `ANGLE (Google, Vulkan 1.3.0 (SwiftShader Device (Subzero)
+  (0x0000C0DE)), SwiftShader driver)` — NAS container AND local WSL2
+  Chrome. The user's passing Windows browser has a real GPU. This is
+  the main remaining environmental anomaly.
+
+**Test matrix** (fresh profile, headful Xvfb 1920x1080, de-DE,
+Europe/Berlin, 150 s observation; all runs: token_len=0,
+btn_disabled=true, iframes=0, result "stuck", `pat` 401)
+
+| # | Config (engine + identity) | Where | Result |
+|---|---|---|---|
+| 1 | playwright + chrome, baseline (honest Linux) | NAS 15:19 | stuck, pat 401 |
+| 2 | playwright + chrome, stealth (unmasked-WebGL-only spoof + `__pw` strip; ran before fonts) | NAS ~11:00–13:00 | stuck |
+| 3 | playwright + chrome, win (Windows UA + CDP `userAgentMetadataHint`) | NAS 14:00 | stuck — void: every one of 5 hint shapes yields `uad {platform:"", brands:[]}` (empty UA-CH is itself a detection signal; Playwright 1.63 has no `user_agent_metadata` option) → **Windows-identity path is dead** |
+| 4 | patchright + its own chromium-1248, baseline | NAS 15:34 | stuck, pat 401 |
+| 5 | **playwright + chrome, baseline — LOCAL WSL2 control** | dev machine 15:45 | **stuck, identical pat 401** → the failure is not container-specific: Playwright-driven Chrome 158 fails on Linux in both environments |
+| 6 | patchright + **chrome channel** (the production-relevant engine swap) | NAS 16:07 | stuck, pat 401 — **Patchright conclusively ruled out** (identical failure with its own chromium AND the real Chrome channel) |
+| 7 | playwright + chrome, **linuxgl** (honest Linux + full masked+unmasked WebGL spoof → Intel UHD 630 Mesa) | NAS 16:13 | stuck, pat 401 — spoof verified in effect (all four GPU params report the Mesa string, `__pw` keys stripped), so **H1 as a string-level spoof is dead** |
+
+**Patchright verdict (final):** the patchright stealth patches (CDP
+fixes, `__pw` strip) change nothing — identical `pat` 401 with its own
+chromium build (test #4) and with the real Chrome channel (test #6).
+The failure is not at the CDP-automation-flag level. Do not switch
+production to patchright; it buys nothing here.
+
+**Hypotheses (status after 2026-11-22)**
+
+- H1 (TESTED, REJECTED): the SwiftShader WebGL fingerprint.
+  Tested via the `linuxgl` variant (honest Linux identity + full
+  masked+unmasked WebGL spoof →
+  `ANGLE (Intel, Mesa Intel(R) UHD Graphics 630 (TGL GT2), OpenGL
+  4.6 (Core Profile) Mesa 24.0.5)`); the spoof was verified in
+  effect (all four GPU params report the Mesa string) yet the same
+  `pat` 401. String-level WebGL spoofing is not enough — either the
+  proof uses deeper WebGL signals (extension lists, pixel readback,
+  timing) or WebGL is not the deciding factor. Do not re-run test #7.
+- H2 (LEADING now): CDP-driven Chrome is detected below the flag
+  level (new Chrome 134+ CDP side-channels that patchright does not
+  cover). All 7 engine/identity variants fail identically, including
+  the local WSL2 control with a full desktop font set; only the
+  user's non-CDP Windows Chrome passes.
+  → Test: manual noVNC intervention on the container Chrome (same
+  SwiftShader browser, no CDP). If a human passes it, the environment
+  is fine and CDP is the cause.
+- H3: the `data:,`/CSP worker interaction is part of the proof —
+  unlikely (the CSP is the challenge's own, so it should apply in a
+  passing browser too); keep only as a fallback explanation.
+
+**Feasibility assessment (2026-11-22 16:33Z)**
+
+- Fully automatic (zero-human) passing: effectively ruled out. All
+  7 engine/identity/spoof variants fail identically at the
+  attestation level (`pat` 401 before any interaction is demanded),
+  incl. Patchright (own chromium AND real Chrome) and the local WSL2
+  control. The only untested differentiator left is the CDP
+  side-channel (H2); only the human-click test below can settle it.
+- Semi-automatic passing (one ~5 s click per run): feasible with
+  zero new code — the runner's `wait_user` step (C5.5, schema-
+  validated in methods.py, executed by
+  `runner.py:_execute_wait_user_step`) plus the existing ntfy deep
+  link + `/runs/<run_id>` noVNC session page covers the whole loop.
+  Gate: the human click must actually work in that browser (outcome
+  (a) of step 1 below).
+
+**Next-session procedure (ordered; updated 2026-11-22 16:33Z)**
+
+1. H2 test (the only open experiment; one challenge attempt,
+   budgeted per the probe-hygiene rule): run the freenet task on the
+   NAS; when it stalls at the Turnstile widget, open
+   `/runs/<run_id>` (noVNC, via the Paused 'Open session' link or
+   the ntfy deep link) and have the user click the widget by hand in
+   the same SwiftShader Chrome. Record exactly what the human sees —
+   in every failing run the widget failed BEFORE any interaction was
+   demanded, so the box may not appear at all. Outcomes:
+   a. Human passes (token issued, 'Anmelden' enables) → CDP-level
+      detection confirmed → step 2.
+   b. No clickable box appears, or the human attempt 401s too →
+      CDP-independent environment/egress proof failure; automated
+      passing from this IP is dead → step 3.
+2. If (a): ship the intervention recipe — one step change, zero new
+   code. Insert a `wait_user` step immediately BEFORE the 'Anmelden'
+   click, with a prompt like "freenet: open the noVNC session and
+   click the Cloudflare Turnstile box, then resume". The run pauses
+   (reason=wait_user) with the ntfy notification + session page; the
+   operator clicks (~5 s) and resumes; login and the PDF download
+   then run fully automatic. Do NOT use `until` on the 'Anmelden'
+   button: it is already visible (only disabled), so
+   `state="visible"` cannot gate on the token — plain `wait_user`
+   (no `until`) + resume is the correct form. If the operator resumes
+   before clicking, the next step fails (button still disabled) and
+   the usual step_failed pause/re-resume retries the click —
+   harmless, and the prompt must say "click first, then resume".
+   Keep the zero-human path alive at low cost (optional, only if it
+   matters): re-test ONLY if upstream Playwright/Patchright ships a
+   fix for the Chrome 134+ CDP side-channels (current 1.63 /
+   chromium-1248 are ruled out), and/or run the CDP probe on the
+   user's Windows + real-GPU machine — if CDP passes there, the fix
+   is a real-GPU launch environment, not a recipe change.
+3. If (b): stop all engine/identity work. Remaining options:
+   egress change (a different egress IP for this task), or accept
+   freenet as not automatable from this egress (manual/off-scope).
+4. Do NOT do further blind identity spoofing (test #3 is dead; the
+   Windows-identity path is dead with it; H1 WebGL string spoofing is
+   dead too).
+5. Probe hygiene: ≤ 2–3 challenge attempts per session (each probe
+   run consumes ~3–4 attempts incl. the auto_timeout retry) — repeated
+   `pat` 401s from the same IP can worsen its score.
+
+**Artifacts** (local `/tmp/kilo/`, NAS container `/tmp/`)
+
+- `freenet_probe.py` (both sides, md5-identical): variants
+  `baseline|stealth|win|linuxgl`, `PROBE_ENGINE=playwright|patchright`,
+  `PROBE_CHANNEL=chrome|`, fresh/existing profile, 150 s observation,
+  per-tick JSON summary.
+- Runners: `run_linuxgl.sh`, `run_pr_chrome.sh`, `run_matrix.sh`,
+  `run_sensor.sh`, `run_trace.sh`, `run_trace_pr.sh`; local control
+  copy `freenet_probe_local.py` (dev-machine paths) +
+  `probe_local_control.log`.
+- Logs (NAS container): `probe_trace.log` (#1), `probe_trace_pr.log`
+  (#4), `probe_pr_chrome.log` (#6), `ident_matrix.log` (UA-CH matrix),
+  `sensor.log` (sensor battery); snapshots `/tmp/probe_out*/`
+  (obs10/30/60/100 + final, HTML + PNG).
+- Patchright: package at `/tmp/patchright` in the container +
+  chromium-1248 build installed.
+- Xvfb: 127/128 = production (1280x1024); 129, 130–137 = probe
+  leftovers (killable, `pgrep -af Xvfb`).
+- Recipe status: **no recipe change needed for Turnstile** (it is a
+  launch-level problem, not a step-level one); the doctor loop for
+  freenet (checklist item 4) stays blocked until the widget passes.
+
 ### Per-service checklist (order: cheap wins first)
 
 1. **nuernberger** — re-target (not an overlay case).
@@ -339,8 +508,14 @@ kabeldeutschland).
     re-target step 9 to `get_by_role(link, "Rechnungen")` + `.first`
     (strict mode: two visible matches). — DONE (2026-10-25, run 30
     success; three iterations, see Stage 1b results).
-4. **freenet_mobilfunk** — overlay case (the force decision point).
-   Forensics: step 3 "Jetzt einloggen" is visible on the pre-login
+4. **freenet_mobilfunk** — SUPERSEDED (2026-11-22): the
+   overlay/force case is gone (the SP-consent iframe now accepts
+   cleanly); the real blocker is the Cloudflare Turnstile widget on
+   the Auth0 Keycloak password page. See the "freenet_mobilfunk:
+   Cloudflare Turnstile forensics" section above — the gate is the H2
+   human-click test, the intended fix is the `wait_user` intervention
+   step. The 2026-10-24 forensics below are historical reference.
+   Forensics (2026-10-24, superseded): step 3 "Jetzt einloggen" is visible on the pre-login
    page; the snapshot has no top-frame consent element — the
    SP-consent iframe content is invisible to the DOM scan (top-frame
    only) — and the recipe carries a commented-out consent step

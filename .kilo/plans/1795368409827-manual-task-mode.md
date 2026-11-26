@@ -1,0 +1,460 @@
+# Manual in-service tasks: user-driven browser sessions with vault credential assist and recipe training
+
+**Strategy (user, 2026-11-22):** two-fold. Track 1 keeps following the
+automatic challenge-passing plan
+(`1795365759338-freenet-turnstile-gate.md`) — untouched by this plan.
+Track 2 (this plan): services that automation cannot pass (freenet
+today) are defined as **manual** tasks. Running one opens a
+user-driven browser session *inside the daemon* — a plain desktop
+browser on the display stack, driven via the existing noVNC session
+page — where the user navigates to the document and the download lands
+in the normal Downloads pipeline. Two optional automatisms assist on
+the way: (a) vault → clipboard credential transfer (username,
+password, TOTP), and (b) training-data retrieval that produces a valid
+recipe for future automation.
+
+**Convergence with Track 1:** for a challenge-gated service the
+trainer's output is exactly the semi-automatic intervention recipe
+Track 1's Phase 2.2 describes (human passes the challenge once per
+session; everything after is automatic). If Track 1 later finds a
+zero-human path, the `wait_user` step is dropped from the generated
+recipe and the task switches to auto. The two tracks are independent;
+this plan does not block on, or modify, the Turnstile plan.
+
+## Locked decisions (with user, 2026-11-22)
+
+1. The session runs on the daemon display stack (Xvfb on the NAS) and
+   is driven through the existing noVNC session page
+   (`/runs/<run_id>`); the ntfy deep link opens it. No desktop sidecar.
+2. The session browser is **plain Chrome, no Playwright, no CDP
+   session** — it must behave exactly like a desktop browser to pass
+   typical Cloudflare challenges (user requirement). All documented
+   CDP checks target active sessions / CDP-dispatched clicks; neither
+   exists before the user opts in. Whether this egress passes the
+   challenge for a real human is settled by the Turnstile plan's
+   Phase 1 (no-CDP manual Chrome, 2026-11-24); the manual session
+   inherits that outcome (if 1b, no session design fixes an
+   environment-level challenge loop — that is the Turnstile plan's
+   Phase 3).
+3. Two-phase capture (user-approved): phase A = no CDP at all (user
+   passes the challenge and logs in). Phase B = a **"Start capture"**
+   button on the session page attaches to the already-running Chrome
+   (debug port enabled at launch, never connected during phase A —
+   attaching after a passed challenge cannot re-trigger it) and records
+   the rest of the session.
+4. Generated recipes are never auto-applied: deterministic trainer
+   output → `validate_recipe` → human review in the recipe editor →
+   existing `save_recipe` gate.
+5. Clipboard assist uses the **preflight cache** (user decision,
+   2026-11-22; a live per-click vault re-fetch was considered and
+   rejected): credentials are fetched once at session start; when the
+   vault was unavailable then, the buttons stay disabled for the whole
+   session (restart the session after unlocking the vault). The
+   **operator's browser clipboard is intentionally not used** (no JS
+   clipboard write, no noVNC clipboard sync): the daemon writes the
+   X11 CLIPBOARD directly via xclip on its own display, so the entire
+   transfer is button click + Ctrl+V in the noVNC view — no dependency
+   on noVNC toolbar behavior or browser clipboard permissions (the
+   noVNC viewer is an iframe; on a phone it has no usable local
+   clipboard at all).
+
+## Design
+
+### Data model
+
+- `Task.mode`: `TEXT NOT NULL DEFAULT 'auto'`, values `auto`/`manual`;
+  `Task.start_url`: `TEXT NULL` (optional session start URL). Additive
+  `ALTER TABLE` guarded by `PRAGMA table_info`, the existing migration
+  pattern (db.py:127-187). `db.create_task`/`db.update_task` accept
+  both. No Run schema change: a manual session is a Run row with
+  `pause_reason='manual'` while open.
+
+### Runner: manual session branch
+
+- `_run_task` (runner.py:1139+): when `task['mode'] == 'manual'`,
+  dispatch to a new `_run_manual_session` — **skips recipe resolution
+  entirely** (no recipe required; the runner.py:1190-1207 gate applies
+  only to auto mode).
+- **Vault preflight is optional** in manual mode: if the vault is
+  reachable, unlocked, and has the exact `<service> <user>` item,
+  credentials are cached for the clipboard buttons; otherwise the
+  session proceeds with the assist panel showing "credentials
+  unavailable" (a manual user may know the password).
+- **Browser launch**: plain Chrome subprocess (the same binary the
+  `chrome` channel resolves in `_launch_browser`, runner.py:402-437;
+  for a non-chrome channel, the Playwright chromium executable path,
+  launched without Playwright). Flags: `--user-data-dir=<task
+  profile>` (shares the profile with auto runs — a manual login
+  persists for later auto runs), `--download-path=<per-run staging
+  dir>` (under the run's data dir; verify the flag on container Chrome
+  158, fallback: write `download.default_directory` into the profile's
+  Preferences before launch — the profile is daemon-managed),
+  `--remote-debugging-port=<loopback port in the allocated display
+  range>`, `--no-first-run --no-default-browser-check`, de-DE /
+  Europe/Berlin as in auto mode, initial URL = start URL. **Start URL
+  resolution: vault item `url` (fetch_credentials returns it) →
+  `task.start_url` → blank tab** (with a session-page hint). Chrome is
+  a child of the runner process group (no `setsid`) so the existing
+  killpg paths (stop, SIGTERM, daemon shutdown) terminate it. If the
+  user closes the browser window, the child exit ends the run
+  (success if downloads landed, else `needs_attention`).
+- **Session hold**: Run row created (pid/display/novnc_port as today),
+  display stack started, then the existing pause machinery —
+  `pause.py:make_action_handlers` + `pause.py:252 pause_loop` with
+  `reason='manual'` and a prompt like "manual session for
+  <service> <user> is live — work in noVNC, then Finish". Deadline from
+  a new setting `manual_session_deadline_seconds` (default **3600**,
+  added to `DEFAULT_SETTINGS` config.py:68-83 + settings page). ntfy on
+  ready via a new `notify_manual_ready` (notify.py) — same deep link as
+  pauses. The existing Resume path (control-socket `resume`,
+  task_detail.py:230) is the Finish path; the session page adds a
+  labeled "Finish session" button.
+- **Download watcher** (thread in the runner): watches the
+  `--download-path` dir; on completion (`.crdownload` rename-away, or
+  size-stable for ~3 s) calls the existing `downloads.track_download`
+  (downloads.py:219) through a small adapter object exposing
+  `suggested_filename`, `url` (best effort: the CDP download event's
+  URL when capture is active, else the last known page URL, else
+  empty — verify `sanitize_url` tolerates empty), `save_as`. Dedup,
+  consumers, the `/downloads` page, and run-result accounting work
+  unchanged.
+- **Clipboard (control action `clipboard {field}`)**: the runner sets
+  the X11 CLIPBOARD on its own `DISPLAY` via `xclip` (new Dockerfile
+  dependency, see below). `username`/`password` come from the preflight
+  cache; `otp` triggers a **fresh** `vault.get_totp` (vault.py:86-93)
+  at click time (30 s validity). The password is never logged, never in
+  control responses, never in the trace (input   events record field
+  identity, never values). The clipboard is cleared (set to a space)
+  when the session ends. The transfer path is button → control socket
+  → xclip; the operator's browser clipboard is never involved (locked
+  decision 5).
+- **Capture (control action `capture_start`)**: `playwright
+  connect_over_cdp` to the launch flag's debug port → default context →
+  `context.add_init_script` with a capture-phase listener in every
+  frame recording `click` and `change` events as element metadata only
+  (tag, role, accessible name, label/placeholder, text excerpt, frame
+  URL, bounding rect — never field values). Runner-side: on every
+  navigation of any page, append to the in-memory trace a record
+  {url, title, ts} plus an element snapshot from the existing
+  `pause.py:75 scan_elements`; `page.on("download")` records the
+  download URL (feeds the watcher's adapter). Trace persisted to the
+  run's data dir as JSON (runfile).
+- **Finish / finalize**: on `resume` (or child exit / timeout): close
+  the CDP connection, kill Chrome, write the trace, and — **if the
+  trace contains a download event** — run the trainer (below) and store
+  the proposal in the run data dir. Run result: ≥1 new tracked
+  download → `success` + `collection_outcome='new_documents'`; zero
+  downloads → `success` + `proved_empty` (the user confirmed the
+  portal). Cancel/Stop keep the existing `cancelled`/`interrupted`
+  semantics; deadline timeout → `needs_attention` (the trace and any
+  proposal are still written).
+
+### Trainer (new module `apps/billcollector/trainer.py`)
+
+Deterministic trace → recipe YAML (no LLM; the doctor remains the
+fallback for portal drift, not for generation):
+
+- Output skeleton for a challenge-gated flow: step 1 `goto <start
+  url>`; step 2 `wait_user` with prompt
+  "<service>: log in manually (pass any challenge), then resume" —
+  this single step covers everything before capture (the challenge,
+  the login); captured events become subsequent steps; the final
+  download-triggering click is wrapped in `expect_download`.
+- Event mapping: `click` → `get_by_role`/`get_by_label`/`get_by_text`
+  from the recorded role/name (the same candidate logic `scan_elements`
+  already produces); `fill` → `{{USERNAME}}`/`{{PASSWORD}}`/`{{OTP}}`
+  via the label keyword map (reuse the codegen helper's
+  `VARIABLE_LABELS`, apps/helpers/BillCollectorHelpers.py:107-111) or a
+  review placeholder; intermediate navigation to a URL with no dynamic
+  tokens → prefer a `goto` step over re-playing the click (stable
+  while the session cookie is valid); clicks inside challenge frames
+  (frame URL containing `challenges.cloudflare.com`) → skipped (they
+  belong to the pre-capture phase).
+- Output is validated with `validate_recipe`; an invalid result is
+  reported with the raw trace kept in the runfiles. The trainer never
+  writes the recipe file — applying is the recipe editor's existing
+  save path (see UI).
+- Relationship to the codegen helper: `BillCollectorCreateRecipe_pw.py`
+  stays for offline/dev use; for in-service re-authoring (e.g.
+  kabeldeutschland's vodafone flow) the manual session supersedes the
+  codegen-browser workflow — same production profile, real downloads,
+  no separate login.
+
+### UI
+
+- **Task dialog** (ui/tasks.py): a **Mode** select (Auto/Manual,
+  default Auto, editable on add and edit). Manual: the
+  missing-recipe warning (ui/tasks.py:138-140) is suppressed; an
+  optional **Start URL** input is shown. Persists via the extended
+  `db.create_task`/`db.update_task`.
+- **Dashboard / task detail**: manual tasks show a "Manual" badge;
+  Run now (existing, already works for disabled tasks,
+  ui/dashboard.py:605) starts a session; a waiting manual run's row
+  reads "Session" instead of "Paused".
+- **Session page** (ui/session.py): for `pause_reason='manual'` the
+  waiting view shows an **assist panel** beside the noVNC tab:
+  credential buttons (Copy username / Copy password / Copy TOTP →
+  `clipboard` action; disabled with a hint when the preflight had no
+  vault item), **Start capture** (→ `capture_start`; disabled after
+  use, shows "Capturing"), a live status line (download count, capture
+  state — new control action `status`), and **Finish session** (→
+  `resume`). The Copilot tab is disabled before capture with the hint
+  "Start capture to enable". The ended view links a generated proposal
+  to the recipe editor (below).
+- **Recipe editor** (ui/recipes.py): supports `?proposal=<run_id>` —
+  loads the trainer output from the runfiles, read-only, with a banner
+  "Generated from run <id> — review, then save to activate"; saving
+  goes through the existing `save_recipe` validation gate. The task
+  switch to auto mode is the user's explicit action in the task dialog.
+- **Settings** (ui/settings.py): `manual_session_deadline_seconds`.
+
+### Control protocol (v1 → v2)
+
+New actions: `clipboard {field}`, `capture_start`,
+`status` → `{downloads, capture}`. Bump `PROTOCOL_VERSION` to 2 and
+update the protocol docstring (control.py:1-29). `resume`/`cancel`
+semantics unchanged.
+
+### Image / dependencies
+
+- Dockerfile apt list (Dockerfile:36-46): add **`xclip`**. No new
+  Python dependencies (Playwright is already present and is used only
+  for the post-capture CDP attach and `scan_elements`).
+- Dev WSL2 machine: verify `xclip` is available for local manual runs
+  (the display shim's X server); install if missing.
+
+### Security notes
+
+- Clipboard: X11 CLIPBOARD on a loopback-only display, protected by the
+  existing `vnc_password` gate; cleared at session end.
+- Debug port: loopback-only (Chrome default); only the daemon on the
+  same host can connect; never connected during phase A.
+- Trace: element metadata + URLs (sanitized) only; no field values, no
+  screenshots of the login page; stored in the run data dir like other
+  runfiles.
+
+## Working-tree state (2026-11-23, after the two context-limit runs)
+
+The working tree (uncommitted) already contains:
+
+- Task 1 (DB) and task 2 (control protocol v2) in full, with tests:
+  db.py + tests/test_bc_db.py (`mode`/`start_url`, migration,
+  create/update), control.py (`PROTOCOL_VERSION = 2`, v2 docstring with
+  the three manual actions) + tests/test_bc_control.py (new: version
+  handshake, reserved actions, dispatch of clipboard/capture_start/
+  status).
+- Task 3's plumbing: `manual_session_deadline_seconds` in
+  DEFAULT_SETTINGS (config.py), `CDP_BASE_PORT`/`cdp_port_for`
+  (display.py), `notify_manual_ready` (notify.py), `pause_loop` kwargs
+  `deadline_setting`/`deadline_default`/`notify_fn`/`handlers`/`tick`
+  (pause.py).
+
+`runner.py` is unchanged — `_run_manual_session` was never started;
+that is where the previous implementation run died (output context
+limit). A new implementation session must NOT reset the tree; it
+picks up at 3a. This planning session was read-only and could not run
+the suite, so the first implementation action is a baseline:
+`ruff check apps tests` + full pytest.
+
+## Working-tree state (2026-11-26, after task 4)
+
+Tasks 3a–3d and 4 are in the working tree (uncommitted): `runner.py`
+(`_run_manual_session`, `_ManualDownloadWatcher`, `_ManualCapture` +
+installer JS, clipboard handlers), `tests/test_bc_runner_manual.py`
+(incl. the 3b watcher-test race fix: rows are waited on until
+published, not read while `staged`), `trainer.py` +
+`tests/test_bc_trainer.py` (13 tests), and the residual-logs
+task-mock update (new `mode`/`start_url` columns). Baseline re-run
+2026-11-26: `ruff check apps tests` clean, full pytest green
+(969 passed, 10 skipped, incl. the previously failing watcher test).
+Remaining: 3e (after task 4, per the protocol), 5, 6, 7.
+
+## Implementation tasks (ordered)
+
+**Execution protocol (2026-11-23, after the context-limit failures):**
+one sub-step per implementation session. A session reads only its
+sub-step plus the design section it references, implements exactly
+that, runs `ruff check apps tests` + the sub-step's tests, and stops
+(commit per the dev-commits skill, user-confirmed). Never start
+sub-step N+1 in the same session as N — doing the whole runner branch
+in one pass is what blew the previous two runs.
+
+1. **DB** — DONE (working tree, see state above).
+2. **Control protocol v2** — DONE (working tree, see state above).
+ 3. **Runner manual branch** — 3a–3d DONE (working tree, 2026-11-26,
+    ruff + full pytest green); 3e stays after task 4. Broken down:
+   - **3a Dispatch + minimal hold** (runner.py only): `_run_task`
+     (runner.py:1160) routes `task['mode'] == 'manual'` to a new
+     `_run_manual_session` BEFORE the recipe gate (runner.py:1190-1207
+     is auto-only; no recipe required). Skeleton: keep the existing
+     create-run / display-stack / DISPLAY order (runner.py:1244-1254);
+     optional vault preflight (try/except -> None, never fails the
+     session); start-URL resolution (vault item `url` >
+     `task['start_url']` > blank tab); plain Chrome child (no setsid,
+     so the orchestrator's killpg, orchestrator.py:371, and the
+     runner's own SIGTERM teardown both reach it) with the design
+     section's flags incl. `--remote-debugging-port=
+     display.cdp_port_for(display, display_start)`; hold via the
+     already-landed `pause.pause_loop` kwargs (`reason='manual'`,
+     `deadline_setting='manual_session_deadline_seconds'`,
+     `notify_fn=notify.notify_manual_ready`, `handlers={}`, `tick` =
+     `proc.poll()` on the Chrome child -> return terminal
+     `"browser_closed"`); `_RunContext` with `page=None` is safe —
+     `build_pause_context`/`scan_elements` are already best-effort.
+     Finalize: kill the Chrome child, then reuse `_run_task`'s existing
+     finalization (runner.py:1260-1316): resume -> success path;
+     cancel -> `PauseOutcomeAbort('cancelled')`; timeout ->
+     `needs_attention`; browser_closed -> success when >=1 tracked
+     download row else `needs_attention`. Tests (new
+     tests/test_bc_runner_manual.py, mocked display/vault/chrome):
+     start-URL precedence; vault down -> session still starts; finish
+     N>0 -> success/new_documents; 0 -> proved_empty; timeout ->
+     needs_attention; browser exit ends the run.
+   - **3b Download watcher** (runner.py + tests only): thread watching
+     the `--download-path` staging dir (`.crdownload` rename-away, or
+     size-stable ~3 s) -> adapter exposing `suggested_filename`, `url`
+     (empty for now; 3d feeds it from the CDP download event),
+     `save_as` -> existing `downloads.track_download`
+     (downloads.py:219). Verify `sanitize_url` tolerates an empty url
+     (guard in the adapter if not). The watcher stops at session end;
+     rows flow into the existing result accounting unchanged. Tests:
+     rename tracked exactly once; duplicate content -> duplicate row,
+     no second publication.
+   - **3c Clipboard handler** (runner.py + tests only): the
+     `clipboard {field}` entry in the manual handler map (passed via
+     the `handlers` kwarg): `username`/`password` from the preflight
+     cache; `otp` -> fresh `vault.get_totp` (vault.py:86) at click
+     time; write the X11 CLIPBOARD via xclip on the session's DISPLAY;
+     clear the clipboard (space) at session end; the value never in
+     logs, control responses, or the trace; failures -> `ok:false`
+     with a clean error (no preflight credentials, xclip missing).
+     Also verify xclip exists on the dev WSL2 X server now (task 6's
+     check, pulled forward). Tests with a stubbed xclip: value
+     received; otp re-fetched per call; vault-absent -> ok:false;
+     password never in the response payload.
+   - **3d Capture + trace + status** (runner.py + tests only):
+     `capture_start` one-shot -> `playwright connect_over_cdp` to
+     `cdp_port_for(display)` -> default context -> `add_init_script`
+     phase-B listener (click/change element metadata only: tag, role,
+     name, label/placeholder, text excerpt, frame URL, rect — never
+     field values); runner-side trace: per navigation append
+     {sanitized url, title, ts} + `pause.scan_elements` snapshot;
+     `page.on("download")` records the download URL (feeds 3b's
+     adapter `url`); trace persisted as JSON to the run's data dir at
+     finalize; `status` handler -> `{downloads, capture}`; close the
+     CDP connection before killing Chrome. Unit-test the listener
+     script, the trace serialization, and the one-shot guard; the
+     live CDP attach is covered by Validation step 2.
+   - **3e Finalize: trainer hook + edge hardening** (runner.py +
+     tests; DO AFTER task 4): if the trace contains a download event
+     -> task 4's trainer -> `validate_recipe` -> proposal stored in
+     the run data dir (invalid -> reported, raw trace kept); edge
+     cases: child death mid-capture (CDP close degrades cleanly),
+     deadline timeout with a trace (trace + proposal still written).
+     Tests: trace with download -> proposal file written; none -> no
+     proposal; timeout path writes the trace.
+ 4. **Trainer** — DONE (working tree, 2026-11-26, ruff + full pytest
+    green): `trainer.py` (event mapping, wait_user skeleton,
+    `expect_download` wrap, variable mapping, challenge-frame skip,
+    `validate_recipe` gate) + `tests/test_bc_trainer.py` (13 tests).
+    Depends only on 3d's trace format — built after 3d, before 3e.
+5. **UI**: task dialog Mode/Start URL, dashboard/detail badge + labels,
+   session-page assist panel + proposal link, recipe-editor
+   `?proposal=`, settings entry, `notify_manual_ready` wiring.
+6. **Image**: Dockerfile `xclip`; verify `--download-path` on container
+   Chrome 158 (fallback: profile Preferences).
+7. Docs: README manual-mode section (env vars/settings, the two-phase
+   flow); codegen-helper note (superseded in-service by manual
+   capture).
+
+## Validation
+
+1. **Unit** (repo conventions, `ruff check apps tests` + full pytest):
+   - Trainer: synthetic trace (click/fill/navigation/download + a
+     challenge-frame event) → YAML passes `validate_recipe`; variable
+     mapping by label; `expect_download` wrapping of the trigger
+     click; `goto` preference for stable intermediate URLs; challenge
+     frame skipped; invalid-input trace → reported, no crash.
+   - DB: migration idempotency, `mode` default `auto`, round-trip
+     through `update_task`.
+   - Clipboard handler: stubbed xclip receives the value; `otp`
+     re-fetches per call; vault-absent → `ok:false` + clean error;
+     password never in the response payload.
+   - Watcher: `.crdownload` → final rename tracked exactly once;
+     duplicate content → duplicate row, no second publication.
+   - Manual branch (mocked display/vault/chrome): start-URL precedence
+     (vault url > start_url > blank); vault down → session still
+     starts; finish with N>0 downloads → success/new_documents; 0 →
+     proved_empty; timeout → needs_attention.
+2. **Integration (local dev machine, display shim)**:
+   - Manual task without a vault item (service `testmanual`): Run now
+     → session page with assist panel (credentials disabled), noVNC on
+     the start URL (local test HTTP page); download a file in the
+     browser → it appears in `/downloads` and the task's downloads;
+     Finish → success.
+   - With a vault item: clipboard buttons fill the X11 clipboard
+     (`xclip -o` check); TOTP fresh per click.
+   - End-to-end training: against the local test page (links + a
+     download), Start capture mid-session, click through, download →
+     Finish → proposal generated and valid → open in editor → save →
+     switch task to auto → the auto run executes the generated recipe
+     to a green download. This is the acceptance test for feature (b).
+3. **Pilot: freenet** (only after the Turnstile plan's Phase 0
+   cooldown — 2026-11-24+ — the session is a real challenge attempt
+   from the same IP and must not pollute the probe budget):
+   - Set the freenet task to manual (the existing auto recipe stays in
+     place, untouched). Run the session; pass the challenge in noVNC —
+     this doubles as the Turnstile plan's Phase 1 environment check on
+     the NAS container. Start capture after login; collect the invoice
+     PDF; Finish → review + save the proposal.
+   - Outcome: freenet collects documents in a guaranteed-working
+     semi-automatic mode (one noVNC login per run, then automatic),
+     independently of the Turnstile plan's zero-human outcome.
+
+## Rollout
+
+1. Commits per the dev-commits skill (user confirms each). The working
+   tree already holds (a) and (b); suggested split: (a) DB migration +
+   task model [in tree], (b) control v2 + session plumbing
+   [in tree], (c) 3a dispatch + hold, (d) 3b watcher, (e) 3c
+   clipboard, (f) 3d capture + trace, (g) trainer + 3e finalize hook,
+   (h) UI + settings, (i) Dockerfile xclip + docs.
+2. NAS deploy via the deploy skill (image rebuild for the xclip layer).
+3. freenet pilot (above) in a dedicated session, coordinated with the
+   Turnstile plan's phase ordering.
+4. Plan README updated on delivery; this file moves to `completed/`
+   after the pilot is green.
+
+## Risks
+
+- `--remote-debugging-port` as a fingerprint: accepted by the user;
+  documented CDP checks target active sessions, not an open loopback
+  port. If a future probe shows the flag itself causes the loop, drop
+  the flag and accept the degraded training data (history + downloads
+  only).
+- The generated recipe is as stale-prone as any recipe (portal drift):
+  the existing doctor loop and pause/re-resume handle it; the
+  `wait_user` login step keeps every run recoverable by the user.
+- The `wait_user` login step is bounded by the ordinary pause deadline
+  (default 1800 s): a slow manual login ends the run `needs_attention`
+  — acceptable, stated in the step prompt.
+- Chrome flags drift between versions: the `--download-path` and
+  `--remote-debugging-port` behaviors are verified in validation step 2
+  before the pilot.
+- Profile lock: manual and auto runs of the same task cannot overlap
+  (existing per-task flock); the shared profile's SingletonLock is
+  consistent across both modes.
+- xclip availability on the dev WSL2 X server is unverified (check in
+  task 6).
+
+## Out of scope
+
+- Track 1 work — owned by `1795365759338-freenet-turnstile-gate.md`.
+- Native desktop-browser sidecar (WSL2/Windows).
+- X11-level keystroke or pointer recording (phase A stays
+  CDP-free-by-design; the history DB is the phase-A fallback data
+  source, not a live recorder).
+- Auto-filling credentials (no CDP in phase A; clipboard only).
+- Automatic task switch to auto mode (explicit user action).
+- Concurrent manual sessions beyond the existing display range;
+  multi-operator sessions.

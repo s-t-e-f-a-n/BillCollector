@@ -77,6 +77,37 @@ def notify_pause(db, run, task):
     return False
 
 
+def notify_manual_ready(db, run, task):
+    """Push the manual-session-ready banner with the session deep link.
+
+    The manual session hold (manual task mode) is not an attention state:
+    the operator is expected to act now, in noVNC, so the title says the
+    session is live instead of "needs attention". Returns True on success."""
+    topic = (db.get_setting("ntfy_topic") or "").strip()
+    if not topic:
+        logger.info("No ntfy topic configured; skipping manual session push.")
+        return False
+    base_url = (db.get_setting("ui_base_url") or "").strip().rstrip("/")
+    deep_link = f"{base_url}/runs/{run['id']}" if base_url else f"/runs/{run['id']}"
+    service_user = f"{task['service']} {task['user']}".strip()
+    title = f"BillCollector: {service_user} session is live"
+    message = (run["pause_prompt"] or f"Run {run['id']} manual session live") + f"\n{deep_link}"
+    try:
+        response = requests.post(
+            f"{_ntfy_host()}/{topic}",
+            data=message.encode("utf-8"),
+            headers={"Title": title, "Priority": "4", "Tags": "bell"},
+            timeout=NTFY_TIMEOUT,
+        )
+        if response.status_code == 200:
+            logger.info(f"ntfy manual session push sent (topic {topic}, run {run['id']}).")
+            return True
+        logger.warning(f"ntfy manual session push failed: HTTP {response.status_code}")
+    except requests.exceptions.RequestException as e:
+        logger.warning(f"ntfy manual session push failed: {type(e).__name__}")
+    return False
+
+
 _RUN_MESSAGES = {
     "success": "A collector run finished successfully.",
     "failure": "A collector run failed. Check the BillCollector dashboard.",

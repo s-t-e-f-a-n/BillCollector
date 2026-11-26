@@ -67,6 +67,10 @@ if not os.environ.get("PLAYWRIGHT_BROWSERS_PATH"):
 # Values are strings to match the TEXT Settings table; parse at the call site.
 DEFAULT_SETTINGS = {
     "pause_deadline_seconds": "1800",    # 30 min hold before a pause aborts
+    # A manual session hold is a working session, not a stuck run: the
+    # operator is expected to log in and download in the browser, so the
+    # default hold is an hour.
+    "manual_session_deadline_seconds": "3600",
     "max_concurrency": "1",              # global runner semaphore
     "display_start": "99",               # first Xvfb display (:99)
     "display_count": "16",               # how many displays to scan when allocating

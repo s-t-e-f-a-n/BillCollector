@@ -36,6 +36,7 @@ logger = logging.getLogger("billcollector.display")
 
 WEBSOCKIFY_BASE_PORT = 6080  # websockify port = 6080 + (display - display_start)
 VNC_BASE_PORT = 5900         # x11vnc RFB port = 5900 + display
+CDP_BASE_PORT = 9222         # manual-session Chrome debug port = 9222 + (display - display_start)
 XVFB_DEFAULT_SCREEN = "1280x1024x24"
 NOVNC_WEB_DIR = Path("/usr/share/novnc")  # apt novnc web client (vnc.html)
 X_SOCKET_DIR = Path("/tmp/.X11-unix")
@@ -51,6 +52,16 @@ class DisplayError(Exception):
 def websockify_port_for(display, display_start):
     """Websockify (noVNC) port of a display within the configured range."""
     return WEBSOCKIFY_BASE_PORT + (display - display_start)
+
+
+def cdp_port_for(display, display_start):
+    """Chrome remote-debugging port of a manual session on a display.
+
+    The manual session's plain Chrome runs with ``--remote-debugging-port``
+    (loopback-only, the Chrome default) so the user can attach trace
+    capture mid-session; the port stays in the allocated display's port
+    family so concurrent sessions never collide."""
+    return CDP_BASE_PORT + (display - display_start)
 
 
 def lock_path_for(display, display_dir=None):

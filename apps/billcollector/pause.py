@@ -249,17 +249,31 @@ def make_action_handlers(ctx):
     }
 
 
-def pause_loop(ctx, reason, prompt, step_action_json, error, step_number=None):
+def pause_loop(ctx, reason, prompt, step_action_json, error, step_number=None,
+               *, deadline_setting="pause_deadline_seconds",
+               deadline_default=1800, notify_fn=None, handlers=None,
+               tick=None):
     """One pause: persist the context, push ntfy, serve the control socket.
 
     ``step_number`` is the failing step's recipe number, forwarded to the
     pause context (M3 decision 8); None for pauses without a step.
     Blocks in the waiting loop (main thread, between steps, so sync
     Playwright calls from the action handlers are safe). Returns
-    ``"resume"``, ``"cancel"`` or ``"timeout"``.
+    ``"resume"``, ``"cancel"`` or ``"timeout"`` (or the terminal outcome
+    string a ``tick`` callback returns).
+
+    The keyword arguments let the manual session hold (manual task mode)
+    reuse the loop with its own semantics: ``deadline_setting`` /
+    ``deadline_default`` select the hold deadline (a manual session is a
+    working session, not a stuck run), ``notify_fn`` replaces the ntfy
+    push (the manual session announces "session is live", not "needs
+    attention"), ``handlers`` replaces the Copilot action map (the manual
+    session serves the protocol v2 manual actions), and ``tick`` is called
+    once per waiting-loop iteration for the capture-event pump and the
+    child-exit check and may return a terminal outcome string.
     """
     db = ctx.db
-    deadline_seconds = int(db.get_setting("pause_deadline_seconds") or 1800)
+    deadline_seconds = int(db.get_setting(deadline_setting) or deadline_default)
     deadline_at = deadline_after(deadline_seconds)
     ctx.pause_count += 1
     ctx.last_pause_deadline = parse_ts(deadline_at)
@@ -268,10 +282,11 @@ def pause_loop(ctx, reason, prompt, step_action_json, error, step_number=None):
         ctx, reason, prompt, step_action_json, error, deadline_at, step_number)
     ctx.last_pause_context = context
     persist_pause(db, ctx.run_id, ctx.task["id"], reason, prompt, context, deadline_at)
-    notify.notify_pause(db, db.get_run(ctx.run_id), ctx.task)
+    (notify_fn or notify.notify_pause)(db, db.get_run(ctx.run_id), ctx.task)
 
     sock_path = control_sock_path(ctx.run_id)
-    server = ControlServer(sock_path, make_action_handlers(ctx))
+    server = ControlServer(
+        sock_path, handlers if handlers is not None else make_action_handlers(ctx))
     try:
         # server.start() binds the socket file; it is inside the try so a
         # shutdown signal (RunInterrupted) landing in the setup window
@@ -291,6 +306,11 @@ def pause_loop(ctx, reason, prompt, step_action_json, error, step_number=None):
                 return "resume"
             if server.cancel_requested:
                 return "cancel"
+            if tick is not None:
+                outcome = tick()
+                if outcome:
+                    logger.error(f"Run {ctx.run_id} hold ended ({reason}): {outcome}")
+                    return outcome
             if deadline_passed(deadline_at):
                 logger.error(
                     f"Run {ctx.run_id} pause deadline ({deadline_at}) exceeded")

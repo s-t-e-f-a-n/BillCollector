@@ -1,3 +1,10 @@
+Findings 15.11.2026
+- Vaultwarden / Bitwarden Caching after a change in the Web UI of the Vault (curl -sX POST "$BW_API_URL/sync?force=true"
+# expect: {"success":true, "data":{"title":"Syncing complete."}}) to be documented)
+
+
+
+
 1. User Centric
 Immediate Next Steps for the Project
 
@@ -68,3 +75,4 @@ Shifting the audience requires a deliberate change in how the project is present
 3. Tools
 Zähle die Python Dateien (ohne venv) und gib sie nach Verzeichnissen und Anzahl der Vorkommnisse sortiert aus:
 find . -name "*.py" -not -path '*/.*' -exec dirname {} \; | sort | uniq -c | sort -nr
+

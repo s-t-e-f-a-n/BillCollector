@@ -70,6 +70,7 @@ from .pause import pause_loop, scan_elements
 from .redaction import (failure_category, failure_record,
                         launch_failure_record, sanitize_url)
 from .recipes import load_recipe
+from .trainer import train_recipe
 from .variables import DateContext, expand_argument, validate_variable_recipe
 from .vault import (
     VAULT_MAX_ATTEMPTS,
@@ -786,6 +787,14 @@ _CAPTURE_INSTALLER_JS = r"""
 """.strip()
 
 
+# The manual session's runfile names (the run's data dir): the capture
+# trace written at session end, and - when the trace holds a download
+# event - the trainer's validated recipe proposal the recipe editor loads
+# for review (applying it is the editor's existing save path).
+_MANUAL_TRACE_FILENAME = "capture_trace.json"
+_MANUAL_PROPOSAL_FILENAME = "recipe_proposal.yaml"
+
+
 class _ManualCapture:
     """Phase B trace capture for a manual session (one-shot per run).
 
@@ -1011,7 +1020,7 @@ class _ManualCapture:
             self._pending_pages.append(page)
 
     def _write_trace(self):
-        path = config.RUN_DIR / str(self._run_id) / "capture_trace.json"
+        path = config.RUN_DIR / str(self._run_id) / _MANUAL_TRACE_FILENAME
         with self._lock:
             events = list(self._events)
             started = self._started
@@ -1031,6 +1040,42 @@ class _ManualCapture:
             logger.warning(
                 "Manual capture trace write failed (run %s): %s",
                 self._run_id, failure_record("capture_trace", e))
+
+
+def _manual_train_proposal(run_id, service, start_url=None):
+    """Session-end trainer hook: when the capture trace written at session
+    end contains a download event, train the deterministic recipe proposal
+    from it and store it in the run's data dir (3e).
+
+    Never raises - a training failure must not disturb the run end. A
+    missing or unparsable trace and a trace without a download event are
+    silent no-ops (phase A downloads and capture-less sessions have no
+    collection flow to train); an untrainable or invalid result is
+    reported, with the raw trace kept in the runfiles."""
+    trace_path = config.RUN_DIR / str(run_id) / _MANUAL_TRACE_FILENAME
+    try:
+        trace = json.loads(trace_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return
+    events = trace.get("events") if isinstance(trace, dict) else None
+    if not isinstance(events, list) or not any(
+            isinstance(e, dict) and e.get("type") == "download"
+            for e in events):
+        return
+    ok, error, text = train_recipe(trace, service, start_url)
+    if not ok:
+        logger.warning(
+            "Manual session training failed (run %s): %s - the raw trace "
+            "is kept in the run data dir", run_id, error)
+        return
+    proposal_path = config.RUN_DIR / str(run_id) / _MANUAL_PROPOSAL_FILENAME
+    try:
+        proposal_path.parent.mkdir(parents=True, exist_ok=True)
+        proposal_path.write_text(text, encoding="utf-8")
+    except OSError as e:
+        logger.warning(
+            "Manual session proposal write failed (run %s): %s",
+            run_id, failure_record("recipe_proposal", e))
 
 
 def _run_manual_session(task, db, run_id, display_number, debug, api_url):
@@ -1055,7 +1100,12 @@ def _run_manual_session(task, db, run_id, display_number, debug, api_url):
     :func:`_run_recipe`: files is the run's new download filenames; a
     cancel or a deadline timeout returns aborted=True with the terminal
     pause_outcome; a browser close returns pause_outcome='browser_closed'
-    (needs attention without downloads, a normal end with them)."""
+    (needs attention without downloads, a normal end with them).
+
+    At session end (every normal outcome, including the deadline timeout
+    and the browser close), a capture trace that holds a download event
+    trains the deterministic recipe proposal into the run's data dir
+    (3e); the recipe editor loads it for review."""
     credentials = _manual_vault_preflight(task, db)
 
     # Start URL: the vault item's login URL wins (the portal the item
@@ -1205,6 +1255,12 @@ def _run_manual_session(task, db, run_id, display_number, debug, api_url):
         # shutdown signal propagating through the hold takes this path
         # before the run teardown reaps the display stack.
         _stop_manual_browser(proc)
+
+    # Session end (every normal outcome: resume, cancel, the deadline
+    # timeout, and the browser close): the trace was written above, and a
+    # trace that holds a download event trains the recipe proposal into
+    # the run's data dir for review (3e).
+    _manual_train_proposal(run_id, task["service"], start_url)
 
     rows = db.list_downloads(run_id=run_id)
     files = [row["filename"] for row in rows if row["duplicate_of_id"] is None]

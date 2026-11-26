@@ -24,6 +24,14 @@ runner-side plumbing (console/download handlers, URL matching, pump,
 trace serialization, one-shot guard) runs without a browser;
 ``capture_start``/``status`` go through the real session hold with a
 fake CDP browser.
+
+3e (finalize: trainer hook + edge hardening): the session-end hook
+trains the deterministic recipe proposal from the capture trace when it
+holds a download event (validated YAML in the run's data dir; a
+trace without a download event writes none; a training failure is
+reported with the raw trace kept); the deadline timeout with a trace
+still writes the trace and the proposal, and the CDP teardown against
+an already-dead session browser degrades cleanly.
 """
 
 import hashlib
@@ -38,11 +46,14 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+import yaml
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "apps"))
 
 from billcollector import config, display, pause, runner  # noqa: E402
 from billcollector.control import ControlClient, ControlError  # noqa: E402
 from billcollector.db import Database  # noqa: E402
+from billcollector.recipes import validate_recipe  # noqa: E402
 from billcollector.redaction import sanitize_url  # noqa: E402
 from billcollector.vault import VaultAPIError  # noqa: E402
 
@@ -70,6 +81,37 @@ class _FakeChromeProc:
     def wait(self, timeout=None):
         self._exited = True
         return self.exit_code
+
+
+class _DyingChromeProc:
+    """A stand-in for the manual session's plain-Chrome child that stays
+    up until the test marks it dead (the user closing the window)."""
+
+    def __init__(self):
+        self.dead = False
+        self.terminated = False
+
+    def poll(self):
+        return 0 if self.dead else None
+
+    def terminate(self):
+        self.terminated = True
+        self.dead = True
+
+    def kill(self):
+        self.dead = True
+
+    def wait(self, timeout=None):
+        self.dead = True
+        return 0
+
+
+class _FakeDownload:
+    """A stand-in for the CDP download event object."""
+
+    def __init__(self, url, name):
+        self.url = url
+        self.suggested_filename = name
 
 
 class ManualSessionTests(unittest.TestCase):
@@ -786,19 +828,26 @@ class _FakeCdpBrowserType:
 
 class _FakeCdpPlaywright:
     """A stand-in for ``sync_playwright()``'s CDP attach path (the
-    live attach is covered by Validation step 2)."""
+    live attach is covered by Validation step 2). ``stop_error`` makes
+    ``stop`` raise (3e: the CDP teardown against a dead session
+    browser)."""
 
-    def __init__(self, context=None, attach_error=None):
+    def __init__(self, context=None, attach_error=None, stop_error=None):
         self.context = context
         self.attach_error = attach_error
+        self.stop_error = stop_error
         self.endpoint = None
         self.stopped = False
+        self.stop_calls = 0
         self.chromium = _FakeCdpBrowserType(self)
 
     def start(self):
         return self
 
     def stop(self):
+        self.stop_calls += 1
+        if self.stop_error is not None:
+            raise self.stop_error
         self.stopped = True
 
 
@@ -1263,6 +1312,377 @@ class CaptureWatcherUrlTests(unittest.TestCase):
         rows = self._wait_rows(1)
         self.assertEqual(len(rows), 1)
         self.assertEqual(rows[0]["url"], "")
+
+
+class TrainerHookTests(unittest.TestCase):
+    """3e: the session-end trainer hook (a capture trace that holds a
+    download event trains the recipe proposal into the run's data dir)
+    and the edge hardening (the deadline timeout with a trace; the CDP
+    teardown against an already-dead session browser)."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.tmp = Path(self._tmp.name)
+        self._old_db_file = config.DB_FILE
+        self._old_run_dir = config.RUN_DIR
+        self._old_profile_root = config.PROFILE_ROOT
+        self._old_display_dir = config.DISPLAY_DIR
+        config.DB_FILE = self.tmp / "bc.db"
+        config.RUN_DIR = self.tmp / "runs"
+        config.PROFILE_ROOT = self.tmp / "profiles"
+        config.DISPLAY_DIR = self.tmp / "displays"
+        config.DISPLAY_DIR.mkdir(parents=True)
+        self.db = Database(self.tmp / "bc.db")
+        self.task_id = self.db.create_task(
+            "svc", "u1", mode="manual",
+            start_url="http://task.example/start")
+        # No ntfy network access from the unit tests.
+        self.db.set_setting("ntfy_topic", "")
+        # Bound every hold: the default manual deadline is an hour, which a
+        # stuck test must not wait for.
+        self.db.set_setting("manual_session_deadline_seconds", "30")
+        self.popen_args = None
+        self.fake_proc = None
+        self.captures = []
+        self.results = []
+        # The real capture class, grabbed before the factory patch below.
+        self._real_capture = runner._ManualCapture
+
+    def tearDown(self):
+        config.DB_FILE = self._old_db_file
+        config.RUN_DIR = self._old_run_dir
+        config.PROFILE_ROOT = self._old_profile_root
+        config.DISPLAY_DIR = self._old_display_dir
+        self.db.close()
+        self._tmp.cleanup()
+
+    def _fake_popen(self, args, **kwargs):
+        self.popen_args = args
+        return self.fake_proc
+
+    @staticmethod
+    def _fake_subprocess_run(cmd, **kwargs):
+        """A no-op stand-in for ``subprocess.run`` (the session end's
+        xclip clipboard clear; its behavior is the 3c test's subject)."""
+        return subprocess.CompletedProcess(cmd, 0)
+
+    def _make_capture(self, run_id):
+        """The patched ``_ManualCapture`` factory: the real capture,
+        recorded so the test thread can feed it CDP events."""
+        capture = self._real_capture(run_id)
+        self.captures.append(capture)
+        return capture
+
+    def _run_task(self, fake_pw):
+        """One manual run_task with the environment and the CDP attach
+        stubbed (same pattern as the 3d tests), the capture instances
+        recorded for event injection."""
+        with mock.patch.object(runner, "_vault_preflight",
+                               return_value=None), \
+                mock.patch.object(runner, "_manual_browser_binary",
+                                  return_value="/fake/chrome"), \
+                mock.patch.object(runner.subprocess, "Popen",
+                                  side_effect=self._fake_popen), \
+                mock.patch.object(runner.subprocess, "run",
+                                  side_effect=self._fake_subprocess_run), \
+                mock.patch.object(display, "start_display_stack",
+                                  return_value=[]), \
+                mock.patch.object(runner, "sync_playwright",
+                                  side_effect=lambda: fake_pw), \
+                mock.patch.object(runner, "scan_elements",
+                                  return_value=[]), \
+                mock.patch.object(runner, "_ManualCapture",
+                                  side_effect=self._make_capture):
+            return runner.run_task(self.task_id)
+
+    @staticmethod
+    def _console_msg(payload):
+        """One in-page listener delivery over the prefixed console
+        channel (the 3d handler's delivery path)."""
+        class _Msg:
+            pass
+        msg = _Msg()
+        msg.type = "debug"
+        msg.text = runner._CAPTURE_CONSOLE_PREFIX + json.dumps(payload)
+        return msg
+
+    @staticmethod
+    def _click_payload():
+        return {"type": "click", "ts": 1.0,
+                "el": {"tag": "button", "role": "button",
+                       "name": "Download", "label": None,
+                       "text": "Download",
+                       "url": "https://portal.example/konto",
+                       "rect": None}}
+
+    def _capture_download(self):
+        """Feed the attached capture a click and a download event (the
+        CDP handlers' entry points), like a user clicking through to a
+        download in phase B."""
+        capture = self.captures[0]
+        capture._on_console(self._console_msg(self._click_payload()))
+        capture._on_download(_FakeDownload(
+            "https://portal.example/rechnung.pdf", "rechnung.pdf"))
+
+    def _send_actions(self, actions, on_capture_ok=None):
+        """Send control actions in order once the run's control socket
+        exists (like the 3c tests); after an ok capture_start response,
+        ``on_capture_ok`` runs before the next action (the CDP events are
+        injected while the hold is still open)."""
+        sock_path = pause.control_sock_path(1)
+        deadline = time.time() + 30
+        while not sock_path.exists():
+            if time.time() > deadline:
+                self.fail("control socket never appeared")
+            time.sleep(0.02)
+        client = ControlClient(sock_path)
+        for action, args in actions:
+            try:
+                response = client.request(action, **args)
+            except ControlError as e:
+                response = e
+            self.results.append(response)
+            if (action == "capture_start" and on_capture_ok is not None
+                    and isinstance(response, dict) and response.get("ok")):
+                on_capture_ok()
+
+    # -- session level ---------------------------------------------------
+
+    def test_trace_with_download_writes_proposal(self):
+        """A capture trace that holds a download event trains the recipe
+        proposal into the run's data dir: validated YAML, the run
+        referenced, the download-triggering click wrapped in
+        expect_download."""
+        self.fake_proc = _FakeChromeProc()
+        fake_pw = _FakeCdpPlaywright(
+            context=_FakeCdpContext(pages=[_FakeCdpPage()]))
+        thread = threading.Thread(
+            target=self._send_actions,
+            args=([("capture_start", {}), ("resume", {})],
+                  self._capture_download))
+        thread.start()
+        try:
+            exit_code = self._run_task(fake_pw)
+        finally:
+            thread.join(timeout=40)
+            self.assertFalse(thread.is_alive())
+        self.assertEqual(exit_code, 0)
+        self.assertEqual(self.db.get_run(1)["result"], "success")
+        # The trace was written with the injected click + download.
+        trace_path = config.RUN_DIR / "1" / runner._MANUAL_TRACE_FILENAME
+        payload = json.loads(trace_path.read_text(encoding="utf-8"))
+        self.assertTrue(payload["captured"])
+        self.assertEqual([e["type"] for e in payload["events"]
+                          if e["type"] in ("click", "download")],
+                         ["click", "download"])
+        # The proposal is in the run's data dir and passes the shared
+        # recipe gate.
+        proposal_path = (config.RUN_DIR / "1"
+                         / runner._MANUAL_PROPOSAL_FILENAME)
+        self.assertTrue(proposal_path.exists())
+        text = proposal_path.read_text(encoding="utf-8")
+        ok, error, _ = validate_recipe(text)
+        self.assertTrue(ok, error)
+        service = yaml.safe_load(text)["services"][0]
+        self.assertEqual(service["serviceName"], "svc")
+        self.assertIn("run 1", service["description"])
+        # Skeleton (goto the start URL, wait_user login) ... wrapped
+        # trigger ... close. The start-navigation event races the
+        # injected click + download across threads, so the goto for the
+        # start URL may land before or after the trigger: assert the
+        # invariants, not the exact step indices.
+        def methods(step):
+            return [(m.get("method"), m.get("arguments", []))
+                    for m in step["methods"]]
+        steps = service["steps"]
+        self.assertEqual(methods(steps[0])[0][0], "goto")
+        self.assertEqual(methods(steps[1])[0][0], "wait_user")
+        wrapped = [s for s in steps if any(
+            m.get("method") == "expect_download" for m in s["methods"])]
+        self.assertEqual(len(wrapped), 1)
+        self.assertEqual(methods(wrapped[0]["steps"][0]),
+                         [("get_by_role", [{"role": "button"},
+                                           {"name": "Download"},
+                                           {"exact": True}]),
+                          ("click", [])])
+        self.assertEqual(methods(steps[-1]), [("close", [])])
+
+    def test_trace_without_download_writes_no_proposal(self):
+        """A capture trace without a download event writes the trace but
+        no proposal (nothing to train)."""
+        self.fake_proc = _FakeChromeProc()
+        fake_pw = _FakeCdpPlaywright(
+            context=_FakeCdpContext(pages=[_FakeCdpPage()]))
+        thread = threading.Thread(
+            target=self._send_actions,
+            args=([("capture_start", {}), ("resume", {})], None))
+        thread.start()
+        try:
+            exit_code = self._run_task(fake_pw)
+        finally:
+            thread.join(timeout=40)
+            self.assertFalse(thread.is_alive())
+        self.assertEqual(exit_code, 0)
+        trace_path = config.RUN_DIR / "1" / runner._MANUAL_TRACE_FILENAME
+        payload = json.loads(trace_path.read_text(encoding="utf-8"))
+        self.assertTrue(payload["captured"])
+        self.assertFalse(any(e.get("type") == "download"
+                             for e in payload["events"]))
+        proposal_path = (config.RUN_DIR / "1"
+                         / runner._MANUAL_PROPOSAL_FILENAME)
+        self.assertFalse(proposal_path.exists())
+
+    def test_timeout_with_trace_writes_trace_and_proposal(self):
+        """The deadline timeout with a captured download still writes the
+        trace and the proposal; the run ends needs_attention."""
+        self.db.set_setting("manual_session_deadline_seconds", "2")
+        self.fake_proc = _FakeChromeProc()
+        fake_pw = _FakeCdpPlaywright(
+            context=_FakeCdpContext(pages=[_FakeCdpPage()]))
+        thread = threading.Thread(
+            target=self._send_actions,
+            args=([("capture_start", {})], self._capture_download))
+        thread.start()
+        try:
+            exit_code = self._run_task(fake_pw)
+        finally:
+            thread.join(timeout=40)
+            self.assertFalse(thread.is_alive())
+        self.assertEqual(exit_code, 1)
+        run = self.db.get_run(1)
+        self.assertEqual(run["result"], "needs_attention")
+        self.assertEqual(run["pause_reason"], "manual")
+        trace_path = config.RUN_DIR / "1" / runner._MANUAL_TRACE_FILENAME
+        payload = json.loads(trace_path.read_text(encoding="utf-8"))
+        self.assertTrue(payload["captured"])
+        self.assertTrue(any(e.get("type") == "download"
+                            for e in payload["events"]))
+        proposal_path = (config.RUN_DIR / "1"
+                         / runner._MANUAL_PROPOSAL_FILENAME)
+        self.assertTrue(proposal_path.exists())
+        ok, error, _ = validate_recipe(
+            proposal_path.read_text(encoding="utf-8"))
+        self.assertTrue(ok, error)
+
+    def test_child_death_during_capture_close_degrades(self):
+        """The session browser dying mid-capture (the user closes the
+        window): the CDP teardown against the dead browser degrades
+        cleanly, the run ends browser_closed, and the trace is still
+        written."""
+        self.fake_proc = _DyingChromeProc()
+        fake_pw = _FakeCdpPlaywright(
+            context=_FakeCdpContext(pages=[_FakeCdpPage()]),
+            stop_error=RuntimeError("browser gone"))
+
+        def close_browser():
+            # The window closes mid-capture: the child exits, the CDP
+            # endpoint with it.
+            self.fake_proc.dead = True
+
+        thread = threading.Thread(
+            target=self._send_actions,
+            args=([("capture_start", {})], close_browser))
+        thread.start()
+        try:
+            exit_code = self._run_task(fake_pw)
+        finally:
+            thread.join(timeout=40)
+            self.assertFalse(thread.is_alive())
+        self.assertEqual(exit_code, 1)
+        run = self.db.get_run(1)
+        self.assertEqual(run["result"], "needs_attention")
+        # The teardown reached the CDP close and survived its failure.
+        self.assertEqual(fake_pw.stop_calls, 1)
+        # The trace was still written (the attach had landed before the
+        # death); no download event, so no proposal.
+        trace_path = config.RUN_DIR / "1" / runner._MANUAL_TRACE_FILENAME
+        payload = json.loads(trace_path.read_text(encoding="utf-8"))
+        self.assertTrue(payload["captured"])
+        proposal_path = (config.RUN_DIR / "1"
+                         / runner._MANUAL_PROPOSAL_FILENAME)
+        self.assertFalse(proposal_path.exists())
+        # The already-dead child was not terminated again.
+        self.assertFalse(self.fake_proc.terminated)
+
+    # -- the hook itself ---------------------------------------------------
+
+    def _write_trace(self, run_id, payload):
+        path = config.RUN_DIR / str(run_id) / runner._MANUAL_TRACE_FILENAME
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(payload), encoding="utf-8")
+        return path
+
+    @staticmethod
+    def _events_with_download():
+        return [{"type": "navigation",
+                 "url": "https://portal.example/login", "title": None,
+                 "ts": 1.0, "elements": []},
+                {"type": "click", "ts": 2.0,
+                 "el": {"tag": "button", "role": "button",
+                        "name": "Download", "label": None,
+                        "text": "Download",
+                        "url": "https://portal.example/konto",
+                        "rect": None}},
+                {"type": "download", "url": "https://portal.example/d.pdf",
+                 "suggested_filename": "d.pdf", "ts": 3.0}]
+
+    @staticmethod
+    def _payload(run_id, events):
+        return {"run_id": run_id, "captured": True, "started_at": None,
+                "ended_at": None, "events": events}
+
+    def test_hook_trains_and_writes_proposal(self):
+        """The hook's happy path: a trace with a download event trains
+        the validated proposal into the run's data dir."""
+        events = self._events_with_download()
+        self._write_trace(9, self._payload(9, events))
+        runner._manual_train_proposal(
+            9, "svc", "https://portal.example/login")
+        path = config.RUN_DIR / "9" / runner._MANUAL_PROPOSAL_FILENAME
+        self.assertTrue(path.exists())
+        ok, error, _ = validate_recipe(path.read_text(encoding="utf-8"))
+        self.assertTrue(ok, error)
+
+    def test_hook_without_trace_file_is_a_noop(self):
+        runner._manual_train_proposal(9, "svc")  # must not raise
+        self.assertFalse(
+            (config.RUN_DIR / "9" / runner._MANUAL_PROPOSAL_FILENAME)
+            .exists())
+
+    def test_hook_with_trace_without_download_is_a_noop(self):
+        events = self._events_with_download()[:-1]  # the click, no download
+        self._write_trace(9, self._payload(9, events))
+        runner._manual_train_proposal(9, "svc")
+        self.assertFalse(
+            (config.RUN_DIR / "9" / runner._MANUAL_PROPOSAL_FILENAME)
+            .exists())
+
+    def test_hook_with_unparsable_trace_is_a_noop(self):
+        path = self._write_trace(9, self._payload(9, []))
+        path.write_text("{not json", encoding="utf-8")
+        runner._manual_train_proposal(9, "svc")  # must not raise
+        self.assertFalse(
+            (config.RUN_DIR / "9" / runner._MANUAL_PROPOSAL_FILENAME)
+            .exists())
+
+    def test_hook_invalid_result_reported_trace_kept(self):
+        """A training failure is reported with the trainer's error; no
+        proposal is written and the raw trace stays in the runfiles."""
+        events = self._events_with_download()
+        path = self._write_trace(9, self._payload(9, events))
+        with mock.patch.object(runner, "train_recipe",
+                               return_value=(
+                                   False, "synthetic failure", None)):
+            with self.assertLogs(
+                    "billcollector.runner", level="WARNING") as logs:
+                runner._manual_train_proposal(9, "svc")
+        self.assertTrue(any("synthetic failure" in line
+                            for line in logs.output))
+        self.assertFalse(
+            (config.RUN_DIR / "9" / runner._MANUAL_PROPOSAL_FILENAME)
+            .exists())
+        self.assertEqual(
+            json.loads(path.read_text(encoding="utf-8"))["events"], events)
 
 
 if __name__ == "__main__":

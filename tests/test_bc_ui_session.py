@@ -46,10 +46,13 @@ confirmation dialog). The tests drive the ``status`` payload (the line +
 the clipboard state), the ``capture_start`` dispatch (success disables the
 button "Capturing" and a capture-on payload enables the Copilot tab +
 renders the Copilot view; failure re-enables the button), the ``resume`` /
-``cancel`` dispatch, and the ``status`` ControlError degrade (a notify,
+ ``cancel`` dispatch, and the ``status`` ControlError degrade (a notify,
 never a crash). Plus the ``proposal_url`` unit cases (manual + the
 proposal file -> the editor link; no file / non-manual / missing task ->
-None).
+None). The ended view offers the **Review generated recipe** link (the
+editor with the proposal preloaded) only for an ended ``manual`` run
+whose run dir holds the proposal file - never for a non-manual pause
+(even with the file present) and never without the file.
 """
 
 import asyncio
@@ -232,6 +235,35 @@ def _seed_ended_with_pause(db, tmp_path, result="cancelled",
                   pause_reason=pause_reason,
                   pause_context=json.dumps(context),
                   notes="Paused at the login step")
+    return task, run
+
+
+def _isolate_run_dir(tmp_path, monkeypatch) -> Path:
+    """Point the page's ``config.RUN_DIR`` at a per-test dir: every UI
+    test gets a fresh DB (run ids restart at 1), so the session-shared
+    ``RUN_DIR`` would leak a sibling test's runfiles into a
+    missing-file assertion."""
+    run_dir_root = tmp_path / "runs"
+    monkeypatch.setattr(config, "RUN_DIR", run_dir_root)
+    return run_dir_root
+
+
+def _seed_ended_manual(db, tmp_path, monkeypatch, with_proposal: bool):
+    """An ended **manual** run (the ``pause_reason='manual'`` column
+    survives the finish): the task in ``mode='manual'``, the run result
+    set; the trainer's proposal file lands in the isolated run's data
+    dir only when ``with_proposal`` (a capture trace without a download
+    event trains none)."""
+    run_dir_root = _isolate_run_dir(tmp_path, monkeypatch)
+    task = db.create_task("svc-g", "user1", enabled=False, mode="manual")
+    run = db.create_run(task)
+    if with_proposal:
+        run_dir = run_dir_root / str(run)
+        run_dir.mkdir(parents=True, exist_ok=True)
+        (run_dir / session.MANUAL_PROPOSAL_FILENAME).write_text(
+            "steps: []\n", encoding="utf-8")
+    db.update_run(run, result="success", ended_at="2026-10-11 08:00:00",
+                  pause_reason="manual")
     return task, run
 
 
@@ -992,7 +1024,7 @@ async def test_ended_step_failed_run_offers_the_repair_recipe_link(
 
 
 async def test_ended_wait_user_run_has_no_repair_recipe_link(user, testdb,
-                                                             tmp_path):
+                                                              tmp_path):
     """A ``wait_user`` pause is not a step failure: the ended view offers
     no **Repair recipe** link (the YAML path)."""
     task, run = _seed_ended_with_pause(testdb, tmp_path,
@@ -1003,6 +1035,62 @@ async def test_ended_wait_user_run_has_no_repair_recipe_link(user, testdb,
     (badge,) = user.find(marker="session-state").elements
     assert badge.text == "ended"
     await user.should_not_see(marker="session-repair")
+
+
+# ---- the ended view: the Review generated recipe link (manual 5e) --------
+
+async def test_ended_manual_run_offers_the_review_generated_recipe_link(
+        user, testdb, tmp_path, monkeypatch):
+    """The pause columns survive the finish: an ended ``manual`` run whose
+    run dir holds the trainer's proposal offers the **Review generated
+    recipe** link (the editor with the proposal preloaded)."""
+    task, run = _seed_ended_manual(testdb, tmp_path, monkeypatch,
+                                   with_proposal=True)
+    await _login(user, testdb)
+    await user.open(f"/runs/{run}")
+
+    (badge,) = user.find(marker="session-state").elements
+    assert badge.text == "ended"
+    (link,) = user.find(marker="session-proposal").elements
+    assert link.text == "Review generated recipe"
+    assert link._props["href"] == f"/recipes/svc-g?proposal={run}"
+
+
+async def test_ended_manual_run_without_the_proposal_has_no_review_link(
+        user, testdb, tmp_path, monkeypatch):
+    """An ended manual run whose capture trace held no download event (the
+    trainer wrote no proposal file) offers no **Review generated recipe**
+    link."""
+    task, run = _seed_ended_manual(testdb, tmp_path, monkeypatch,
+                                   with_proposal=False)
+    await _login(user, testdb)
+    await user.open(f"/runs/{run}")
+
+    (badge,) = user.find(marker="session-state").elements
+    assert badge.text == "ended"
+    await user.should_not_see(marker="session-proposal")
+
+
+async def test_ended_non_manual_run_has_no_review_link(user, testdb,
+                                                       tmp_path,
+                                                       monkeypatch):
+    """A non-manual ended run (``step_failed``) never offers the proposal
+    link, even with a proposal file present in its run dir; its pause
+    offers the **Repair recipe** link instead."""
+    task, run = _seed_ended_with_pause(testdb, tmp_path)
+    run_dir_root = _isolate_run_dir(tmp_path, monkeypatch)
+    run_dir = run_dir_root / str(run)
+    run_dir.mkdir(parents=True, exist_ok=True)
+    (run_dir / session.MANUAL_PROPOSAL_FILENAME).write_text(
+        "steps: []\n", encoding="utf-8")
+    await _login(user, testdb)
+    await user.open(f"/runs/{run}")
+
+    (badge,) = user.find(marker="session-state").elements
+    assert badge.text == "ended"
+    await user.should_not_see(marker="session-proposal")
+    (link,) = user.find(marker="session-repair").elements
+    assert link._props["href"] == f"/recipes/svc-p?run={run}"
 
 
 if __name__ == "__main__":

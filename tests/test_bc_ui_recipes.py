@@ -17,7 +17,14 @@ the re-parsed YAML), and the existing Save flow then writes the file
 + the ``recipe(<service>): ...`` commit (the D5.4 pattern). The
 not-applicable states show the disabled picker + a hint: a failed
 step without a locator prefix (``goto``) and a non-``step_failed``
-pause (``wait_user``).
+ pause (``wait_user``).
+
+Manual task mode 5e: opened with ``?proposal=<run_id>`` (the session
+page's **Review generated recipe** link), the editor preloads the run's
+trainer proposal (``recipe_proposal.yaml`` in the run's data dir) under
+the review banner; a missing run or a run without a proposal file shows
+a hint and the current recipe, and saving the preloaded proposal runs
+through the existing Validate -> Save gate unchanged.
 """
 
 import asyncio
@@ -37,6 +44,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "apps"))
 from billcollector import config, gitcommit  # noqa: E402
 from billcollector.db import Database  # noqa: E402
 from billcollector.orchestrator import Orchestrator  # noqa: E402
+from billcollector.runner import MANUAL_PROPOSAL_FILENAME  # noqa: E402
+from billcollector.trainer import train_recipe  # noqa: E402
 from billcollector.ui import auth  # noqa: E402
 
 GOOD_PASSWORD = "ui-test-pass-1"
@@ -563,6 +572,173 @@ async def test_wait_user_pause_disables_the_picker_with_a_hint(user, testdb,
     assert len(user.find(marker="recipe-candidate-row").elements) == 1
     (use1,) = user.find(marker="recipe-use-1").elements
     assert not use1.enabled
+
+
+# ---- manual mode 5e: the proposal review path (?proposal=<run_id>) ------
+
+PROPOSAL_START = "https://portal.example/login"
+PROPOSAL_PAGE = "https://portal.example/konto"
+PROPOSAL_LISTING = "https://portal.example/rechnungen"
+
+
+def _proposal_trace(run_id: int) -> dict:
+    """A synthetic capture trace (the runner's ``capture_trace.json``
+    shape) that trains a valid proposal: the start navigation, the
+    navigation-triggering click, the invoice click, and the download
+    event (the trainer's skeleton + ``expect_download`` output)."""
+    return {
+        "run_id": run_id, "captured": True, "started_at": None,
+        "ended_at": None,
+        "events": [
+            {"type": "navigation", "url": PROPOSAL_START, "title": None,
+             "ts": 1.0, "elements": []},
+            {"type": "click", "ts": 2.0,
+             "el": {"tag": "a", "role": "link", "name": "Rechnungen",
+                    "label": None, "text": "Rechnungen", "url": PROPOSAL_PAGE,
+                    "rect": None}},
+            {"type": "navigation", "url": PROPOSAL_LISTING, "title": None,
+             "ts": 3.0, "elements": []},
+            {"type": "click", "ts": 4.0,
+             "el": {"tag": "a", "role": None, "name": None, "label": None,
+                    "text": "Rechnung 2026", "url": PROPOSAL_LISTING,
+                    "rect": None}},
+            {"type": "download", "url": PROPOSAL_LISTING,
+             "suggested_filename": "rechnung_2026.pdf", "ts": 5.0},
+        ],
+    }
+
+
+def _seed_proposal_run(tmp_path, monkeypatch, testdb, service: str,
+                       with_proposal: bool) -> dict:
+    """The current recipe + an ended manual run (the session page's
+    **Review generated recipe** link target); the trainer's proposal
+    (``train_recipe`` on the synthetic trace) is written to the run's
+    data dir only when ``with_proposal`` (a trace without a download
+    event trains none). The run's data dir is isolated under ``tmp_path``
+    (every UI test gets a fresh DB, so run ids restart at 1 - the
+    session-shared ``RUN_DIR`` would leak a sibling test's proposal into
+    a missing-file assertion)."""
+    seed = _seed_recipe(tmp_path, monkeypatch, testdb, service)
+    run_dir_root = tmp_path / "runs"
+    monkeypatch.setattr(config, "RUN_DIR", run_dir_root)
+    run = testdb.create_run(seed["task"])
+    testdb.update_run(run, result="success", ended_at="2026-10-15 08:00:00",
+                      pause_reason="manual")
+    if with_proposal:
+        ok, error, text = train_recipe(_proposal_trace(run), service,
+                                       start_url=PROPOSAL_START)
+        assert ok, error
+        run_dir = run_dir_root / str(run)
+        run_dir.mkdir(parents=True, exist_ok=True)
+        (run_dir / MANUAL_PROPOSAL_FILENAME).write_text(text,
+                                                        encoding="utf-8")
+        seed["proposal_text"] = text
+    seed["run"] = run
+    return seed
+
+
+async def test_proposal_preload_loads_the_proposal_with_the_banner(
+        user, testdb, tmp_path, monkeypatch):
+    """Opened with ``?proposal=<run_id>``: the editor preloads the run's
+    trainer proposal (not the current recipe) under the review banner
+    (manual mode 5e)."""
+    service = "svc-proa"
+    seed = _seed_proposal_run(tmp_path, monkeypatch, testdb, service,
+                              with_proposal=True)
+    await _login(user, testdb)
+    await user.open(f"/recipes/{service}?proposal={seed['run']}")
+
+    (banner,) = user.find(marker="recipe-proposal-banner").elements
+    assert banner.text == (f"Generated from run {seed['run']} — review, "
+                           "then save to activate")
+    await user.should_not_see(marker="recipe-proposal-hint")
+    (editor,) = user.find(marker="recipe-editor").elements
+    assert editor.value == seed["proposal_text"]
+    assert editor.value != _recipe(service)
+    # The step tree re-parsed the proposal (the wait_user skeleton step
+    # is not part of the current recipe).
+    await user.should_see(content="Manual login (pass any challenge).")
+
+
+async def test_proposal_hint_for_an_unknown_run_id(user, testdb, tmp_path,
+                                                   monkeypatch):
+    """``?proposal=<id>`` for a run that does not exist: the hint is
+    shown and the editor loads the current recipe (the proposal path
+    never breaks the editor)."""
+    service = "svc-prob"
+    _seed_recipe(tmp_path, monkeypatch, testdb, service)
+    await _login(user, testdb)
+    await user.open(f"/recipes/{service}?proposal=99999")
+
+    (hint,) = user.find(marker="recipe-proposal-hint").elements
+    assert "No run with id 99999 exists" in hint.text
+    await user.should_not_see(marker="recipe-proposal-banner")
+    (editor,) = user.find(marker="recipe-editor").elements
+    assert editor.value == _recipe(service)
+
+
+async def test_proposal_hint_for_a_run_without_the_file(user, testdb,
+                                                        tmp_path,
+                                                        monkeypatch):
+    """``?proposal=<id>`` for a real run whose capture trace trained no
+    proposal (no download event): the hint is shown and the editor loads
+    the current recipe."""
+    service = "svc-proc"
+    seed = _seed_proposal_run(tmp_path, monkeypatch, testdb, service,
+                              with_proposal=False)
+    await _login(user, testdb)
+    await user.open(f"/recipes/{service}?proposal={seed['run']}")
+
+    (hint,) = user.find(marker="recipe-proposal-hint").elements
+    assert "No generated recipe proposal for this run" in hint.text
+    await user.should_not_see(marker="recipe-proposal-banner")
+    (editor,) = user.find(marker="recipe-editor").elements
+    assert editor.value == _recipe(service)
+
+
+async def test_saving_a_preloaded_proposal_goes_through_the_existing_gate(
+        user, testdb, tmp_path, monkeypatch):
+    """Saving the preloaded proposal runs the existing Validate -> Save
+    flow unchanged (manual mode 5e): the proposal text is written to the
+    recipe file, the success result shows, and the post-save Run now
+    section is built."""
+    service = "svc-prod"
+    testdb.set_setting("git_commit_enabled", "false")
+    seed = _seed_proposal_run(tmp_path, monkeypatch, testdb, service,
+                              with_proposal=True)
+    await _login(user, testdb)
+    await user.open(f"/recipes/{service}?proposal={seed['run']}")
+
+    user.find(marker="recipe-save").click()
+
+    assert seed["path"].read_text(encoding="utf-8") == seed["proposal_text"]
+    (result,) = user.find(marker="recipe-result").elements
+    assert result.text == f"Saved {seed['path'].name}."
+    assert "committed" not in result.text
+    assert len(user.find(marker="recipe-run-now").elements) == 1
+
+
+async def test_saving_a_broken_preloaded_proposal_writes_nothing(
+        user, testdb, tmp_path, monkeypatch):
+    """A preloaded proposal broken while fine-tuning: Validate and Save
+    show the error and write nothing (the existing gate, unchanged)."""
+    service = "svc-roe"
+    seed = _seed_proposal_run(tmp_path, monkeypatch, testdb, service,
+                              with_proposal=True)
+    await _login(user, testdb)
+    await user.open(f"/recipes/{service}?proposal={seed['run']}")
+
+    (editor,) = user.find(marker="recipe-editor").elements
+    editor.value = "services: [broken"
+    user.find(marker="recipe-validate").click()
+    (result,) = user.find(marker="recipe-result").elements
+    assert "invalid YAML" in result.text
+
+    user.find(marker="recipe-save").click()
+    (result,) = user.find(marker="recipe-result").elements
+    assert "invalid YAML" in result.text
+    assert seed["path"].read_text(encoding="utf-8") == _recipe(service)
+    await user.should_not_see(marker="recipe-run-now")
 
 
 if __name__ == "__main__":

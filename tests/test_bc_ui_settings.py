@@ -32,6 +32,7 @@ NEW_PASSWORD = "new-test-pass-9"
 TEXT_FIELDS = (
     ("ntfy_topic", "bc-topic-test", "bc-topic-test"),
     ("pause_deadline_seconds", "2700", "2700"),
+    ("manual_session_deadline_seconds", "7200", "7200"),
     ("max_concurrency", "2", "2"),
     ("display_start", "101", "101"),
     ("download_dir", "/data/downloads", "/data/downloads"),
@@ -67,14 +68,26 @@ async def test_settings_page_shows_the_current_values(user, testdb):
     unset keys) and the switch reflects git_commit_enabled."""
     testdb.set_setting("ntfy_topic", "bc-topic-seeded")
     testdb.set_setting("pause_deadline_seconds", "3600")
+    testdb.set_setting("manual_session_deadline_seconds", "5400")
     testdb.set_setting("git_commit_enabled", "true")
     await _login(user, testdb)
     await user.open("/settings")
 
     assert _field(user, "ntfy_topic").value == "bc-topic-seeded"
     assert _field(user, "pause_deadline_seconds").value == "3600"
+    assert _field(user, "manual_session_deadline_seconds").value == "5400"
     (switch,) = user.find(marker="set-git_commit_enabled").elements
     assert switch.value is True
+
+
+async def test_manual_session_deadline_defaults_to_an_hour(user, testdb):
+    """A fresh install (no Settings row) pre-fills the manual session
+    deadline with the DEFAULT_SETTINGS value (3600 s), not an empty
+    field."""
+    assert testdb.get_setting("manual_session_deadline_seconds") == "3600"
+    await _login(user, testdb)
+    await user.open("/settings")
+    assert _field(user, "manual_session_deadline_seconds").value == "3600"
 
 
 @pytest.mark.parametrize(

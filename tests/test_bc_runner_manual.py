@@ -1001,6 +1001,40 @@ class CapturePlumbingTests(unittest.TestCase):
         self.assertEqual(urls, ["https://start.example/",
                                 "https://popup.example/"])
 
+    def test_primary_page_none_without_attached_pages(self):
+        self.assertIsNone(self.capture.primary_page())
+
+    def test_primary_page_is_the_newest_open_page(self):
+        first = _FakeCdpPage()
+        second = _FakeCdpPage("https://second.example/")
+        self.capture._attach_page(first)
+        self.capture._attach_page(second)
+        self.assertIs(self.capture.primary_page(), second)
+
+    def test_primary_page_skips_closed_pages(self):
+        first = _FakeCdpPage()
+        second = _FakeCdpPage("https://second.example/")
+        self.capture._attach_page(first)
+        self.capture._attach_page(second)
+        second._closed = True  # the front tab closed: fall back to the last
+        self.assertIs(self.capture.primary_page(), first)
+        first._closed = True
+        self.assertIsNone(self.capture.primary_page())
+
+    def test_primary_page_skips_a_page_whose_closed_check_raises(self):
+        # A dead CDP session makes is_closed() raise: that page is skipped,
+        # not an error (the operator still has other tabs).
+        first = _FakeCdpPage()
+        broken = _FakeCdpPage("https://broken.example/")
+
+        def _raise_closed():
+            raise RuntimeError("connection closed")
+
+        broken.is_closed = _raise_closed
+        self.capture._attach_page(first)
+        self.capture._attach_page(broken)
+        self.assertIs(self.capture.primary_page(), first)
+
     def test_one_shot_guard(self):
         self.capture._pw = object()
         with self.assertRaises(RuntimeError) as ctx:

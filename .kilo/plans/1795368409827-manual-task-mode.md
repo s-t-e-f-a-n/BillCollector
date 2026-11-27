@@ -363,6 +363,21 @@ Remaining: 5c (dashboard/task-detail badges/labels), 5d (session page
 manual waiting view), 5e (proposal review path), 5f (after-capture
 Copilot + settings), 6 (image), 7 (docs).
 
+## Working-tree state (2026-11-27, after 5c)
+
+5c landed as a tests-only commit — the in-tree UI code verified as-is,
+no UI-side defect found. tests/test_bc_ui_dashboard.py: a manual
+task's row carries the ``manual`` flag (the body slot's teal Manual
+badge), a waiting manual run's ``status_label`` reads "Session" while
+an auto waiting row stays "waiting" and an idle manual row keeps the
+bare label, and the rows keep their service/user position (the
+standing constraint). tests/test_bc_ui_task_detail.py: the header's
+Manual badge renders only for ``mode='manual'``; the pause card reads
+"Session" for a manual hold (``pause_reason='manual'``) and "Paused"
+for every other pause. ruff clean; both files green (52 passed).
+Remaining: 5d (session page manual waiting view), 5e (proposal review
+path), 5f (after-capture Copilot + settings), 6 (image), 7 (docs).
+
 ## Implementation tasks (ordered)
 
 **Execution protocol (2026-11-23, after the context-limit failures):**

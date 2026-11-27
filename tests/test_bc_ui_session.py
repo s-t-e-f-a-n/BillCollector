@@ -35,7 +35,7 @@ pause - in the waiting view's pause banner and in the ended view (the
 pause columns survive the resume) - and never for the other pause
 reasons (``wait_user`` ...).
 
-Manual task mode (3f): a waiting run whose ``pause_reason`` is
+Manual task mode (5d): a waiting run whose ``pause_reason`` is
 ``manual`` renders the noVNC-first **session view** instead of the
 Copilot-first pause view - the "Session" banner, the noVNC-active tabs,
 the disabled Copilot tab + the enable hint, and the session assist card
@@ -706,7 +706,7 @@ async def test_empty_elements_shows_the_novnc_hint(user, testdb, tmp_path,
     await user.should_not_see(marker="session-badge-1")
 
 
-# ---- the manual session waiting view (manual task mode 3f) ---------------
+# ---- the manual session waiting view (manual task mode 5d) ---------------
 
 def test_proposal_url_points_at_the_run_proposal():
     """A ``manual`` run whose run dir holds the proposal file links the

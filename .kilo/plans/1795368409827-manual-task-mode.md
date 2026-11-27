@@ -85,10 +85,12 @@ this plan does not block on, or modify, the Turnstile plan.
   for a non-chrome channel, the Playwright chromium executable path,
   launched without Playwright). Flags: `--user-data-dir=<task
   profile>` (shares the profile with auto runs — a manual login
-  persists for later auto runs), `--download-path=<per-run staging
-  dir>` (under the run's data dir; verify the flag on container Chrome
-  158, fallback: write `download.default_directory` into the profile's
-  Preferences before launch — the profile is daemon-managed),
+persists for later auto runs), `--download-path=<per-run staging
+   dir>` (under the run's data dir; verified 2026-11-27: ignored on
+   container Chrome 158 — the fallback, `download.default_directory`
+   written into the profile's Preferences before launch by
+   `_set_download_preference`, is the effective mechanism; the profile
+   is daemon-managed),
   `--remote-debugging-port=<loopback port in the allocated display
   range>`, `--no-first-run --no-default-browser-check`, de-DE /
   Europe/Berlin as in auto mode, initial URL = start URL. **Start URL
@@ -220,8 +222,8 @@ semantics unchanged.
 - Dockerfile apt list (Dockerfile:36-46): add **`xclip`**. No new
   Python dependencies (Playwright is already present and is used only
   for the post-capture CDP attach and `scan_elements`).
-- Dev WSL2 machine: verify `xclip` is available for local manual runs
-  (the display shim's X server); install if missing.
+- Dev WSL2 machine: `xclip` verified present for local manual runs
+  (2026-11-27, the display shim's X server).
 
 ### Security notes
 
@@ -418,6 +420,37 @@ parameterization, the seeded value pre-fills the Runs card, and a fresh
 install shows the DEFAULT_SETTINGS default (3600). ruff clean; the
 three files green (106 passed). Remaining: 6 (image), 7 (docs).
 
+## Working-tree state (2026-11-27, after 6)
+
+Task 6 (image) landed in the working tree (uncommitted): the Dockerfile
+apt list gained `xclip` (the manual session's clipboard credential
+assist; the display-stack comment updated), and the `--download-path`
+verification (plan risk: Chrome flag drift) ran against the dev WSL2
+Chrome 158.0.8127.36 — the same build the container's stable .deb
+installs (Docker is unavailable on the dev machine, so the local binary
+stands in; the dev machine's manual session uses it anyway). Findings:
+(1) `--download-path` is **ignored** by Chrome 158 (a throttled
+attachment download landed in the OS default `~/Downloads`, not the
+flag's dir), (2) `--remote-debugging-port` still works (CDP answers on
+loopback), (3) the profile's `download.default_directory` preference
+redirects the download to the staging dir and wins over the last-used
+directory on a used profile — it is the effective mechanism, (4) xclip
+is present on the dev WSL2 machine and round-trips on the display
+shim's X server (`:0`). runner.py: new `_set_download_preference`
+(merges the key into the persistent profile's `Default/Preferences`,
+rewritten per run — the staging dir is per-run; an unreadable
+Preferences file is replaced; the `--download-path` flag stays in the
+launch args, documented as ignored by 158 so a future Chrome that
+honors it targets the same dir) called before launch after
+`_ensure_pdf_preference`; the docstring references to the
+`--download-path` staging dir now read "download staging dir". Tests
+(tests/test_bc_runner_manual.py): `test_launch_flags` asserts the
+profile's Preferences carry the per-run staging dir; new
+`DownloadPreferenceTests` (creates the file when missing, merges the
+existing JSON, rewrites the key per run, replaces an unreadable file).
+ruff clean; full suite green (1026 passed, 10 skipped, 142 subtests).
+Remaining: 7 (docs).
+
 ## Implementation tasks (ordered)
 
 **Execution protocol (2026-11-23, after the context-limit failures):**
@@ -584,8 +617,14 @@ in one pass is what blew the previous two runs.
     sub-steps verify and test it, they do not rewrite it (a small
     UI-side fix is allowed only when a test proves a real defect, and
     must stay within the sub-step's files).
-6. **Image**: Dockerfile `xclip`; verify `--download-path` on container
-   Chrome 158 (fallback: profile Preferences).
+ 6. **Image** — DONE (2026-11-27, ruff + full pytest green, see the
+    state section above): Dockerfile `xclip`; `--download-path`
+    verified **ignored** on Chrome 158.0.8127.36 (the container's
+    stable build) — the profile's `download.default_directory`
+    preference is the effective mechanism (new
+    `runner._set_download_preference`, verified to win over the
+    last-used dir on a used profile); dev WSL2 xclip present and
+    round-trips on the display shim.
 7. Docs: README manual-mode section (env vars/settings, the two-phase
    flow); codegen-helper note (superseded in-service by manual
    capture).
@@ -662,9 +701,11 @@ in one pass is what blew the previous two runs.
 - The `wait_user` login step is bounded by the ordinary pause deadline
   (default 1800 s): a slow manual login ends the run `needs_attention`
   — acceptable, stated in the step prompt.
-- Chrome flags drift between versions: the `--download-path` and
-  `--remote-debugging-port` behaviors are verified in validation step 2
-  before the pilot.
+- Chrome flags drift between versions: verified 2026-11-27 on Chrome
+  158.0.8127.36 — `--download-path` is ignored (the profile's
+  `download.default_directory` preference is the effective mechanism,
+  rewritten per run before launch) and `--remote-debugging-port` works
+  on loopback. Re-verify if the container's Chrome major moves.
 - Profile lock: manual and auto runs of the same task cannot overlap
   (existing per-task flock); the shared profile's SingletonLock is
   consistent across both modes.

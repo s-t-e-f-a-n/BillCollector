@@ -12,9 +12,10 @@ subtitle title:
   confirm field makes it its own form)
 - **Notifications** - ``ntfy_topic`` (opt-in push notifications),
   ``ui_base_url`` (base for the pause deep links)
-- **Runs** - ``pause_deadline_seconds``, ``max_concurrency`` (takes
-  effect on the next daemon start - the semaphore is built at
-  construction), ``display_start``
+- **Runs** - ``pause_deadline_seconds``,
+  ``manual_session_deadline_seconds`` (manual task mode),
+  ``max_concurrency`` (takes effect on the next daemon start - the
+  semaphore is built at construction), ``display_start``
 - **Storage & session** - ``download_dir``, ``vnc_password`` (optional
   RFB auth second layer)
 - **Vault** - the vault API ``vault_api_url`` / ``vault_api_host``
@@ -57,6 +58,10 @@ FIELDS = (
      "LAN-absolute URL (e.g. http://<nas-lan-ip>:8766) so links open on a "
      "phone on your network."),
     ("pause_deadline_seconds", "Pause deadline (seconds)", "int", ""),
+    ("manual_session_deadline_seconds",
+     "Manual session deadline (seconds)", "int",
+     "How long a manual session may stay open before the deadline ends "
+     "it (needs attention)."),
     ("max_concurrency", "Max concurrency", "int",
      "Takes effect on the next daemon start."),
     ("display_start", "Display start", "int", ""),
@@ -187,6 +192,7 @@ def register_settings(db: Database) -> None:
                 ui.label("Runs").classes("text-subtitle1")
                 with ui.column().classes("w-full gap-4"):
                     for key in ("pause_deadline_seconds",
+                                "manual_session_deadline_seconds",
                                 "max_concurrency", "display_start"):
                         k, label, kind, hint = _field_spec(key)
                         controls[key] = field_row(label, k, kind, hint)

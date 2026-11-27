@@ -27,6 +27,15 @@ disabled with a hint, the YAML path): a non-``step_failed`` pause
 (``wait_user``, ``download_failed``), a missing/corrupt context, a
 context without a step number, or a step the replacement does not
 apply to (no locator prefix, nested ``expect_download`` step).
+
+Manual task mode 3f: opened with ``?proposal=<run_id>`` (the session
+page's **Review generated recipe** link), the editor preloads the
+session's trained **recipe proposal** (``recipe_proposal.yaml`` in the
+run's data dir, written by the session-end trainer when the capture
+trace held a download event) with a banner - the editor stays fully
+editable (the operator fine-tunes), and the existing Validate -> Save
+-> git commit flow activates it. A missing run or a run without a
+proposal file shows a hint and the current recipe instead.
 """
 
 import json
@@ -38,6 +47,7 @@ from nicegui import ui
 from .. import config, gitcommit
 from ..db import Database
 from ..orchestrator import Orchestrator
+from ..runner import MANUAL_PROPOSAL_FILENAME
 from ..recipes import (apply_candidate_to_step, load_recipe, parse_steps,
                        repair_target, save_recipe, validate_recipe)
 from .auth import require_auth
@@ -167,6 +177,38 @@ def register_recipe_editor(db: Database, orchestrator: Orchestrator) -> None:
         state = "" if path.exists() else " (missing)"
         tasks = [t for t in db.list_tasks() if t["service"] == service]
 
+        # ---- Proposal preload (?proposal=<run_id>, manual mode 3f) ------
+        proposal_param = request.query_params.get("proposal")
+        try:
+            proposal_run_id = int(proposal_param) \
+                if proposal_param is not None else None
+        except (TypeError, ValueError):
+            proposal_run_id = None
+        proposal_run = db.get_run(proposal_run_id) \
+            if proposal_run_id is not None else None
+        proposal_text = None
+        proposal_hint = None
+        if proposal_run_id is not None and proposal_run is None:
+            proposal_hint = (f"No run with id {proposal_run_id} "
+                             "exists; the recipe below is the current "
+                             "one.")
+        elif proposal_run is not None:
+            proposal_path = config.RUN_DIR / str(proposal_run_id) \
+                / MANUAL_PROPOSAL_FILENAME
+            if proposal_path.is_file():
+                try:
+                    proposal_text = proposal_path.read_text(
+                        encoding="utf-8")
+                except OSError:
+                    proposal_hint = ("The generated recipe proposal "
+                                     "could not be read; the recipe "
+                                     "below is the current one.")
+            else:
+                proposal_hint = (
+                    "No generated recipe proposal for this run (the "
+                    "session trace had no download event to train "
+                    "from); the recipe below is the current one.")
+
         with ui.row().classes("w-full items-center gap-3"):
             ui.label(f"Recipe: {service}").classes("text-h6")
             ui.label(f"{path.name}{state}").classes("text-slate-400")
@@ -177,6 +219,14 @@ def register_recipe_editor(db: Database, orchestrator: Orchestrator) -> None:
                 f"{t['service']} / {t['user'] or '—'}" for t in tasks)
             ui.label(f"Tasks: {task_list}").classes("text-slate-400") \
                 .mark("recipe-tasks")
+        if proposal_text is not None:
+            ui.label(
+                f"Generated from run {proposal_run_id} — review, then "
+                "save to activate").classes("text-emerald-400") \
+                .mark("recipe-proposal-banner")
+        elif proposal_hint is not None:
+            ui.label(proposal_hint).classes("text-slate-400") \
+                .mark("recipe-proposal-hint")
 
         # ---- Failure panel (?run=<run_id>, M3 S2.3, decision 7) ----------
         run_param = request.query_params.get("run")
@@ -283,8 +333,13 @@ def register_recipe_editor(db: Database, orchestrator: Orchestrator) -> None:
                 ui.label("Step tree").classes("text-subtitle1")
                 tree_body = ui.column().classes("w-full gap-1 text-sm")
             with ui.column().classes("flex-grow items-start gap-2"):
+                # The proposal (manual mode 3f) preloads over the
+                # current recipe; the editor stays fully editable
+                # either way.
                 editor = ui.codemirror(
-                    value=text or "", language="YAML"
+                    value=proposal_text if proposal_text is not None
+                    else text or "",
+                    language="YAML"
                 ).classes("w-full h-[480px]").mark("recipe-editor")
                 editor.set_theme("oneDark")
                 result_label = ui.label().mark("recipe-result")

@@ -66,7 +66,8 @@ from .interrupt import RunInterrupted
 from .login import is_login, login_options, settle_attempt, validate_login_recipe
 from .methods import locator_arguments
 from .pagestate import PageState
-from .pause import pause_loop, scan_elements
+from .pause import (make_capture_action_handlers, pause_loop,
+                    scan_elements)
 from .redaction import (failure_category, failure_record,
                         launch_failure_record, sanitize_url)
 from .recipes import load_recipe
@@ -791,8 +792,10 @@ _CAPTURE_INSTALLER_JS = r"""
 # trace written at session end, and - when the trace holds a download
 # event - the trainer's validated recipe proposal the recipe editor loads
 # for review (applying it is the editor's existing save path).
+# MANUAL_PROPOSAL_FILENAME is the public contract with the UI (the session
+# page's ended-view link and the recipe editor's ?proposal= loader).
 _MANUAL_TRACE_FILENAME = "capture_trace.json"
-_MANUAL_PROPOSAL_FILENAME = "recipe_proposal.yaml"
+MANUAL_PROPOSAL_FILENAME = "recipe_proposal.yaml"
 
 
 class _ManualCapture:
@@ -838,6 +841,21 @@ class _ManualCapture:
     def active(self):
         """True while the CDP attach is live (the ``status`` payload)."""
         return self._pw is not None
+
+    def primary_page(self):
+        """The newest not-closed attached page (None while no page is
+        open). The manual Copilot handlers act on this page: the operator
+        drives one main tab, so the newest live page is the one in front
+        (a closed page is skipped, not an error)."""
+        with self._lock:
+            pages = list(self._pages)
+        for page in reversed(pages):
+            try:
+                if not page.is_closed():
+                    return page
+            except Exception:
+                continue
+        return None
 
     def start(self, port):
         """One-shot CDP attach (main thread only).
@@ -1068,7 +1086,7 @@ def _manual_train_proposal(run_id, service, start_url=None):
             "Manual session training failed (run %s): %s - the raw trace "
             "is kept in the run data dir", run_id, error)
         return
-    proposal_path = config.RUN_DIR / str(run_id) / _MANUAL_PROPOSAL_FILENAME
+    proposal_path = config.RUN_DIR / str(run_id) / MANUAL_PROPOSAL_FILENAME
     try:
         proposal_path.parent.mkdir(parents=True, exist_ok=True)
         proposal_path.write_text(text, encoding="utf-8")
@@ -1178,20 +1196,26 @@ def _run_manual_session(task, db, run_id, display_number, debug, api_url):
         """Control action ``capture_start`` (protocol v2): the one-shot
         CDP attach to the session browser; from then on the trace (clicks,
         changes, navigations, download URLs) is recorded for recipe
-        training. A second call fails with a clean error (the capture is
-        never re-attached mid-session); a failed attach leaves the session
-        running without capture."""
+        training, and the manual Copilot actions (screenshot / elements /
+        click / fill / press / drag on the attached page) join the session
+        hold's handler map. A second call fails with a clean error (the
+        capture is never re-attached mid-session); a failed attach leaves
+        the session running without capture."""
         capture.start(cdp_port)
+        handlers.update(make_capture_action_handlers(capture))
         return {"capture": True}
 
     def status():
         """Control action ``status`` (protocol v2): the session page's
-        live status line (tracked download count, capture state)."""
+        live status line (tracked download count, capture state, the
+        session-start credential availability - locked decision 5: the
+        preflight result is fixed for the whole session)."""
         rows = db.list_downloads(run_id=run_id)
         return {
             "downloads": len(
                 [row for row in rows if row["duplicate_of_id"] is None]),
             "capture": capture.active,
+            "credentials": credentials is not None,
         }
 
     def tick():
@@ -1219,17 +1243,20 @@ def _run_manual_session(task, db, run_id, display_number, debug, api_url):
         ctx = _RunContext(task, run_id, db, debug, credentials, api_url)
         prompt = (f"manual session for {task['service']} {task['user']} is "
                   "live — work in noVNC, then Finish")
+        # The session hold serves resume/cancel, the clipboard assist (3c),
+        # and the capture + status actions (3d); capture_start adds the
+        # manual Copilot actions to this map at attach time (the pause
+        # loop reads the map per request, so the update is live).
+        handlers = {"clipboard": clipboard,
+                    "capture_start": capture_start,
+                    "status": status}
         outcome = pause_loop(
             ctx, "manual", prompt, None, None,
             deadline_setting="manual_session_deadline_seconds",
             deadline_default=int(
                 config.DEFAULT_SETTINGS["manual_session_deadline_seconds"]),
             notify_fn=notify.notify_manual_ready,
-            # The session hold serves resume/cancel, the clipboard assist
-            # (3c), and the capture + status actions (3d).
-            handlers={"clipboard": clipboard,
-                      "capture_start": capture_start,
-                      "status": status},
+            handlers=handlers,
             tick=tick,
         )
     finally:

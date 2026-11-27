@@ -24,6 +24,19 @@ at the same ~2 s regime as the other pages:
   / ``cancelled`` / ``needs_attention``) and, when ``pause_context`` is
   set, the last pause context read-only (reason, prompt, screenshot,
   elements). No noVNC (the display stack is reaped)
+
+A ``manual`` pause (manual task mode) renders the session view instead of
+the pause view while waiting: the noVNC-first tabs (the operator works in
+noVNC; the Copilot tab is disabled until the one-shot capture attach
+starts, which then renders the normal Copilot view into the tab) plus the
+session assist card - the ``status`` payload line (download count,
+capture state, credential availability), the vault clipboard assist
+(disabled for the whole session when the preflight found no
+credentials), **Start capture**, **Finish session** (the protocol
+``resume``) and **Cancel** (the shared confirmation dialog) - polled at
+the ~2 s regime. A finished manual run whose capture trace held a
+download event offers the **Review generated recipe** link (the trainer's
+proposal preloaded in the recipe editor, ``?proposal=<run_id>``).
 - an unknown run id -> the 404 label (the M2 behavior)
 
 The **Repair recipe** link (M3 chunk S2.3, decision 7) is offered for a
@@ -63,8 +76,10 @@ import os
 from fastapi import Request
 from nicegui import ui
 
+from .. import config
 from ..control import ControlClient, ControlError
 from ..db import Database
+from ..runner import MANUAL_PROPOSAL_FILENAME
 from .auth import require_auth
 from .format import deadline_text
 from .layout import build_layout
@@ -221,6 +236,24 @@ def repair_recipe_url(run, task) -> str | None:
     return f"/recipes/{task['service']}?run={run['id']}"
 
 
+def proposal_url(run, task) -> str | None:
+    """The session page's **Review generated recipe** link (manual task
+    mode 3f): for a ``manual`` pause (waiting or ended - the pause
+    columns survive the finish), the recipe editor with the session's
+    trained proposal preloaded
+    (``/recipes/<service>?proposal=<run_id>``). None for the other pause
+    reasons, for a run whose task row is missing, and - the standing
+    case - when the proposal file does not exist in the run's data dir
+    (the trainer writes it only when the capture trace holds a
+    download event)."""
+    if run["pause_reason"] != "manual" or task is None:
+        return None
+    proposal = config.RUN_DIR / str(run["id"]) / MANUAL_PROPOSAL_FILENAME
+    if not proposal.is_file():
+        return None
+    return f"/recipes/{task['service']}?proposal={run['id']}"
+
+
 def control_client(sock_path: str) -> ControlClient:
     """One short-lived control-socket client (M3 decision 4): the UI
     opens a fresh client per request (the socket lives under
@@ -254,6 +287,8 @@ def _render_state(box, run, state, refs, renderers) -> None:
     re-renders (the deadline label, the Copilot timer, the step strip)."""
     refs["deadline"] = None
     refs["copilot_timer"] = None
+    refs["manual_timer"] = None
+    refs["copilot_enabled"] = False
     refs["steps_box"] = None
     refs["steps_sig"] = None
     with box:
@@ -405,6 +440,71 @@ def register_session(db: Database) -> None:
             ``refresh`` when the run leaves the waiting state."""
             await refresh_copilot()
 
+        async def refresh_manual_status() -> None:
+            """The manual session status poll (~2 s, manual task mode 3f):
+            one blocking ``status`` request in a worker thread, then the
+            assist update on the event loop. A ControlError (the run
+            ended mid-request, the socket is unlinked) degrades to a
+            notify + the DB state refresh - never a page crash."""
+            run_row = db.get_run(run_id)
+            if run_row is None:
+                refresh()
+                return
+            if run_state(run_row, control_sock_alive(run_row)) != "waiting":
+                refresh()
+                return
+            try:
+                payload = await asyncio.to_thread(
+                    send_action, run_row["control_sock"], "status")
+            except ControlError as e:
+                ui.notify(f"Session status refresh failed: {e}",
+                          type="warning")
+                refresh()
+                return
+            # Re-check after the fetch: a finish/cancel that landed while
+            # it ran must not update a view that is gone (the page
+            # self-heals on the next poll).
+            current = db.get_run(run_id)
+            if current is None or run_state(
+                    current, control_sock_alive(current)) != "waiting":
+                refresh()
+                return
+            if apply_manual_status(payload):
+                # Capture just came on: the operator gets the first live
+                # screenshot immediately, not on the first ~5 s tick.
+                await refresh_copilot()
+
+        def apply_manual_status(payload: dict) -> bool:
+            """Apply one ``status`` payload to the manual session view
+            (the assist status line, the clipboard assist's enabled
+            state, the capture button, the credentials hint). Returns
+            True when this payload enabled the Copilot view for the
+            first time (capture reports on) - the caller then triggers
+            the initial Copilot fetch."""
+            downloads = payload.get("downloads", 0)
+            capture_on = bool(payload.get("capture"))
+            credentials = bool(payload.get("credentials"))
+            refs["assist_status"].set_text(
+                f"Downloads: {downloads} · Capture: "
+                f"{'on' if capture_on else 'off'} · Credentials: "
+                f"{'available' if credentials else 'unavailable'}")
+            for btn in (refs["clipboard_username"],
+                        refs["clipboard_password"], refs["clipboard_otp"]):
+                btn.set_enabled(credentials)
+            refs["cred_hint"].set_visibility(not credentials)
+            just_enabled = False
+            if capture_on:
+                refs["capture_btn"].disable()
+                refs["capture_btn"].set_text("Capturing")
+                if not refs.get("copilot_enabled"):
+                    refs["copilot_enabled"] = True
+                    just_enabled = True
+                    refs["copilot_hint"].set_visibility(False)
+                    refs["copilot_tab"].enable()
+                    with refs["copilot_panel"]:
+                        render_copilot_view(run, refs)
+            return just_enabled
+
         async def do_action(action: str, note: str, **args) -> bool:
             """Send one control action (M3 decision 4): the blocking
             socket request in a worker thread, then a ui.notify with
@@ -431,9 +531,10 @@ def register_session(db: Database) -> None:
 
         def refresh() -> None:
             """DB poll (~2 s): the state badge, the state body on a
-            state change (the Copilot timer stops when the run leaves
-            the waiting state), the deadline countdown while waiting,
-            and the step strip while running (new PageStatus rows)."""
+            state change (the Copilot and the manual status timers stop
+            when the run leaves the waiting state), the deadline
+            countdown while waiting, and the step strip while running
+            (new PageStatus rows)."""
             run_row = db.get_run(run_id)
             if run_row is None:
                 return
@@ -445,6 +546,9 @@ def register_session(db: Database) -> None:
                 if refs.get("copilot_timer") is not None:
                     refs["copilot_timer"].cancel()
                 refs["copilot_timer"] = None
+                if refs.get("manual_timer") is not None:
+                    refs["manual_timer"].cancel()
+                refs["manual_timer"] = None
                 content_box.clear()
                 _render_state(content_box, run_row, new_state, refs,
                               renderers)
@@ -453,6 +557,42 @@ def register_session(db: Database) -> None:
                     deadline_text(run_row["pause_deadline_at"]))
             if new_state == "running" and refs.get("steps_box") is not None:
                 render_running_steps(refs)
+
+        # The cancel confirmation dialog is shared by the pause Copilot
+        # view's **Cancel run** and the manual session assist's **Cancel**
+        # (created on first use, so its markers stay unique on the page
+        # either way - only one waiting view renders at a time).
+        cancel = {"dialog": None}
+
+        def ensure_cancel_dialog() -> None:
+            if cancel["dialog"] is not None:
+                return
+
+            async def on_cancel_confirm(_e) -> None:
+                cancel["dialog"].close()
+                if await do_action("cancel", "Cancel sent; the run ends"):
+                    refresh()
+
+            with ui.dialog() as dialog, ui.card().classes("w-96"):
+                ui.label("Cancel the run?").classes("text-h6")
+                ui.label("The pause is aborted and the run ends as "
+                         "cancelled.")
+                with ui.row().classes(
+                        "w-full justify-end items-center gap-2"):
+                    go_back_btn = ui.button(icon="arrow_back",
+                                            on_click=dialog.close) \
+                        .props("flat").mark("session-cancel-go-back")
+                    with go_back_btn:
+                        ui.tooltip("Go back")
+                    cancel_ok = ui.button("Cancel run") \
+                        .mark("session-cancel-confirm") \
+                        .props("color=negative")
+                    cancel_ok.on("click", on_cancel_confirm)
+            cancel["dialog"] = dialog
+
+        def open_cancel_dialog() -> None:
+            ensure_cancel_dialog()
+            cancel["dialog"].open()
 
         def render_novnc(run) -> None:
             """The noVNC tab (M3 decision 6, C6): the same-origin
@@ -539,21 +679,6 @@ def register_session(db: Database) -> None:
                     .props("no-caps color=negative") \
                     .mark("session-cancel")
 
-            with ui.dialog() as cancel_dialog, ui.card().classes("w-96"):
-                ui.label("Cancel the run?").classes("text-h6")
-                ui.label("The pause is aborted and the run ends as "
-                         "cancelled.")
-                with ui.row().classes(
-                        "w-full justify-end items-center gap-2"):
-                    go_back_btn = ui.button(icon="arrow_back",
-                                            on_click=cancel_dialog.close) \
-                        .props("flat").mark("session-cancel-go-back")
-                    with go_back_btn:
-                        ui.tooltip("Go back")
-                    cancel_ok = ui.button("Cancel run") \
-                        .mark("session-cancel-confirm") \
-                        .props("color=negative")
-
             async def on_click(_e) -> None:
                 el = selected_element()
                 if el is None:
@@ -603,22 +728,12 @@ def register_session(db: Database) -> None:
                                    "Resume sent; the run continues"):
                     refresh()
 
-            def on_cancel(_e) -> None:
-                cancel_dialog.open()
-
-            async def on_cancel_confirm(_e) -> None:
-                cancel_dialog.close()
-                if await do_action("cancel",
-                                   "Cancel sent; the run ends"):
-                    refresh()
-
             refs["click_btn"].on("click", on_click)
             refs["fill_btn"].on("click", on_fill)
             refs["press_btn"].on("click", on_press)
             refs["drag_btn"].on("click", on_drag)
             refs["resume_btn"].on("click", on_resume)
-            refs["cancel_btn"].on("click", on_cancel)
-            cancel_ok.on("click", on_cancel_confirm)
+            refs["cancel_btn"].on("click", open_cancel_dialog)
 
             refs["copilot_timer"] = ui.timer(
                 COPILOT_REFRESH_INTERVAL, copilot_poll)
@@ -663,6 +778,137 @@ def register_session(db: Database) -> None:
                     with ui.tab_panel("noVNC") \
                             .mark("session-novnc-tab-panel"):
                         render_novnc(run)
+
+        def render_manual_waiting(box, run, refs) -> None:
+            """The manual session waiting view (manual task mode 3f):
+            the session banner, the noVNC-first tabs (the operator works
+            in noVNC; the Copilot tab is disabled until capture starts),
+            and the session assist card - the live status line (the
+            ``status`` payload), the clipboard assist (the vault
+            credentials, disabled for the whole session when the
+            preflight found none), **Start capture** (the one-shot CDP
+            attach that also enables the Copilot view), **Finish
+            session** (the protocol ``resume``), and **Cancel** (the
+            shared confirmation dialog). The ~2 s status poll starts
+            here and stops in ``refresh`` when the run leaves the
+            waiting state."""
+            with box:
+                with ui.card().classes("w-full bg-orange-50") \
+                        .mark("session-pause"):
+                    ui.label("Session").classes(
+                        "text-orange-900 text-h6") \
+                        .mark("session-manual-title")
+                    if run["pause_reason"]:
+                        ui.label(f"Reason: {run['pause_reason']}") \
+                            .mark("session-pause-reason")
+                    if run["pause_prompt"]:
+                        ui.label(f"Prompt: {run['pause_prompt']}") \
+                            .mark("session-pause-prompt")
+                    refs["deadline"] = ui.label("") \
+                        .mark("session-pause-deadline")
+                with ui.row().classes("w-full gap-4 items-start") \
+                        .mark("session-manual"):
+                    with ui.column().classes("flex-grow items-start gap-2"):
+                        refs["copilot_hint"] = ui.label(
+                            "Start capture to enable the Copilot view.") \
+                            .classes("text-slate-400") \
+                            .mark("session-copilot-hint")
+                        with ui.tabs().classes("w-full") as tabs:
+                            refs["copilot_tab"] = ui.tab("Copilot") \
+                                .mark("session-copilot-tab")
+                            refs["copilot_tab"].disable()
+                            ui.tab("noVNC").mark("session-novnc-tab")
+                        with ui.tab_panels(tabs, value="noVNC") \
+                                .classes("w-full") \
+                                .mark("session-manual-tabs"):
+                            with ui.tab_panel("Copilot") \
+                                    .mark("session-copilot-panel") \
+                                    as copilot_panel:
+                                # Filled by apply_manual_status when
+                                # capture starts (render_copilot_view).
+                                pass
+                            refs["copilot_panel"] = copilot_panel
+                            with ui.tab_panel("noVNC") \
+                                    .mark("session-novnc-tab-panel"):
+                                render_novnc(run)
+                    with ui.card().classes("w-72 shrink-0") \
+                            .mark("session-assist"):
+                        refs["assist_status"] = ui.label("") \
+                            .mark("session-assist-status")
+                        refs["cred_hint"] = ui.label(
+                            "No vault credentials for this session; "
+                            "the clipboard assist is unavailable.") \
+                            .classes("text-slate-400 text-sm") \
+                            .mark("session-assist-cred-hint")
+                        refs["cred_hint"].set_visibility(False)
+                        with ui.row().classes(
+                                "w-full items-center gap-2") \
+                                .mark("session-clipboard"):
+                            refs["clipboard_username"] = ui.button(
+                                "Username", icon="content_paste") \
+                                .props("no-caps dense") \
+                                .mark("session-clipboard-username")
+                            refs["clipboard_password"] = ui.button(
+                                "Password", icon="content_paste") \
+                                .props("no-caps dense") \
+                                .mark("session-clipboard-password")
+                            refs["clipboard_otp"] = ui.button(
+                                "TOTP", icon="content_paste") \
+                                .props("no-caps dense") \
+                                .mark("session-clipboard-otp")
+                        refs["capture_btn"] = ui.button(
+                            "Start capture", icon="fiber_manual_record") \
+                            .props("no-caps color=primary") \
+                            .mark("session-capture-start")
+                        with ui.row().classes(
+                                "w-full items-center gap-2") \
+                                .mark("session-manual-controls"):
+                            refs["finish_btn"] = ui.button(
+                                "Finish session", icon="check") \
+                                .props("no-caps color=primary") \
+                                .mark("session-finish")
+                            refs["cancel_btn"] = ui.button(
+                                "Cancel", icon="cancel") \
+                                .props("no-caps color=negative") \
+                                .mark("session-manual-cancel")
+
+            async def on_clipboard(_e, field: str) -> None:
+                """One clipboard assist (the vault value lands on the
+                daemon display's X11 CLIPBOARD, the operator pastes
+                with Ctrl+V in noVNC)."""
+                notes = {
+                    "username": "Username copied to the clipboard",
+                    "password": "Password copied to the clipboard",
+                    "otp": "TOTP copied to the clipboard",
+                }
+                if await do_action("clipboard", notes[field],
+                                   field=field):
+                    await refresh_manual_status()
+
+            async def on_capture_start(_e) -> None:
+                refs["capture_btn"].disable()
+                if await do_action("capture_start", "Capture started"):
+                    await refresh_manual_status()
+                else:
+                    refs["capture_btn"].enable()
+                    refs["capture_btn"].set_text("Start capture")
+
+            async def on_finish(_e) -> None:
+                if await do_action(
+                        "resume", "Session finished; the run ends"):
+                    refresh()
+
+            refs["clipboard_username"].on(
+                "click", lambda _e: on_clipboard(_e, "username"))
+            refs["clipboard_password"].on(
+                "click", lambda _e: on_clipboard(_e, "password"))
+            refs["clipboard_otp"].on(
+                "click", lambda _e: on_clipboard(_e, "otp"))
+            refs["capture_btn"].on("click", on_capture_start)
+            refs["finish_btn"].on("click", on_finish)
+            refs["cancel_btn"].on("click", open_cancel_dialog)
+            refs["manual_timer"] = ui.timer(
+                REFRESH_INTERVAL, refresh_manual_status)
 
         def render_running_steps(refs) -> None:
             """The running view's step strip (M3 decision 3, the
@@ -749,6 +995,18 @@ def register_session(db: Database) -> None:
                             .props("no-caps").classes("text-sky-400") \
                             .mark("session-repair"):
                         ui.icon("build").classes("text-lg")
+                # The Review generated recipe link (manual task mode 3f):
+                # a manual run whose capture trace held a download event
+                # trained the proposal at session end - review it in the
+                # recipe editor (the pause columns survive the finish).
+                proposal_link = proposal_url(
+                    run, db.get_task(run["task_id"]))
+                if proposal_link:
+                    with ui.link("Review generated recipe",
+                                 proposal_link) \
+                            .props("no-caps").classes("text-sky-400") \
+                            .mark("session-proposal"):
+                        ui.icon("auto_fix_high").classes("text-lg")
                 if run["notes"]:
                     ui.label(f"Notes: {run['notes']}") \
                         .classes("text-slate-400").mark("session-notes")
@@ -783,19 +1041,37 @@ def register_session(db: Database) -> None:
             state, color=STATE_COLORS.get(state, "grey")).mark("session-state")
         content_box = ui.column().classes("w-full").mark("session-content")
         state_sig = {"sig": state}
+
+        def render_waiting_dispatch(box, run, refs) -> None:
+            """The waiting view's dispatcher (manual task mode 3f): a
+            ``manual`` session gets the noVNC-first session view, every
+            other pause reason (``step_failed``, ``wait_user``,
+            ``download_failed``) the Copilot-first pause view."""
+            if run["pause_reason"] == "manual":
+                render_manual_waiting(box, run, refs)
+            else:
+                render_waiting(box, run, refs)
+
         renderers = {
-            "waiting": render_waiting,
+            "waiting": render_waiting_dispatch,
             "running": render_running,
             "ended": render_ended,
         }
         _render_state(content_box, run, state, refs, renderers)
         if state == "waiting" and refs.get("deadline") is not None:
             refs["deadline"].set_text(deadline_text(run["pause_deadline_at"]))
-            # The initial Copilot fetch (M3 decision 4): the operator
-            # gets the live screenshot and the element list immediately
-            # (without it the first ~5 s tick would leave the page
-            # empty); it degrades to a notify when the socket is gone.
-            await refresh_copilot()
+            if run["pause_reason"] == "manual":
+                # The manual session starts CDP-free (no Copilot yet):
+                # the first status poll fills the assist line and
+                # enables the Copilot view when capture is already on.
+                await refresh_manual_status()
+            else:
+                # The initial Copilot fetch (M3 decision 4): the
+                # operator gets the live screenshot and the element list
+                # immediately (without it the first ~5 s tick would
+                # leave the page empty); it degrades to a notify when
+                # the socket is gone.
+                await refresh_copilot()
 
         ui.timer(REFRESH_INTERVAL, refresh)
         refresh()

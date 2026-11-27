@@ -30,7 +30,15 @@ Actions:
     capture_start -> {"capture": true}
                (attaches CDP to the session browser and starts trace
                recording; one-shot per run)
-    status   -> {"downloads": <int>, "capture": <bool>}
+    status   -> {"downloads": <int>, "capture": <bool>,
+                 "credentials": <bool>}
+                (the session page's live status line; "credentials"
+                reports the session-start vault preflight - when false,
+                the clipboard assist is unavailable for the whole
+                session)
+    After capture_start, the Copilot actions (screenshot, elements,
+    click, fill, press, drag) join the manual session's handler map and
+    act on the capture's newest open page (there is no context action).
 
 The server side (``ControlServer``) is served by the runner's MAIN thread
 while it is in the waiting loop: the waiting loop calls ``poll()`` between

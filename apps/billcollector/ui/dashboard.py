@@ -131,9 +131,13 @@ ROW_BODY = """
       :class="[props.row.status === 'waiting' ? 'bg-amber-500/10' : '', 'cursor-pointer']"
       @click="$event.currentTarget.dispatchEvent(new CustomEvent('rowclick', {detail: {id: props.row.id}, bubbles: true}))">
   <q-td v-for="col in props.cols" :key="col.name" :props="{ ...props, col: col }">
-    <q-badge v-if="col.name === 'status'"
-             :color="props.row.status === 'running' ? 'blue' : (props.row.status === 'waiting' ? 'orange' : 'grey')"
-             outline>{{ props.row[col.name] }}</q-badge>
+     <q-badge v-if="col.name === 'status'"
+              :color="props.row.status === 'running' ? 'blue' : (props.row.status === 'waiting' ? 'orange' : 'grey')"
+              outline>{{ props.row.status_label }}</q-badge>
+      <span v-else-if="col.name === 'task'" class="flex items-center gap-2">
+        {{ props.row[col.name] }}
+        <q-badge v-if="props.row.manual" color="teal" outline>Manual</q-badge>
+      </span>
       <span v-else-if="col.name === 'actions'">
          <q-btn size="sm" color="primary"
                 :icon="props.row.status === 'running' ? 'pause' : 'play_arrow'"
@@ -320,12 +324,19 @@ def build_rows(db: Database, scheduler: TaskScheduler,
             continue
         runs = db.list_runs(task["id"])
         latest = runs[0] if runs else None
+        manual = task["mode"] == "manual"
         rows.append({
             "id": task["id"],
             "service": task["service"],
             "user": task["user"],
             "task": f"{task['service']} / {task['user'] or '—'}",
             "status": task["status"],
+            # A waiting manual run is a live session, not a stuck pause:
+            # the badge reads "Session" (manual task mode).
+            "status_label": ("Session"
+                             if manual and task["status"] == "waiting"
+                             else task["status"]),
+            "manual": manual,
             "login_blocked": bool(task["login_locked"] or task["login_pending_run_id"] is not None),
             "login": ("blocked" if task["login_locked"] else
                       "pending" if task["login_pending_run_id"] is not None else "available"),

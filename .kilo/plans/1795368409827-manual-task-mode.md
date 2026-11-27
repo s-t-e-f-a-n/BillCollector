@@ -350,6 +350,19 @@ spec) already landed committed in 3a.
 payload and predate the in-tree `credentials` key → the full suite is
 red until 5a fixes them.
 
+## Working-tree state (2026-11-27, after 5b)
+
+5a and 5b are committed: 448cb05 (ui manual task mode, 5a-verified),
+f0646e3 (runner-manual tests for the `credentials` status key + public
+proposal filename), 76f96c3 (task-dialog mode + start URL tests, 5b).
+The in-tree UI code is verified for the task dialog: ruff clean,
+`tests/test_bc_ui_dashboard.py` green (29 passed, incl. the 4 new
+tests — create-dialog mode default/toggle, manual create persistence
+without the recipe warning, edit prefill + both persist directions).
+Remaining: 5c (dashboard/task-detail badges/labels), 5d (session page
+manual waiting view), 5e (proposal review path), 5f (after-capture
+Copilot + settings), 6 (image), 7 (docs).
+
 ## Implementation tasks (ordered)
 
 **Execution protocol (2026-11-23, after the context-limit failures):**

@@ -797,5 +797,155 @@ async def test_edit_dialog_cron_and_enable_flip_the_row(user, testdb, tmp_path):
     assert user.notify.contains("Task svc-a / user2 updated")
 
 
+async def test_add_task_dialog_mode_defaults_auto_and_manual_toggle_reveals_start_url(
+        user, testdb, tmp_path):
+    """Create dialog (manual task mode, 5b): the Mode select defaults to
+    auto and the Start URL input is hidden; switching to manual reveals
+    the input and switches the recipe label to the "not required" text;
+    switching back hides the input and restores the auto label."""
+    _seed(testdb, tmp_path)
+    await _login(user, testdb)
+    await user.open("/")
+
+    user.find(marker="add-task").click()
+    service = _latest(user, "task-service")
+    mode = _latest(user, "task-mode")
+    (recipe,) = user.find(marker="task-recipe").elements
+
+    # Default: auto mode, the Start URL input is hidden, no service ->
+    # no recipe state yet.
+    assert mode.value == "auto"
+    await user.should_not_see(marker="task-start-url")
+    assert recipe.text == "Recipe (shared): —"
+
+    service.value = "svc-e"
+    assert recipe.text == "Recipe (shared): recipe-pw__svc-e.yaml (missing)"
+
+    mode.value = "manual"
+    await user.should_see(marker="task-start-url")
+    (start_url,) = user.find(marker="task-start-url").elements
+    assert start_url.value == ""
+    assert recipe.text == (
+        "Recipe (shared): recipe-pw__svc-e.yaml "
+        "(not required for manual mode)")
+
+    mode.value = "auto"
+    await user.should_not_see(marker="task-start-url")
+    assert recipe.text == "Recipe (shared): recipe-pw__svc-e.yaml (missing)"
+
+
+async def test_add_task_dialog_manual_persists_mode_start_url_and_skips_the_recipe_warning(
+        user, testdb, tmp_path, monkeypatch):
+    """Create dialog (5b): saving a manual task persists ``mode`` +
+    ``start_url`` and suppresses the missing-recipe warning; an auto
+    task for a recipe-less service still warns (the warning stays
+    auto-only)."""
+    _seed(testdb, tmp_path)
+    await _login(user, testdb)
+    await user.open("/")
+
+    monkeypatch.setattr(TaskScheduler, "sync_task", lambda self, task_id: None)
+
+    user.find(marker="add-task").click()
+    _latest(user, "task-service").value = "svc-e"
+    _latest(user, "task-user").value = "user1"
+    _latest(user, "task-mode").value = "manual"
+    _latest(user, "task-start-url").value = "https://portal.example/start"
+    user.find(marker="task-save").click()
+
+    task = testdb.get_task_by_service_user("svc-e", "user1")
+    assert task is not None
+    assert task["mode"] == "manual"
+    assert task["start_url"] == "https://portal.example/start"
+    assert user.notify.contains("Task svc-e / user1 created")
+    # Manual mode needs no recipe: the missing-recipe warning is auto-only.
+    assert not user.notify.contains("is missing")
+
+    # A closed dialog stays in the page layout (hidden, not deleted), so
+    # the auto attempt opens on a fresh page load.
+    await user.open("/")
+    user.find(marker="add-task").click()
+    _latest(user, "task-service").value = "svc-f"
+    _latest(user, "task-user").value = "user1"
+    user.find(marker="task-save").click()
+
+    task = testdb.get_task_by_service_user("svc-f", "user1")
+    assert task is not None
+    assert task["mode"] == "auto"
+    assert task["start_url"] is None
+    assert user.notify.contains("Task svc-f / user1 created")
+    assert user.notify.contains("recipe-pw__svc-f.yaml is missing")
+
+
+async def test_edit_dialog_pre_fills_mode_and_start_url_and_persists_the_change(
+        user, testdb, tmp_path):
+    """Edit dialog (5b): a manual task's mode + start URL are pre-filled
+    (the Start URL input visible in manual mode); switching to auto and
+    clearing the URL persists via ``update_task`` (start_url -> NULL)."""
+    _seed(testdb, tmp_path)
+    manual = testdb.create_task(
+        "svc-e", "user1", enabled=True, cron="0 0 1 * *",
+        mode="manual", start_url="https://portal.example/start")
+    await _login(user, testdb)
+    await user.open("/")
+
+    user.find(kind=ui.table).trigger(
+        "rowaction",
+        {"action": "edit", "id": manual, "task": "svc-e / user1"})
+    await user.should_see("Edit task: svc-e / user1")
+
+    mode = _latest(user, "task-mode")
+    start_url = _latest(user, "task-start-url")
+    (recipe,) = user.find(marker="task-recipe").elements
+    assert mode.value == "manual"
+    assert start_url.value == "https://portal.example/start"
+    assert start_url.visible is True
+    assert recipe.text == (
+        "Recipe (shared): recipe-pw__svc-e.yaml "
+        "(not required for manual mode)")
+
+    mode.value = "auto"
+    start_url.value = ""
+    user.find(marker="task-save").click()
+
+    task = testdb.get_task(manual)
+    assert task["mode"] == "auto"
+    assert task["start_url"] is None
+    assert user.notify.contains("Task svc-e / user1 updated")
+
+
+async def test_edit_dialog_switches_an_auto_task_to_manual_with_a_start_url(
+        user, testdb, tmp_path):
+    """Edit dialog (5b): the inverse direction — an auto task (Start URL
+    hidden, empty) switched to manual reveals the input; saving persists
+    ``mode`` + ``start_url`` via ``update_task``."""
+    _seed(testdb, tmp_path)
+    auto = testdb.create_task("svc-f", "user1", enabled=True,
+                              cron="0 0 1 * *")
+    await _login(user, testdb)
+    await user.open("/")
+
+    user.find(kind=ui.table).trigger(
+        "rowaction",
+        {"action": "edit", "id": auto, "task": "svc-f / user1"})
+    await user.should_see("Edit task: svc-f / user1")
+
+    mode = _latest(user, "task-mode")
+    assert mode.value == "auto"
+    await user.should_not_see(marker="task-start-url")
+
+    mode.value = "manual"
+    await user.should_see(marker="task-start-url")
+    (start_url,) = user.find(marker="task-start-url").elements
+    assert start_url.value == ""
+    start_url.value = "https://portal.example/other"
+    user.find(marker="task-save").click()
+
+    task = testdb.get_task(auto)
+    assert task["mode"] == "manual"
+    assert task["start_url"] == "https://portal.example/other"
+    assert user.notify.contains("Task svc-f / user1 updated")
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))

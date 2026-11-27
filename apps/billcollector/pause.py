@@ -249,6 +249,71 @@ def make_action_handlers(ctx):
     }
 
 
+def make_capture_action_handlers(capture):
+    """The manual Copilot handler map of a manual session after the
+    one-shot CDP attach (manual task mode 3d): the same coordinate-based
+    actions as :func:`make_action_handlers`, but the page is resolved
+    per request from the capture's newest not-closed attached page
+    (``capture.primary_page()``) - a manual session has no single
+    ``ctx.page`` (phase A is CDP-free), so there is no ``context``
+    action and no pre-resolved page. When no page is open (the operator
+    closed the tab), the action fails with a clean ``ok: false`` error
+    the session page surfaces as a notify.
+    """
+
+    def _page():
+        page = capture.primary_page()
+        if page is None:
+            raise RuntimeError(
+                "no browser page is open in the session")
+        return page
+
+    def screenshot():
+        data = _page().screenshot()
+        return {"screenshot": base64.b64encode(data).decode("ascii")}
+
+    def elements():
+        return {"elements": _number_elements(scan_elements(_page()))}
+
+    def click(n):
+        _require_element_number(n)
+        page = _page()
+        cx, cy = _element_center(_number_elements(scan_elements(page)), n)
+        page.mouse.click(cx, cy)
+        return {"action": "click", "n": n}
+
+    def fill(n, text=""):
+        _require_element_number(n)
+        page = _page()
+        cx, cy = _element_center(_number_elements(scan_elements(page)), n)
+        page.mouse.click(cx, cy)
+        page.keyboard.type(str(text))
+        return {"action": "fill", "n": n}
+
+    def press(key):
+        _page().keyboard.press(str(key))
+        return {"action": "press", "key": str(key)}
+
+    def drag(n, dx=0, dy=0):
+        _require_element_number(n)
+        page = _page()
+        cx, cy = _element_center(_number_elements(scan_elements(page)), n)
+        page.mouse.move(cx, cy)
+        page.mouse.down()
+        page.mouse.move(cx + float(dx), cy + float(dy), steps=10)
+        page.mouse.up()
+        return {"action": "drag", "n": n, "dx": float(dx), "dy": float(dy)}
+
+    return {
+        "screenshot": screenshot,
+        "elements": elements,
+        "click": click,
+        "fill": fill,
+        "press": press,
+        "drag": drag,
+    }
+
+
 def pause_loop(ctx, reason, prompt, step_action_json, error, step_number=None,
                *, deadline_setting="pause_deadline_seconds",
                deadline_default=1800, notify_fn=None, handlers=None,

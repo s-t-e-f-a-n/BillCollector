@@ -172,6 +172,8 @@ def register_task_detail(db: Database, orchestrator: Orchestrator) -> None:
             status_badge = ui.badge(
                 task["status"],
                 color=STATUS_COLORS.get(task["status"], "grey")).mark("detail-status")
+            if task["mode"] == "manual":
+                ui.badge("Manual", color="teal").mark("detail-manual")
             ui.label(f"Enabled: {'yes' if task['enabled'] else 'no'} · "
                      f"Cron: {task['cron'] or '—'}").mark("detail-schedule")
         recipe_path = task["recipe_file"] or str(
@@ -336,7 +338,11 @@ def register_task_detail(db: Database, orchestrator: Orchestrator) -> None:
                         with ui.card().classes(
                                 "w-full bg-orange-50").mark("detail-pause"):
                             with ui.row().classes("items-center gap-2"):
-                                ui.label("Paused").classes(
+                                # A manual hold is a live session, not a
+                                # stuck pause (manual task mode).
+                                ui.label("Session"
+                                         if run["pause_reason"] == "manual"
+                                         else "Paused").classes(
                                     "text-orange-900 text-h6")
                                 # The intervention page (M3 decision 2):
                                 # the operator acts from the session view,

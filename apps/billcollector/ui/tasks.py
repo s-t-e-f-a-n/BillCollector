@@ -3,12 +3,16 @@
 
 Task CRUD lives on the dashboard as dialogs (no separate page in M2): the
 toolbar **Add task** button opens the create dialog (service, user, cron
-defaulting to ``0 0 1 * *``, enabled switch; the per-service recipe file
-is derived from the service, shown read-only, and a missing file warns
-but does not block creation - locked decision 9), and a row **Edit**
-button opens the same dialog for an existing task (service/user
-read-only, cron + enabled editable - the enabled switch is the
-enable/disable toggle). Both render their content in a fixed-width
+defaulting to ``0 0 1 * *``, enabled switch, a **Mode** select
+(``auto``/``manual``; manual mode runs a user-driven browser session -
+manual task mode - and hides the recipe requirement behind a
+"not required" label and shows the optional **Start URL** input), and a
+row **Edit** button opens the same dialog for an existing task
+(service/user read-only, cron + enabled + mode + start URL editable -
+the enabled switch is the enable/disable toggle). The per-service recipe
+file is derived from the service, shown read-only, and a missing file
+warns but does not block creation (locked decision 9; the warning is
+suppressed for manual mode, which needs no recipe). Both render their content in a fixed-width
 card, since a bare ``q-dialog`` floats its children over the
 darkened backdrop where the fields are barely readable. Every change
 goes through
@@ -63,35 +67,60 @@ def open_task_dialog(db: Database, scheduler: TaskScheduler, refresh,
             cron_input = ui.input(label="Cron", value=DEFAULT_CRON) \
                 .classes("w-full").mark("task-cron")
             enabled_switch = ui.switch("Enabled").mark("task-enabled")
+            mode_select = ui.select(
+                ["auto", "manual"], value="auto", label="Mode") \
+                .classes("w-full").mark("task-mode")
+            start_url_input = ui.input(label="Start URL (optional)") \
+                .classes("w-full").mark("task-start-url")
             recipe_label = ui.label().classes("w-full text-slate-400") \
                 .mark("task-recipe")
-
-            def update_recipe_label(_e=None) -> None:
-                service = (service_input.value or "").strip()
-                if not service:
-                    recipe_label.text = "Recipe (shared): —"
-                    return
-                path = config.recipe_path_for(service)
-                state = "" if path.exists() else " (missing)"
-                recipe_label.text = f"Recipe (shared): {path.name}{state}"
-
-            service_input.on_value_change(update_recipe_label)
-            update_recipe_label()
         else:
             ui.label(f"Edit task: {task['service']} / {task['user'] or '—'}"
-                     ).classes("text-h6")
+                      ).classes("text-h6")
             service_input = None
             user_input = None
             cron_input = ui.input(label="Cron",
-                                  value=task["cron"] or DEFAULT_CRON) \
+                                   value=task["cron"] or DEFAULT_CRON) \
                 .classes("w-full").mark("task-cron")
             enabled_switch = ui.switch("Enabled",
                                        value=bool(task["enabled"])) \
                 .mark("task-enabled")
-            recipe = config.recipe_path_for(task["service"])
-            state = "" if recipe.exists() else " (missing)"
-            ui.label(f"Recipe (shared, read-only): {recipe.name}{state}"
-                     ).classes("text-slate-400").mark("task-recipe")
+            mode_select = ui.select(
+                ["auto", "manual"], value=task["mode"] or "auto",
+                label="Mode").classes("w-full").mark("task-mode")
+            start_url_input = ui.input(
+                label="Start URL (optional)",
+                value=task["start_url"] or "") \
+                .classes("w-full").mark("task-start-url")
+            recipe_label = ui.label().classes("w-full text-slate-400") \
+                .mark("task-recipe")
+
+        def update_recipe_label(_e=None) -> None:
+            service = (service_input.value if service_input is not None
+                       else task["service"])
+            if not service:
+                recipe_label.text = "Recipe (shared): —"
+                return
+            path = config.recipe_path_for(service)
+            if (mode_select.value or "auto") == "manual":
+                recipe_label.text = (
+                    f"Recipe (shared): {path.name} "
+                    "(not required for manual mode)")
+                return
+            state = "" if path.exists() else " (missing)"
+            recipe_label.text = f"Recipe (shared): {path.name}{state}"
+
+        def update_manual_fields(_e=None) -> None:
+            """The Start URL only applies to manual mode (the session
+            start page; the vault item URL wins, then a blank tab)."""
+            start_url_input.set_visibility(
+                (mode_select.value or "auto") == "manual")
+            update_recipe_label()
+
+        if service_input is not None:
+            service_input.on_value_change(update_recipe_label)
+        mode_select.on_value_change(update_manual_fields)
+        update_manual_fields()
 
         window_input = ui.number(
             "Date window (inclusive days)",
@@ -106,6 +135,8 @@ def open_task_dialog(db: Database, scheduler: TaskScheduler, refresh,
         def on_save() -> None:
             cron = (cron_input.value or "").strip() or None
             enabled = bool(enabled_switch.value)
+            mode = (mode_select.value or "auto").strip()
+            start_url = (start_url_input.value or "").strip() or None
             window = window_input.value
             if (isinstance(window, bool) or not isinstance(window, (int, float))
                     or not math.isfinite(window) or window < 1
@@ -132,15 +163,20 @@ def open_task_dialog(db: Database, scheduler: TaskScheduler, refresh,
                 new_id = db.create_task(
                     service, user,
                     enabled=enabled, cron=cron, date_window_days=window,
-                    profile_dir=str(config.profile_dir_for(service, user)))
+                    profile_dir=str(config.profile_dir_for(service, user)),
+                    mode=mode, start_url=start_url)
                 scheduler.sync_task(new_id)
                 ui.notify(f"Task {service} / {user or '—'} created")
-                if not recipe.exists():
+                # Manual tasks run without a recipe (the session is the
+                # authoring path), so the missing-recipe warning is
+                # auto-only.
+                if mode != "manual" and not recipe.exists():
                     ui.notify(f"Recipe file {recipe.name} is missing: the run "
                               "will fail until a recipe exists", type="warning")
             else:
                 db.update_task(task_id, cron=cron, enabled=int(enabled),
-                               date_window_days=window)
+                               date_window_days=window, mode=mode,
+                               start_url=start_url)
                 scheduler.sync_task(task_id)
                 ui.notify(f"Task {task['service']} / {task['user'] or '—'} "
                           "updated")

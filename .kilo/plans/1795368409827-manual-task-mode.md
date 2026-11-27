@@ -399,6 +399,25 @@ so the session-shared `RUN_DIR` would leak a sibling test's
 `recipe_proposal.yaml`). ruff clean; the two files green (59 passed).
 Remaining: 5f (after-capture Copilot + settings), 6 (image), 7 (docs).
 
+## Working-tree state (2026-11-27, after 5f)
+
+5f landed as a tests-only commit — the in-tree code verified as-is, no
+defect found. tests/test_bc_pause.py: `make_capture_action_handlers`
+against a `FakeCapture` (a `primary_page` lookup counter) — the six
+Copilot actions dispatch on the page resolved per request (a call made
+after the capture's front page changed lands on the new page), a
+no-open-page session fails every action with the clean "no browser page
+is open in the session" error, and the map is exactly the six
+coordinate actions (no `context` action).
+tests/test_bc_runner_manual.py: `_ManualCapture.primary_page` — None
+without an attached page, the newest attached open page wins, closed
+pages are skipped (including a page whose `is_closed()` raises), None
+when every attached page is closed. tests/test_bc_ui_settings.py:
+`manual_session_deadline_seconds` joins the single-Save round-trip
+parameterization, the seeded value pre-fills the Runs card, and a fresh
+install shows the DEFAULT_SETTINGS default (3600). ruff clean; the
+three files green (106 passed). Remaining: 6 (image), 7 (docs).
+
 ## Implementation tasks (ordered)
 
 **Execution protocol (2026-11-23, after the context-limit failures):**

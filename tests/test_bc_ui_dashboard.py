@@ -39,7 +39,14 @@ time via ``scheduler.sync_task``).
 The KPI strip (the dark-theme plan's D3) pins ``kpi_data`` (task
 counts, the 30-day download window, the next cron fire's countdown)
 against a real jobstore, the ``_countdown`` zero floor, and the
-strip's render of the seed state."""
+strip's render of the seed state.
+
+Manual task mode (5c) is pinned at the row level: a manual task's row
+carries the ``manual`` flag (the body slot renders the teal **Manual**
+badge from it) and a waiting manual run's ``status_label`` reads
+**Session** (the status badge's text - a live session, not a stuck
+pause) while an auto waiting row stays ``waiting``; the rows keep
+their service/user position (the standing constraint)."""
 
 import asyncio
 import os
@@ -945,6 +952,56 @@ async def test_edit_dialog_switches_an_auto_task_to_manual_with_a_start_url(
     assert task["mode"] == "manual"
     assert task["start_url"] == "https://portal.example/other"
     assert user.notify.contains("Task svc-f / user1 updated")
+
+
+async def test_manual_rows_carry_the_badge_flag_and_the_session_status_label(
+        user, testdb, tmp_path):
+    """Manual task mode (5c): the row's ``manual`` flag feeds the body
+    slot's teal **Manual** badge, and a waiting manual run's
+    ``status_label`` reads **Session** (the status badge's text - a
+    live session, not a stuck pause) while an auto waiting row stays
+    ``waiting`` and an idle manual row keeps its bare status label;
+    the rows keep their service/user position (the standing
+    constraint)."""
+    _seed(testdb, tmp_path)
+    manual_waiting = testdb.create_task(
+        "svc-a", "user3", enabled=False, mode="manual")
+    testdb.update_run(testdb.create_run(manual_waiting),
+                      pause_reason="manual")
+    testdb.set_task_status(manual_waiting, "waiting")
+    testdb.create_task("svc-b", "user2", enabled=True,
+                       cron="0 0 1 * *", mode="manual")
+    await _login(user, testdb)
+    await user.open("/")
+
+    rows = _table_rows(user)
+    # The waiting manual row keeps its service/user position: it does
+    # not jump to the top of the table.
+    assert [r["task"] for r in rows] == [
+        "svc-a / user1", "svc-a / user2", "svc-a / user3", "svc-b / user1",
+        "svc-b / user2"]
+    by_task = {r["task"]: r for r in rows}
+    # The waiting manual run: the flag is set and the status label
+    # reads Session.
+    mrow = by_task["svc-a / user3"]
+    assert mrow["status"] == "waiting"
+    assert mrow["status_label"] == "Session"
+    assert mrow["manual"] is True
+    # The auto waiting seed row stays "waiting" (the label change is
+    # manual-only).
+    arow = by_task["svc-a / user2"]
+    assert arow["status"] == "waiting"
+    assert arow["status_label"] == "waiting"
+    assert arow["manual"] is False
+    # An idle manual row carries the flag but keeps its bare status
+    # label (Session is the waiting state's label, not the mode's).
+    irow = by_task["svc-b / user2"]
+    assert irow["manual"] is True
+    assert irow["status"] == "idle"
+    assert irow["status_label"] == "idle"
+    # The auto rows never carry the flag.
+    assert by_task["svc-a / user1"]["manual"] is False
+    assert by_task["svc-b / user1"]["manual"] is False
 
 
 if __name__ == "__main__":

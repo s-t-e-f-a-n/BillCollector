@@ -15,6 +15,11 @@ covered too: the click sends the paused run's control socket the
 protocol ``resume`` through the session module's ``control_client``
 factory (stubbed, the D3.2 shared-module pattern), with no
 orchestrator start/stop/pause in between.
+
+Manual task mode (5c): the header shows the teal **Manual** badge only
+for ``mode='manual'`` tasks, and the pause card reads **Session** for
+a manual hold (``pause_reason='manual'``), **Paused** for every other
+pause.
 """
 
 import asyncio
@@ -635,3 +640,59 @@ async def test_downloads_page_retry_confirms_and_routes(user, testdb,
     rows = table.rows
     assert next(r for r in rows
                 if r["id"] == seed["dl1"])["delivery"] == "delivered"
+
+
+async def test_detail_manual_badge_shows_only_for_manual_tasks(user, testdb, tmp_path):
+    """Manual task mode (5c): the header's teal **Manual** badge (next
+    to the status badge) is rendered only for ``mode='manual'``
+    tasks."""
+    manual = testdb.create_task("svc-m", "user1", enabled=True,
+                                cron="0 0 1 * *", mode="manual")
+    auto = testdb.create_task("svc-ma", "user1", enabled=True,
+                              cron="0 0 1 * *")
+    await _login(user, testdb)
+    await user.open(f"/tasks/{manual}")
+
+    (badge,) = user.find(marker="detail-manual").elements
+    assert badge.text == "Manual"
+
+    await user.open(f"/tasks/{auto}")
+    await user.should_not_see(marker="detail-manual")
+
+
+async def test_detail_pause_card_reads_session_for_a_manual_hold(
+        user, testdb, tmp_path):
+    """Manual task mode (5c): the pause card's title reads **Session**
+    for a manual hold (``pause_reason='manual'``) - a live session the
+    user is working in, not a stuck pause."""
+    task = testdb.create_task("svc-ms", "user1", enabled=False,
+                              mode="manual")
+    run = testdb.create_run(task)
+    testdb.update_run(run, pause_reason="manual",
+                      pause_prompt="manual session live - work in noVNC, "
+                                   "then finish")
+    testdb.set_task_status(task, "waiting")
+    await _login(user, testdb)
+    await user.open(f"/tasks/{task}")
+
+    await user.should_see(marker="detail-pause")
+    await user.should_see("Session")
+    await user.should_not_see("Paused")
+
+
+async def test_detail_pause_card_reads_paused_for_a_non_manual_pause(
+        user, testdb, tmp_path):
+    """Manual task mode (5c): every non-manual pause keeps the
+    **Paused** title (the **Session** title is reserved for
+    ``pause_reason='manual'``)."""
+    task = testdb.create_task("svc-mp", "user1", enabled=False)
+    run = testdb.create_run(task)
+    testdb.update_run(run, pause_reason="captcha expected",
+                      pause_prompt="Solve the captcha")
+    testdb.set_task_status(task, "waiting")
+    await _login(user, testdb)
+    await user.open(f"/tasks/{task}")
+
+    await user.should_see(marker="detail-pause")
+    await user.should_see("Paused")
+    await user.should_not_see("Session")

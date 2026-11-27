@@ -359,6 +359,41 @@ def _ensure_pdf_preference(profile_dir):
         prefs.write_text(json.dumps(content, indent=2), encoding="utf-8")
 
 
+def _set_download_preference(profile_dir, staging_dir):
+    """Point the profile's download directory at the session's staging dir.
+
+    Chrome 158 ignores the ``--download-path`` launch flag (verified
+    2026-11-27 on 158.0.8127.36: the file lands in the OS default
+    directory instead), so the profile's ``download.default_directory``
+    preference - the chrome://settings "Download location" - is the
+    effective mechanism; verified to win over the last-used directory on a
+    used profile. The per-task profile is persistent, so the existing
+    Preferences JSON is merged, never replaced, and the key is rewritten
+    on every launch (the staging dir is per-run). An unreadable
+    Preferences file is replaced with a fresh one (the profile is
+    daemon-managed; cookies live in separate files)."""
+    default_dir = profile_dir / "Default"
+    default_dir.mkdir(parents=True, exist_ok=True)
+    prefs = default_dir / "Preferences"
+    content = {}
+    if prefs.exists():
+        try:
+            content = json.loads(prefs.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as e:
+            logger.warning(
+                "Replacing unreadable profile Preferences %s: %s",
+                prefs, e)
+            content = {}
+    if not isinstance(content, dict):
+        content = {}
+    download = content.get("download")
+    if not isinstance(download, dict):
+        download = {}
+    download["default_directory"] = str(staging_dir)
+    content["download"] = download
+    prefs.write_text(json.dumps(content, indent=2), encoding="utf-8")
+
+
 def _clear_stale_history(profile_dir):
     """Clear the previous run's browsing-history state before launch.
 
@@ -560,7 +595,7 @@ def _manual_clipboard_value(db, credentials, field):
 
 class _ManualDownloadAdapter:
     """A duck-typed Playwright Download over a file in the manual
-    session's ``--download-path`` staging dir (the
+    session's download staging dir (the
     :func:`billcollector.downloads.track_download` contract:
     ``suggested_filename``, ``url``, ``save_as``).
 
@@ -579,8 +614,8 @@ class _ManualDownloadAdapter:
 
 
 class _ManualDownloadWatcher:
-    """Watch the manual session's Chrome ``--download-path`` staging dir
-    and track every completed file through
+    """Watch the manual session's Chrome download staging dir and track
+    every completed file through
     :func:`billcollector.downloads.track_download` (dedup, consumers, and
     the run's result accounting work unchanged).
 
@@ -1111,7 +1146,7 @@ def _run_manual_session(task, db, run_id, display_number, debug, api_url):
     cancels, the ``manual_session_deadline_seconds`` deadline passes, or
     the user closes the browser window (the child exit ends the run).
     While it is held, a :class:`_ManualDownloadWatcher` tracks every file
-    that completes in the ``--download-path`` staging dir through
+    that completes in the session's download staging dir through
     :func:`billcollector.downloads.track_download`.
 
     Returns ``(files, aborted, pause_outcome, empty_proven)`` like
@@ -1136,9 +1171,11 @@ def _run_manual_session(task, db, run_id, display_number, debug, api_url):
         start_url = task["start_url"] or None
 
     profile_dir = config.profile_dir_for(task["service"], task["user"])
-    # The per-run staging dir under the run's data dir: Chrome's
-    # --download-path target the download watcher tracks while the
-    # session is open.
+    # The per-run staging dir under the run's data dir: the directory the
+    # download watcher tracks while the session is open. Chrome 158
+    # ignores the --download-path launch flag, so the profile's
+    # download.default_directory preference (set below) is what points
+    # Chrome's downloads at it.
     staging_dir = config.RUN_DIR / str(run_id) / "downloads"
     staging_dir.mkdir(parents=True, exist_ok=True)
     display_start, _ = display.display_range(db)
@@ -1151,10 +1188,14 @@ def _run_manual_session(task, db, run_id, display_number, debug, api_url):
     # later auto runs (and vice versa). Stale singletons from a dead
     # previous session are cleared exactly like the auto launch.
     _ensure_pdf_preference(profile_dir)
+    _set_download_preference(profile_dir, staging_dir)
     _clear_stale_singleton(profile_dir)
     args = [
         binary,
         f"--user-data-dir={profile_dir}",
+        # Ignored by Chrome 158 (the download goes to the profile's
+        # download.default_directory preference, set above); kept so a
+        # Chrome that honors it targets the same staging dir.
         f"--download-path={staging_dir}",
         f"--remote-debugging-port={cdp_port}",
         "--no-first-run",

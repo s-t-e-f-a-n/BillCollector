@@ -378,6 +378,27 @@ for every other pause. ruff clean; both files green (52 passed).
 Remaining: 5d (session page manual waiting view), 5e (proposal review
 path), 5f (after-capture Copilot + settings), 6 (image), 7 (docs).
 
+## Working-tree state (2026-11-27, after 5e)
+
+5d and 5e landed as tests-only commits — the in-tree UI code verified
+as-is, no UI-side defect found. 5d (15ee86d, tests/test_bc_ui_session.py):
+the manual waiting view (the `status` payload, the `capture_start`
+dispatch, the `resume`/`cancel` dispatch, the `ControlError` status
+degrade) plus the `proposal_url` unit cases. 5e (922a704,
+tests/test_bc_ui_session.py + tests/test_bc_ui_recipes.py): the
+proposal review path — the ended view offers the **Review generated
+recipe** link (`/recipes/<service>?proposal=<run_id>`) only for an
+ended `manual` run whose run dir holds `recipe_proposal.yaml` (never a
+non-manual run, never a missing file); the editor opened with
+`?proposal=<run_id>` preloads the trainer's proposal into codemirror +
+the review banner, an unknown run / a run without the file shows the
+hint + the current recipe, and saving a preloaded proposal runs the
+existing Validate -> Save gate unchanged. Each UI test isolates
+`config.RUN_DIR` to a per-test dir (run ids restart at 1 per fresh DB,
+so the session-shared `RUN_DIR` would leak a sibling test's
+`recipe_proposal.yaml`). ruff clean; the two files green (59 passed).
+Remaining: 5f (after-capture Copilot + settings), 6 (image), 7 (docs).
+
 ## Implementation tasks (ordered)
 
 **Execution protocol (2026-11-23, after the context-limit failures):**

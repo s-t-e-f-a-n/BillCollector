@@ -541,12 +541,17 @@ in one pass is what blew the previous two runs.
     `expect_download` wrap, variable mapping, challenge-frame skip,
     `validate_recipe` gate) + `tests/test_bc_trainer.py` (13 tests).
     Depends only on 3d's trace format — built after 3d, before 3e.
- 5. **UI** — implementation code DONE in the working tree (2026-11-27,
-    see the state section above; `notify_manual_ready` was 3a). The
-    interrupted sessions never verified it and wrote no UI tests.
-    Remaining is recovery + tests, broken down (2026-11-27, to avoid
-    the context overflows that killed the previous 5 attempts — the
-    same one-sub-step-per-session protocol as 3a–3e applies):
+ 5. **UI** — DONE (2026-11-27, ruff + full pytest green; all
+    sub-steps committed and pushed: 448cb05/f0646e3 5a, 76f96c3 5b,
+    078c2c7 5c, 15ee86d 5d, 922a704 5e, 66a1eb2 5f — see the state
+    sections above; `notify_manual_ready` was 3a). The implementation
+    code was written by the interrupted sessions (never verified, no
+    UI tests at the time); 5a–5f recovered and verified it — every
+    sub-step confirmed the in-tree UI code as-is, no UI-side defect
+    found — and wrote the UI tests. The recovery + tests breakdown
+    (2026-11-27, to avoid the context overflows that killed the
+    previous 5 attempts — the same one-sub-step-per-session protocol
+    as 3a–3e applied):
     - **5a Baseline recovery** (no new features; fixes only what the
       suite demands): FIRST ACTION `ruff check apps tests` + full
       pytest on the current tree. Known: fix the three exact-`status`

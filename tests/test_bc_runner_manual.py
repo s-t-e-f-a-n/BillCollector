@@ -1154,7 +1154,7 @@ class CaptureSessionTests(unittest.TestCase):
         ok, status, again, resume = self.results
         self.assertEqual(ok, {"v": 2, "ok": True, "capture": True})
         self.assertEqual(status, {"v": 2, "ok": True, "downloads": 0,
-                                  "capture": True})
+                                  "capture": True, "credentials": False})
         self.assertIsInstance(again, ControlError)
         self.assertIn("already started", str(again))
         self.assertIsInstance(resume, dict)
@@ -1200,7 +1200,7 @@ class CaptureSessionTests(unittest.TestCase):
         self.assertIn("capture_start failed", message)
         self.assertNotIn("boom", message)
         self.assertEqual(status, {"v": 2, "ok": True, "downloads": 0,
-                                  "capture": False})
+                                  "capture": False, "credentials": False})
         self.assertIsInstance(resume, dict)
         # The half-started playwright instance was stopped, the trace
         # written as uncaptured (an empty phase B record).
@@ -1234,7 +1234,7 @@ class CaptureSessionTests(unittest.TestCase):
         self.assertEqual(exit_code, 0)
         status, resume = self.results
         self.assertEqual(status, {"v": 2, "ok": True, "downloads": 1,
-                                  "capture": False})
+                                  "capture": False, "credentials": False})
         self.assertIsInstance(resume, dict)
 
 
@@ -1478,7 +1478,7 @@ class TrainerHookTests(unittest.TestCase):
         # The proposal is in the run's data dir and passes the shared
         # recipe gate.
         proposal_path = (config.RUN_DIR / "1"
-                         / runner._MANUAL_PROPOSAL_FILENAME)
+                         / runner.MANUAL_PROPOSAL_FILENAME)
         self.assertTrue(proposal_path.exists())
         text = proposal_path.read_text(encoding="utf-8")
         ok, error, _ = validate_recipe(text)
@@ -1529,7 +1529,7 @@ class TrainerHookTests(unittest.TestCase):
         self.assertFalse(any(e.get("type") == "download"
                              for e in payload["events"]))
         proposal_path = (config.RUN_DIR / "1"
-                         / runner._MANUAL_PROPOSAL_FILENAME)
+                         / runner.MANUAL_PROPOSAL_FILENAME)
         self.assertFalse(proposal_path.exists())
 
     def test_timeout_with_trace_writes_trace_and_proposal(self):
@@ -1558,7 +1558,7 @@ class TrainerHookTests(unittest.TestCase):
         self.assertTrue(any(e.get("type") == "download"
                             for e in payload["events"]))
         proposal_path = (config.RUN_DIR / "1"
-                         / runner._MANUAL_PROPOSAL_FILENAME)
+                         / runner.MANUAL_PROPOSAL_FILENAME)
         self.assertTrue(proposal_path.exists())
         ok, error, _ = validate_recipe(
             proposal_path.read_text(encoding="utf-8"))
@@ -1599,7 +1599,7 @@ class TrainerHookTests(unittest.TestCase):
         payload = json.loads(trace_path.read_text(encoding="utf-8"))
         self.assertTrue(payload["captured"])
         proposal_path = (config.RUN_DIR / "1"
-                         / runner._MANUAL_PROPOSAL_FILENAME)
+                         / runner.MANUAL_PROPOSAL_FILENAME)
         self.assertFalse(proposal_path.exists())
         # The already-dead child was not terminated again.
         self.assertFalse(self.fake_proc.terminated)
@@ -1638,7 +1638,7 @@ class TrainerHookTests(unittest.TestCase):
         self._write_trace(9, self._payload(9, events))
         runner._manual_train_proposal(
             9, "svc", "https://portal.example/login")
-        path = config.RUN_DIR / "9" / runner._MANUAL_PROPOSAL_FILENAME
+        path = config.RUN_DIR / "9" / runner.MANUAL_PROPOSAL_FILENAME
         self.assertTrue(path.exists())
         ok, error, _ = validate_recipe(path.read_text(encoding="utf-8"))
         self.assertTrue(ok, error)
@@ -1646,7 +1646,7 @@ class TrainerHookTests(unittest.TestCase):
     def test_hook_without_trace_file_is_a_noop(self):
         runner._manual_train_proposal(9, "svc")  # must not raise
         self.assertFalse(
-            (config.RUN_DIR / "9" / runner._MANUAL_PROPOSAL_FILENAME)
+            (config.RUN_DIR / "9" / runner.MANUAL_PROPOSAL_FILENAME)
             .exists())
 
     def test_hook_with_trace_without_download_is_a_noop(self):
@@ -1654,7 +1654,7 @@ class TrainerHookTests(unittest.TestCase):
         self._write_trace(9, self._payload(9, events))
         runner._manual_train_proposal(9, "svc")
         self.assertFalse(
-            (config.RUN_DIR / "9" / runner._MANUAL_PROPOSAL_FILENAME)
+            (config.RUN_DIR / "9" / runner.MANUAL_PROPOSAL_FILENAME)
             .exists())
 
     def test_hook_with_unparsable_trace_is_a_noop(self):
@@ -1662,7 +1662,7 @@ class TrainerHookTests(unittest.TestCase):
         path.write_text("{not json", encoding="utf-8")
         runner._manual_train_proposal(9, "svc")  # must not raise
         self.assertFalse(
-            (config.RUN_DIR / "9" / runner._MANUAL_PROPOSAL_FILENAME)
+            (config.RUN_DIR / "9" / runner.MANUAL_PROPOSAL_FILENAME)
             .exists())
 
     def test_hook_invalid_result_reported_trace_kept(self):
@@ -1679,7 +1679,7 @@ class TrainerHookTests(unittest.TestCase):
         self.assertTrue(any("synthetic failure" in line
                             for line in logs.output))
         self.assertFalse(
-            (config.RUN_DIR / "9" / runner._MANUAL_PROPOSAL_FILENAME)
+            (config.RUN_DIR / "9" / runner.MANUAL_PROPOSAL_FILENAME)
             .exists())
         self.assertEqual(
             json.loads(path.read_text(encoding="utf-8"))["events"], events)

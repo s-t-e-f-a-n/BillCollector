@@ -245,6 +245,15 @@ class ManualSessionTests(unittest.TestCase):
         self.assertIn("--no-default-browser-check", args)
         self.assertIn("--lang=de-DE", args)
         self.assertIn("--time-zone-for-testing=Europe/Berlin", args)
+        # Chrome 158 ignores --download-path: the profile's
+        # download.default_directory preference points at the same staging
+        # dir and is the mechanism that actually redirects the download.
+        prefs = (config.profile_dir_for("svc", "u1")
+                 / "Default" / "Preferences")
+        content = json.loads(prefs.read_text(encoding="utf-8"))
+        self.assertEqual(
+            content["download"]["default_directory"],
+            str(config.RUN_DIR / "1" / "downloads"))
 
     def test_vault_down_session_still_starts(self):
         """A vault outage never blocks a manual session: the hold starts
@@ -344,6 +353,64 @@ class ManualSessionTests(unittest.TestCase):
         run = self.db.get_run(2)
         self.assertEqual(run["result"], "success")
         self.assertEqual(run["collection_outcome"], "new_documents")
+
+
+class DownloadPreferenceTests(unittest.TestCase):
+    """The profile Preferences write that points Chrome (158 ignores the
+    --download-path launch flag) at the per-run download staging dir."""
+
+    @staticmethod
+    def _prefs(profile_dir):
+        return profile_dir / "Default" / "Preferences"
+
+    def _run(self, fn):
+        with tempfile.TemporaryDirectory() as tmp:
+            profile = Path(tmp)
+            fn(profile)
+            return json.loads(
+                self._prefs(profile).read_text(encoding="utf-8"))
+
+    def test_creates_preferences_when_missing(self):
+        content = self._run(
+            lambda p: runner._set_download_preference(p, "/staging/run1"))
+        self.assertEqual(
+            content["download"]["default_directory"], "/staging/run1")
+
+    def test_merges_existing_preferences(self):
+        def write(profile):
+            prefs = self._prefs(profile)
+            prefs.parent.mkdir(parents=True)
+            prefs.write_text(json.dumps({
+                "plugins": {"always_open_pdf_externally": True},
+                "download": {"directory_list": ["/old"]},
+                "profile": {"name": "svc_u1"},
+            }), encoding="utf-8")
+            runner._set_download_preference(profile, "/staging/run2")
+        content = self._run(write)
+        self.assertTrue(content["plugins"]["always_open_pdf_externally"])
+        self.assertEqual(content["profile"]["name"], "svc_u1")
+        self.assertEqual(content["download"]["directory_list"], ["/old"])
+        self.assertEqual(
+            content["download"]["default_directory"], "/staging/run2")
+
+    def test_key_rewritten_per_run(self):
+        def rewrite(profile):
+            runner._set_download_preference(profile, "/staging/run1")
+            runner._set_download_preference(profile, "/staging/run2")
+        content = self._run(rewrite)
+        self.assertEqual(
+            content["download"]["default_directory"], "/staging/run2")
+
+    def test_unreadable_preferences_replaced(self):
+        def corrupt(profile):
+            prefs = self._prefs(profile)
+            prefs.parent.mkdir(parents=True)
+            prefs.write_text("not json", encoding="utf-8")
+            runner._set_download_preference(profile, "/staging/run3")
+        content = self._run(corrupt)
+        self.assertEqual(
+            content["download"]["default_directory"], "/staging/run3")
+        self.assertNotIn("profile", content)
 
 
 class DownloadWatcherTests(unittest.TestCase):

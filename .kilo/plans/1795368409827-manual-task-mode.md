@@ -451,6 +451,34 @@ existing JSON, rewrites the key per run, replaces an unreadable file).
 ruff clean; full suite green (1026 passed, 10 skipped, 142 subtests).
 Remaining: 7 (docs).
 
+## Working-tree state (2026-11-27, after 7)
+
+Task 7 (docs) is in the working tree (uncommitted), README.md only — no
+code touched. A new `## Manual Tasks` section (between "Using the Web UI"
+and "Configure BillCollector", with the TOC entry) documents: defining a
+manual task (the task dialog's Mode select, the optional Start URL, the
+start-page resolution vault item `URI` -> task Start URL -> blank tab);
+the two-phase session flow (phase A = plain Chrome, no Playwright/CDP,
+the clipboard assist from the session-start preflight — the buttons stay
+disabled for the whole session when the vault was unavailable then, TOTP
+fresh per click, the X11 clipboard wiped at session end; phase B = the
+one-shot Start capture CDP attach to the loopback debug port, the
+element-metadata-only trace); session end (Finish session = the resume
+path, Cancel, the browser close; the run-result mapping incl. the
+`manual_session_deadline_seconds` setting, default 3600, Settings -> Runs);
+and the trainer's proposal (deterministic, never auto-applied, the Review
+generated recipe link, the editor preload banner, the explicit auto
+switch). The Contributing codegen tip gains the in-service supersession
+note (the manual session: same production profile, real downloads, no
+separate codegen login; the helper stays for offline/dev use), and the
+Settings page line lists the manual session deadline field. Every claim
+verified against the in-tree code (runner.py `_run_manual_session` /
+`run_result` / `_manual_browser_binary`, ui/session.py, ui/tasks.py,
+ui/settings.py, notify.py `notify_manual_ready`, config.py). ruff clean
+(docs-only change, no test impact). Remaining: the Validation steps 2
+(local integration) and 3 (freenet pilot) and the Rollout steps 2–4
+(NAS deploy, pilot, plan to completed/) — per their sections.
+
 ## Implementation tasks (ordered)
 
 **Execution protocol (2026-11-23, after the context-limit failures):**
@@ -630,9 +658,13 @@ in one pass is what blew the previous two runs.
     `runner._set_download_preference`, verified to win over the
     last-used dir on a used profile); dev WSL2 xclip present and
     round-trips on the display shim.
-7. Docs: README manual-mode section (env vars/settings, the two-phase
-   flow); codegen-helper note (superseded in-service by manual
-   capture).
+ 7. **Docs** — DONE (2026-11-27, working tree, see the state section
+    above): README `## Manual Tasks` section (defining the task, the
+    two-phase session flow, session end + the run results, the trainer's
+    proposal, the `manual_session_deadline_seconds` setting) + the TOC
+    entry; the Contributing codegen tip notes the manual session's
+    in-service supersession; the Settings page line lists the manual
+    session deadline.
 
 ## Validation
 
@@ -682,11 +714,10 @@ in one pass is what blew the previous two runs.
 
 1. Commits per the dev-commits skill (user confirms each). (a)–(g) are
    committed (f74dd95 db, 1313738 control, 24c464a runner 3a–3d,
-   5cf0e21 trainer, bde41d8/67dd22b 3e). Remaining: (h) the UI
-   sub-steps 5a–5f — one commit per sub-step per the execution
-   protocol (the dev-commits skill proposes the grouping, the user
-   confirms each; adjacent sub-steps may be combined if the user
-   prefers), (i) Dockerfile xclip + docs.
+   5cf0e21 trainer, bde41d8/67dd22b 3e); (h) is committed (448cb05/f0646e3
+   5a, 76f96c3 5b, 078c2c7 5c, 15ee86d 5d, 922a704 5e, 66a1eb2 5f); the
+   task-6 image work is committed (563f75a xclip, 67abc12 the download
+   preference). Remaining: (i) the docs commit (task 7, working tree).
 2. NAS deploy via the deploy skill (image rebuild for the xclip layer).
 3. freenet pilot (above) in a dedicated session, coordinated with the
    Turnstile plan's phase ordering.

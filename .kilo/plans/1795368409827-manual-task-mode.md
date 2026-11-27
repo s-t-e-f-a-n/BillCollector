@@ -290,6 +290,66 @@ one `expect_download` step wrapping the trigger click, closing
 (65 passed); full suite green (978 passed, 10 skipped, 142
 subtests). Remaining: 5, 6, 7.
 
+## Working-tree state (2026-11-27, after the interrupted task-5 sessions)
+
+The task-5 implementation code is fully written in the working tree
+(uncommitted), but it was never verified — the repeated context-overflow
+interruptions killed every session before the first ruff/pytest run — and
+there are no UI tests for it. Files and their in-tree content:
+
+- `ui/tasks.py`: task dialog **Mode** select (auto/manual, default auto)
+  + **Start URL** input (manual mode only, shown/hidden on mode change),
+  recipe label "(not required for manual mode)", the missing-recipe
+  creation warning suppressed for manual, create/edit persistence via the
+  extended `db.create_task`/`db.update_task`.
+- `ui/dashboard.py`: **Manual** badge on the task cell; a waiting manual
+  run's row reads "Session" (new `status_label` row field rendered by
+  ROW_BODY's status badge) instead of "waiting".
+- `ui/task_detail.py`: Manual badge beside the status badge; the pause
+  card reads "Session" for a manual hold, "Paused" otherwise.
+- `ui/session.py`: `render_waiting_dispatch` (a `manual` pause renders
+  the new noVNC-first session view, every other reason the existing
+  Copilot-first pause view); `render_manual_waiting` = session banner +
+  noVNC-first tabs (Copilot tab disabled with the "Start capture to
+  enable" hint until capture starts) + the assist card (the `status`
+  payload line, clipboard Username/Password/TOTP buttons enabled/disabled
+  per the `credentials` flag with an unavailable hint, **Start capture**,
+  **Finish session** = protocol `resume`, **Cancel**); the ~2 s
+  `refresh_manual_status` poll; capture-on enables the Copilot tab and
+  renders `render_copilot_view` into the tab panel (first fetch
+  immediate); the ended view's **Review generated recipe** link
+  (`proposal_url`, only for a manual run whose run dir holds the
+  proposal file); the cancel confirmation dialog is now shared (created
+  on first use) between the pause view and the manual session view.
+- `ui/recipes.py`: the editor's `?proposal=<run_id>` preload (the run
+  dir's `recipe_proposal.yaml`) with the "Generated from run <id> —
+  review, then save to activate" banner; unknown run id / missing file →
+  a hint + the current recipe; the editor stays fully editable either
+  way.
+- `ui/settings.py`: `manual_session_deadline_seconds` field in the Runs
+  section.
+- `runner.py`: `_ManualCapture.primary_page` (newest not-closed attached
+  page, the manual Copilot's target); `MANUAL_PROPOSAL_FILENAME` made
+  public (the UI contract); the `status` payload gained `credentials`
+  (the session-start preflight, fixed for the whole session — locked
+  decision 5); `capture_start` adds the manual Copilot actions to the
+  handler map (the `ControlServer` keeps the dict by reference, so the
+  update is live).
+- `pause.py`: `make_capture_action_handlers(capture)` — the coordinate
+  Copilot actions (screenshot/elements/click/fill/press/drag) resolved
+  per request from `capture.primary_page()`; no open page → a clean
+  `ok: false` error.
+- `control.py`: the v2 docstring updated (the `credentials` status key;
+  the Copilot actions joining the map after `capture_start`).
+
+The `notify_manual_ready` wiring (the last item of task 5's one-line
+spec) already landed committed in 3a.
+
+**Known baseline breakage (inspection, not yet executed):**
+`tests/test_bc_runner_manual.py:1156/1202/1236` assert the exact `status`
+payload and predate the in-tree `credentials` key → the full suite is
+red until 5a fixes them.
+
 ## Implementation tasks (ordered)
 
 **Execution protocol (2026-11-23, after the context-limit failures):**
@@ -380,9 +440,82 @@ in one pass is what blew the previous two runs.
     `expect_download` wrap, variable mapping, challenge-frame skip,
     `validate_recipe` gate) + `tests/test_bc_trainer.py` (13 tests).
     Depends only on 3d's trace format — built after 3d, before 3e.
-5. **UI**: task dialog Mode/Start URL, dashboard/detail badge + labels,
-   session-page assist panel + proposal link, recipe-editor
-   `?proposal=`, settings entry, `notify_manual_ready` wiring.
+ 5. **UI** — implementation code DONE in the working tree (2026-11-27,
+    see the state section above; `notify_manual_ready` was 3a). The
+    interrupted sessions never verified it and wrote no UI tests.
+    Remaining is recovery + tests, broken down (2026-11-27, to avoid
+    the context overflows that killed the previous 5 attempts — the
+    same one-sub-step-per-session protocol as 3a–3e applies):
+    - **5a Baseline recovery** (no new features; fixes only what the
+      suite demands): FIRST ACTION `ruff check apps tests` + full
+      pytest on the current tree. Known: fix the three exact-`status`
+      payload assertions (tests/test_bc_runner_manual.py:1156/1202/1236)
+      for the in-tree `credentials` key (False in those tests — the
+      vault is stubbed absent; verify against the stub). GUARDRAIL: if
+      the baseline reveals breakage beyond small assertion/docstring
+      fixes (import errors, missing symbols, view crash), STOP and
+      report before continuing — do not silently expand. Exit: ruff
+      clean + full suite green on the in-tree UI code.
+    - **5b Task dialog tests** (tests/test_bc_ui_dashboard.py only):
+      create dialog — the Mode select defaults to auto, switching to
+      manual reveals the Start URL input and switches the recipe label
+      to "(not required for manual mode)", switching back hides it;
+      creating a manual task persists `mode`/`start_url` (db row) and
+      suppresses the missing-recipe warning while an auto task with a
+      missing recipe still warns; edit dialog — mode + start URL
+      pre-filled, both persist via `update_task`. Seed with
+      `db.create_task(mode=..., start_url=...)`.
+    - **5c Dashboard + task detail badges/labels** (tests/
+      test_bc_ui_dashboard.py + tests/test_bc_ui_task_detail.py only):
+      a manual task row carries the Manual badge and a waiting manual
+      run reads "Session" (the row `status_label`) while an auto
+      waiting row stays "waiting"; the detail page shows the Manual
+      badge and the pause card reads "Session" for a manual hold,
+      "Paused" for every other pause. Row order stays (the standing
+      dashboard constraint).
+    - **5d Session page: the manual waiting view** (tests/
+      test_bc_ui_session.py only): a waiting run with
+      `pause_reason='manual'` (the existing bound-socket seed + the
+      `StubControlClient` extended to answer `status`) renders the
+      session view, not the pause view — "Session" title, noVNC-first
+      tabs, disabled Copilot tab + the enable hint, the assist card
+      (status line; clipboard buttons enabled/disabled per the
+      `credentials` flag + the unavailable hint; Start capture; Finish
+      session; Cancel). Drive: a status payload updates the line;
+      Start capture records the `capture_start` call — success disables
+      the button ("Capturing") and a capture-on payload enables the
+      Copilot tab + renders the Copilot view, failure re-enables the
+      button; Finish sends `resume`; Cancel opens the shared
+      confirmation dialog whose confirm sends `cancel`; a ControlError
+      on status degrades to a warning notify, never a crash. Plus the
+      `proposal_url` unit cases (manual + file → URL; no file /
+      non-manual / missing task → None).
+    - **5e Proposal review path** (tests/test_bc_ui_session.py +
+      tests/test_bc_ui_recipes.py only): the ended view of a finished
+      manual run whose run dir holds `recipe_proposal.yaml` offers the
+      **Review generated recipe** link (`/recipes/<service>?proposal=
+      <run_id>`) and never for a non-manual run or a missing file; the
+      editor opened with `?proposal=<run_id>` preloads the proposal
+      YAML into the codemirror + the banner, an unknown run id /
+      missing file shows the hint + the current recipe, and saving a
+      preloaded proposal goes through the existing validate/save gate
+      unchanged.
+    - **5f Remaining in-tree code: after-capture Copilot + settings**
+      (tests/test_bc_pause.py + tests/test_bc_runner_manual.py +
+      tests/test_bc_ui_settings.py only): `make_capture_action_handlers`
+      against a fake capture (its `primary_page` → a fake page: the
+      six actions dispatch to the page's mouse/keyboard; no open page →
+      the clean error); `_ManualCapture.primary_page` (newest open
+      page, closed pages skipped, None when none); the settings page
+      renders `manual_session_deadline_seconds` and round-trips it.
+
+    Each sub-step: run `ruff check apps tests` + the sub-step's test
+    file(s) (5a: the full suite), then STOP (commit per the dev-commits
+    skill, user-confirmed). Never start sub-step N+1 in the same
+    session as N. The in-tree UI code is the implementation: the
+    sub-steps verify and test it, they do not rewrite it (a small
+    UI-side fix is allowed only when a test proves a real defect, and
+    must stay within the sub-step's files).
 6. **Image**: Dockerfile `xclip`; verify `--download-path` on container
    Chrome 158 (fallback: profile Preferences).
 7. Docs: README manual-mode section (env vars/settings, the two-phase
@@ -435,12 +568,13 @@ in one pass is what blew the previous two runs.
 
 ## Rollout
 
-1. Commits per the dev-commits skill (user confirms each). The working
-   tree already holds (a) and (b); suggested split: (a) DB migration +
-   task model [in tree], (b) control v2 + session plumbing
-   [in tree], (c) 3a dispatch + hold, (d) 3b watcher, (e) 3c
-   clipboard, (f) 3d capture + trace, (g) trainer + 3e finalize hook,
-   (h) UI + settings, (i) Dockerfile xclip + docs.
+1. Commits per the dev-commits skill (user confirms each). (a)–(g) are
+   committed (f74dd95 db, 1313738 control, 24c464a runner 3a–3d,
+   5cf0e21 trainer, bde41d8/67dd22b 3e). Remaining: (h) the UI
+   sub-steps 5a–5f — one commit per sub-step per the execution
+   protocol (the dev-commits skill proposes the grouping, the user
+   confirms each; adjacent sub-steps may be combined if the user
+   prefers), (i) Dockerfile xclip + docs.
 2. NAS deploy via the deploy skill (image rebuild for the xclip layer).
 3. freenet pilot (above) in a dedicated session, coordinated with the
    Turnstile plan's phase ordering.

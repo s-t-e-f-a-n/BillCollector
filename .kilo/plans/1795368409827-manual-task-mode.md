@@ -668,7 +668,25 @@ download); the mock's test credentials + the fake TOTP secrets are in
   commits per the dev-commits skill (doc-only). Guardrail: a defect
   needing a code change → STOP and report (a separate dev-commits
   cycle).
-- **V2.3 End-to-end training — the acceptance test for feature (b)**
+   DEFECT found (V2.2 attempt 1, run 40; separate dev-commits cycle):
+   `_x11_clipboard` (runner.py) decided success/failure from the owner
+   process's liveness (`_x11_proc_gone`: `poll()` + signal-0). On this
+   host the forked xclip is reparented away (WSL2): `poll()` reports a
+   fake death (waitpid ECHILD) and the recorded pid is unusable
+   (signal-0 → ESRCH), so a live owner is judged dead and the error
+   path's blocking `stderr.read()` blocks the runner's main thread
+   forever (the live owner holds the stderr pipe's write end for its
+   whole lifetime). After the single username click the control socket
+   stopped answering (the password click never executed; a direct probe
+   timed out at 120 s). Secondary: the session-end clipboard clear
+   (same function) re-wedged the SIGTERM teardown at the same read.
+   **FIXED** (2026-11-28, dev-commits cycle): success is verified by a
+   clipboard read-back (`xclip -o` == the value), never the owner
+   process's state (fire-and-forget, reaped at teardown as before); the
+   error path reads stderr non-blocking with a `select` timeout, so
+   neither the failed-set error nor the session-end clear can wedge the
+   runner. V2.2 attempt 2 unblocked (password + TOTP checks pending).
+ - **V2.3 End-to-end training — the acceptance test for feature (b)**
   (scenario 3). Fresh manual session; user in noVNC: log in (the shared
   profile may already be logged in from V2.2 — either way is fine),
   **Start capture** mid-session (after login), open invoices, click a

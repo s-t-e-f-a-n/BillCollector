@@ -15,8 +15,9 @@ stability windows); Chrome's staging-dir behavior is simulated
 
 3c (clipboard assist): the control action ``clipboard {field}`` writes the
 X11 CLIPBOARD of the session display via xclip - here stubbed at
-``subprocess.run`` (value over stdin, never argv, logs, or the control
-response); the clipboard is cleared at the session end.
+``subprocess.Popen`` (value over stdin, never argv, logs, or the control
+response; the fake owner stays alive like the real selection owner); the
+clipboard is cleared at the session end.
 
 3d (capture + trace + status): the in-page listener script is tested by
 static properties (the live CDP attach is Validation step 2); the
@@ -35,9 +36,9 @@ an already-dead session browser degrades cleanly.
 """
 
 import hashlib
+import io
 import json
 import os
-import subprocess
 import sys
 import tempfile
 import threading
@@ -106,6 +107,39 @@ class _DyingChromeProc:
         return 0
 
 
+class _FakeXclipStdin:
+    """A pipe-stdin stand-in: records the value written by the runner,
+    tolerates the writer's close, and keeps the buffer readable after it
+    (a closed BytesIO would not)."""
+
+    def __init__(self):
+        self._buf = bytearray()
+
+    def write(self, data):
+        self._buf.extend(data)
+
+    def close(self):
+        pass
+
+    def getvalue(self):
+        return bytes(self._buf)
+
+
+class _FakeXclipProc:
+    """A stand-in for the xclip selection owner: takes the value over
+    stdin, then stays alive (poll() is None), like the real owner on this
+    host (it is reaped by the display-stack teardown / killpg, never by
+    the runner waiting on it)."""
+
+    def __init__(self, cmd, **kwargs):
+        self.cmd = cmd
+        self.stdin = _FakeXclipStdin()
+        self.stderr = io.BytesIO()
+
+    def poll(self):
+        return None
+
+
 class _FakeDownload:
     """A stand-in for the CDP download event object."""
 
@@ -140,6 +174,7 @@ class ManualSessionTests(unittest.TestCase):
         self.db.set_setting("manual_session_deadline_seconds", "30")
         self.popen_args = None
         self.fake_proc = None
+        self.xclip_calls = []
 
     def tearDown(self):
         config.DB_FILE = self._old_db_file
@@ -150,14 +185,13 @@ class ManualSessionTests(unittest.TestCase):
         self._tmp.cleanup()
 
     def _fake_popen(self, args, **kwargs):
+        # The xclip clipboard clear (session end) shares the Popen stub:
+        # it gets the staying-alive owner fake, its behavior is the 3c
+        # test's subject.
+        if Path(args[0]).name == "xclip":
+            return _FakeXclipProc(args)
         self.popen_args = args
         return self.fake_proc
-
-    @staticmethod
-    def _fake_subprocess_run(cmd, **kwargs):
-        """A no-op stand-in for ``subprocess.run`` (the session end's
-        xclip clipboard clear; its behavior is the 3c test's subject)."""
-        return subprocess.CompletedProcess(cmd, 0)
 
     def _run_task(self, *, credentials=None, vault_error=None):
         """One manual run_task with the environment stubbed (see module
@@ -174,8 +208,6 @@ class ManualSessionTests(unittest.TestCase):
                                   return_value="/fake/chrome"), \
                 mock.patch.object(runner.subprocess, "Popen",
                                   side_effect=self._fake_popen), \
-                mock.patch.object(runner.subprocess, "run",
-                                  side_effect=self._fake_subprocess_run), \
                 mock.patch.object(display, "start_display_stack",
                                   return_value=[]):
             return runner.run_task(self.task_id)
@@ -551,6 +583,7 @@ class ClipboardAssistTests(unittest.TestCase):
         self.db.set_setting("manual_session_deadline_seconds", "30")
         self.popen_args = None
         self.fake_proc = None
+        self.xclip_calls = []
 
     def tearDown(self):
         config.DB_FILE = self._old_db_file
@@ -567,15 +600,14 @@ class ClipboardAssistTests(unittest.TestCase):
         creds.update(overrides)
         return creds
 
-    @staticmethod
-    def _fake_xclip(calls):
-        """A stubbed xclip: records (argv, stdin) and exits 0."""
-        def fake_run(cmd, **kwargs):
-            calls.append((cmd, kwargs.get("input")))
-            return subprocess.CompletedProcess(cmd, 0)
-        return fake_run
-
     def _fake_popen(self, args, **kwargs):
+        # The xclip clipboard actions share the Popen stub with the
+        # Chrome launch: xclip gets the staying-alive owner fake (recorded
+        # in xclip_calls), Chrome the session fake.
+        if Path(args[0]).name == "xclip":
+            proc = _FakeXclipProc(args)
+            self.xclip_calls.append(proc)
+            return proc
         self.popen_args = args
         return self.fake_proc
 
@@ -678,19 +710,20 @@ class ClipboardAssistTests(unittest.TestCase):
     # -- xclip writer unit tests ----------------------------------------
 
     def test_x11_clipboard_value_via_stdin_not_argv(self):
-        calls = []
         with mock.patch.object(runner.shutil, "which",
                                return_value="/fake/xclip"), \
-                mock.patch.object(runner.subprocess, "run",
-                                  side_effect=self._fake_xclip(calls)):
+                 mock.patch.object(runner.subprocess, "Popen",
+                                   side_effect=self._fake_popen):
             runner._x11_clipboard("s3cret")
-        self.assertEqual(len(calls), 1)
-        cmd, stdin = calls[0]
-        self.assertEqual(cmd, ["/fake/xclip", "-selection", "clipboard"])
-        self.assertEqual(stdin, b"s3cret")
+        self.assertEqual(len(self.xclip_calls), 1)
+        proc = self.xclip_calls[0]
+        self.assertEqual(proc.cmd, ["/fake/xclip", "-selection", "clipboard"])
+        # The owner stays alive: a still-running xclip is the success
+        # path (no exception), the value went over stdin.
+        self.assertEqual(proc.stdin.getvalue(), b"s3cret")
         # The value is on stdin only - never in the argv the process list
         # would show.
-        self.assertFalse(any("s3cret" in arg for arg in cmd))
+        self.assertFalse(any("s3cret" in arg for arg in proc.cmd))
 
     def test_x11_clipboard_xclip_missing(self):
         with mock.patch.object(runner.shutil, "which", return_value=None):
@@ -700,19 +733,37 @@ class ClipboardAssistTests(unittest.TestCase):
         self.assertIn("xclip", message)
         self.assertNotIn("s3cret", message)
 
-    def test_x11_clipboard_failure_clean_error(self):
-        def fake_run(cmd, **kwargs):
-            return subprocess.CompletedProcess(
-                cmd, 1, stdout=b"",
-                stderr=b"xclip: Can't open display: :99\n")
+    def test_x11_clipboard_early_exit_clean_error(self):
+        class _DeadProc:
+            """An xclip that exits before it can own the selection
+            (the real one's failure mode for a missing or dead
+            display)."""
+            def __init__(self, cmd, **kwargs):
+                self.cmd = cmd
+                self.stdin = _FakeXclipStdin()
+                self.stderr = io.BytesIO(
+                    b"xclip: Can't open display: :99\n")
+            def poll(self):
+                return 1
         with mock.patch.object(runner.shutil, "which",
                                return_value="/fake/xclip"), \
-                mock.patch.object(runner.subprocess, "run",
-                                  side_effect=fake_run):
+                 mock.patch.object(runner.subprocess, "Popen",
+                                   side_effect=_DeadProc):
             with self.assertRaises(RuntimeError) as ctx:
                 runner._x11_clipboard("s3cret")
         message = str(ctx.exception)
         self.assertIn("xclip failed", message)
+        self.assertNotIn("s3cret", message)
+
+    def test_x11_clipboard_popen_error_clean_message(self):
+        with mock.patch.object(runner.shutil, "which",
+                               return_value="/fake/xclip"), \
+                 mock.patch.object(runner.subprocess, "Popen",
+                                   side_effect=OSError("spawn failed")):
+            with self.assertRaises(RuntimeError) as ctx:
+                runner._x11_clipboard("s3cret")
+        message = str(ctx.exception)
+        self.assertIn("xclip could not be started", message)
         self.assertNotIn("s3cret", message)
 
     # -- end-to-end through the session hold ----------------------------
@@ -722,11 +773,8 @@ class ClipboardAssistTests(unittest.TestCase):
         the control response carries the protocol frame only (no value),
         and the session end clears the clipboard to a space."""
         self.fake_proc = _FakeChromeProc()
-        xclip_calls = []
         with mock.patch.object(runner.shutil, "which",
-                               return_value="/fake/xclip"), \
-                mock.patch.object(runner.subprocess, "run",
-                                  side_effect=self._fake_xclip(xclip_calls)):
+                               return_value="/fake/xclip"):
             thread = threading.Thread(
                 target=self._send_actions,
                 args=([("clipboard", {"field": "password"}),
@@ -739,7 +787,7 @@ class ClipboardAssistTests(unittest.TestCase):
                 self.assertFalse(thread.is_alive())
         self.assertEqual(exit_code, 0)
         # The password was written, the session end cleared it.
-        self.assertEqual([stdin for _cmd, stdin in xclip_calls],
+        self.assertEqual([proc.stdin.getvalue() for proc in self.xclip_calls],
                          [b"s3cret", b" "])
         # The response is the protocol frame only - no value in it.
         response = self.results[0]
@@ -750,11 +798,8 @@ class ClipboardAssistTests(unittest.TestCase):
 
     def test_clipboard_username_written(self):
         self.fake_proc = _FakeChromeProc()
-        xclip_calls = []
         with mock.patch.object(runner.shutil, "which",
-                               return_value="/fake/xclip"), \
-                mock.patch.object(runner.subprocess, "run",
-                                  side_effect=self._fake_xclip(xclip_calls)):
+                               return_value="/fake/xclip"):
             thread = threading.Thread(
                 target=self._send_actions,
                 args=([("clipboard", {"field": "username"}),
@@ -765,20 +810,17 @@ class ClipboardAssistTests(unittest.TestCase):
             finally:
                 thread.join(timeout=40)
                 self.assertFalse(thread.is_alive())
-        self.assertEqual([stdin for _cmd, stdin in xclip_calls],
+        self.assertEqual([proc.stdin.getvalue() for proc in self.xclip_calls],
                          [b"alice", b" "])
 
     def test_clipboard_otp_fresh_per_click(self):
         """Two clipboard otp clicks fetch two fresh TOTP values from the
         vault (never the stale preflight copy)."""
         self.fake_proc = _FakeChromeProc()
-        xclip_calls = []
         totp_values = iter(["111111", "222222"])
         with mock.patch.object(runner.shutil, "which",
                                return_value="/fake/xclip"), \
-                mock.patch.object(runner.subprocess, "run",
-                                  side_effect=self._fake_xclip(xclip_calls)), \
-                mock.patch.object(runner, "get_totp",
+                 mock.patch.object(runner, "get_totp",
                                   side_effect=lambda _url:
                                   next(totp_values)) as totp, \
                 mock.patch.object(runner.config, "vault_settings",
@@ -795,7 +837,7 @@ class ClipboardAssistTests(unittest.TestCase):
             finally:
                 thread.join(timeout=40)
                 self.assertFalse(thread.is_alive())
-        self.assertEqual([stdin for _cmd, stdin in xclip_calls],
+        self.assertEqual([proc.stdin.getvalue() for proc in self.xclip_calls],
                          [b"111111", b"222222", b" "])
         self.assertEqual(totp.call_count, 2)
         for call in totp.call_args_list:
@@ -807,11 +849,8 @@ class ClipboardAssistTests(unittest.TestCase):
         a clean error (no value anywhere); the session itself still ends
         normally on resume."""
         self.fake_proc = _FakeChromeProc()
-        xclip_calls = []
         with mock.patch.object(runner.shutil, "which",
-                               return_value="/fake/xclip"), \
-                mock.patch.object(runner.subprocess, "run",
-                                  side_effect=self._fake_xclip(xclip_calls)):
+                               return_value="/fake/xclip"):
             thread = threading.Thread(
                 target=self._send_actions,
                 args=([("clipboard", {"field": "password"}),
@@ -830,7 +869,7 @@ class ClipboardAssistTests(unittest.TestCase):
         self.assertIn("no vault credentials", message)
         self.assertNotIn("s3cret", message)
         # No value was ever written; only the session-end clear ran.
-        self.assertEqual([stdin for _cmd, stdin in xclip_calls], [b" "])
+        self.assertEqual([proc.stdin.getvalue() for proc in self.xclip_calls], [b" "])
         self.assertIsInstance(self.results[1], dict)
 
 
@@ -1170,14 +1209,13 @@ class CaptureSessionTests(unittest.TestCase):
         self._tmp.cleanup()
 
     def _fake_popen(self, args, **kwargs):
+        # The xclip clipboard clear (session end) shares the Popen stub:
+        # it gets the staying-alive owner fake, its behavior is the 3c
+        # test's subject.
+        if Path(args[0]).name == "xclip":
+            return _FakeXclipProc(args)
         self.popen_args = args
         return self.fake_proc
-
-    @staticmethod
-    def _fake_subprocess_run(cmd, **kwargs):
-        """A no-op stand-in for ``subprocess.run`` (the session end's
-        xclip clipboard clear; its behavior is the 3c test's subject)."""
-        return subprocess.CompletedProcess(cmd, 0)
 
     def _run_task(self, fake_pw):
         """One manual run_task with the environment and the CDP attach
@@ -1190,8 +1228,6 @@ class CaptureSessionTests(unittest.TestCase):
                                   return_value="/fake/chrome"), \
                 mock.patch.object(runner.subprocess, "Popen",
                                   side_effect=self._fake_popen), \
-                mock.patch.object(runner.subprocess, "run",
-                                  side_effect=self._fake_subprocess_run), \
                 mock.patch.object(display, "start_display_stack",
                                   return_value=[]), \
                 mock.patch.object(runner, "sync_playwright",
@@ -1458,14 +1494,13 @@ class TrainerHookTests(unittest.TestCase):
         self._tmp.cleanup()
 
     def _fake_popen(self, args, **kwargs):
+        # The xclip clipboard clear (session end) shares the Popen stub:
+        # it gets the staying-alive owner fake, its behavior is the 3c
+        # test's subject.
+        if Path(args[0]).name == "xclip":
+            return _FakeXclipProc(args)
         self.popen_args = args
         return self.fake_proc
-
-    @staticmethod
-    def _fake_subprocess_run(cmd, **kwargs):
-        """A no-op stand-in for ``subprocess.run`` (the session end's
-        xclip clipboard clear; its behavior is the 3c test's subject)."""
-        return subprocess.CompletedProcess(cmd, 0)
 
     def _make_capture(self, run_id):
         """The patched ``_ManualCapture`` factory: the real capture,
@@ -1484,8 +1519,6 @@ class TrainerHookTests(unittest.TestCase):
                                   return_value="/fake/chrome"), \
                 mock.patch.object(runner.subprocess, "Popen",
                                   side_effect=self._fake_popen), \
-                mock.patch.object(runner.subprocess, "run",
-                                  side_effect=self._fake_subprocess_run), \
                 mock.patch.object(display, "start_display_stack",
                                   return_value=[]), \
                 mock.patch.object(runner, "sync_playwright",

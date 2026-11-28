@@ -766,6 +766,35 @@ class ClipboardAssistTests(unittest.TestCase):
         self.assertIn("xclip could not be started", message)
         self.assertNotIn("s3cret", message)
 
+    def test_x11_clipboard_poll_fake_death_live_owner_is_success(self):
+        """poll() can report a fake death when the forked child is
+        reparented away from the runner (this host's WSL2 behavior):
+        waitpid raises ECHILD and CPython marks the process dead while it
+        is actually alive and owns the X11 selection. The signal-0 probe
+        must catch that and treat the live owner as success - never the
+        failure branch (which would raise, and on a real pipe would block
+        on the stderr read)."""
+        class _FakeDeathProc(_FakeXclipProc):
+            """A live owner that poll() nevertheless reports dead. Its pid
+            is a live one, so the signal-0 probe sees the owner as alive."""
+            def __init__(self, cmd, **kwargs):
+                super().__init__(cmd, **kwargs)
+                self.pid = os.getpid()
+            def poll(self):
+                return 0
+        made = []
+        def _spawn(cmd, **kwargs):
+            inst = _FakeDeathProc(cmd, **kwargs)
+            made.append(inst)
+            return inst
+        with mock.patch.object(runner.shutil, "which",
+                               return_value="/fake/xclip"), \
+              mock.patch.object(runner.subprocess, "Popen",
+                                side_effect=_spawn):
+            runner._x11_clipboard("s3cret")
+        self.assertEqual(len(made), 1)
+        self.assertEqual(made[0].stdin.getvalue(), b"s3cret")
+
     # -- end-to-end through the session hold ----------------------------
 
     def test_clipboard_password_written_not_returned(self):

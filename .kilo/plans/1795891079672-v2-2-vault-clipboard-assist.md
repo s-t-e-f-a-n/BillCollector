@@ -65,6 +65,37 @@ state, and reads stderr non-blocking with a `select` timeout (error path
 at Phase 2 (fresh run; the mock portal + daemon were still up and
 reusable, or redo Phase 0). Steps 9-13 unchanged.
 
+## Status (attempt 2, 2026-11-28)
+
+Attempt 2 (run 41, display `:100`): Phase 0 re-run (mock portal + daemon
+were down across the session boundary — restarted; git clean, HEAD =
+origin/dev = aca66a52, the xclip read-back fix in-tree). Phase 1 done
+(vault item `testmanual user1` created + unlocked). Phase 2 done (session
+live, assist card `Credentials: available`). **DEFECT at Phase 3 step 12
+(TOTP):** the X11 CLIPBOARD holds the raw Vaultwarden TOTP API body
+`{"success":true,"data":{"object":"string","data":"019853"}}`, not the
+6-digit code — the manual clipboard `otp` handler
+(`_manual_clipboard_value`, runner.py:681-687) returns `get_totp(...)`'s
+raw `.text` without extracting `data.data` (the auto path runner.py:242-252
+and `fetch_credentials` vault.py:194 both extract it;
+`get_json_property_value` is already imported, runner.py:83). The TOTP
+check and the OTP-page login cannot pass. Username/password are correct by
+inspection (preflight cache) but were not clipboard-verified — the X11
+CLIPBOARD is single-slot, so clicking all three in sequence left only the
+(corrupt) TOTP. Per the guardrail the session STOPPED; the fix is a
+separate dev-commits cycle.
+
+**FIXED in-tree (2026-11-28):** `_manual_clipboard_value` now extracts
+the 6-digit code from the TOTP endpoint's response body via
+`get_json_property_value(totp, "data_data")` — the same extraction as the
+auto path (`_fresh_otp`) and `fetch_credentials` — instead of writing the
+raw Vaultwarden body to the X11 CLIPBOARD; a body without a `data.data`
+code raises the same clean "no TOTP entry" error. Tests: the TOTP mocks
+return the realistic JSON bodies, and a new case covers the code-less
+body. Full suite green (1032 passed, 10 skipped, 142 subtests). Attempt 3
+resumes at Phase 3 of a fresh run (steps 9-13: not all three clipboard
+checks were verified in attempt 2).
+
 ## Phase 0 — setup (agent)
 
 1. `git status --short` (empty) + `git rev-parse HEAD origin/dev` (equal,

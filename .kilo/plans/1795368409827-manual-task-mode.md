@@ -685,8 +685,33 @@ download); the mock's test credentials + the fake TOTP secrets are in
    process's state (fire-and-forget, reaped at teardown as before); the
    error path reads stderr non-blocking with a `select` timeout, so
    neither the failed-set error nor the session-end clear can wedge the
-   runner. V2.2 attempt 2 unblocked (password + TOTP checks pending).
- - **V2.3 End-to-end training — the acceptance test for feature (b)**
+    runner. V2.2 attempt 2 was to resume at the password + TOTP checks.
+    DEFECT found (V2.2 attempt 2, run 41; separate dev-commits cycle):
+    the manual clipboard `otp` handler (`_manual_clipboard_value`,
+    runner.py:681-687) writes the **raw Vaultwarden TOTP API body** to the
+    X11 CLIPBOARD — `get_totp(...)` returns `vault_request(...).text`, i.e.
+    `{"success":true,"data":{"object":"string","data":"<code>"}}` — instead
+    of extracting the 6-digit `data.data` value. The auto path
+    (`_fresh_otp`, runner.py:242-252) and `fetch_credentials` (vault.py:194)
+    both extract it via `get_json_property_value(totp_item, "data_data")`
+    (already imported, runner.py:83). The TOTP clipboard check (Phase 3
+    step 12) and the OTP-page login therefore cannot pass. Evidence:
+    clipboard on `:100` read back the full JSON blob, not `019853`.
+    Username/password are correct by inspection (the preflight cache is
+    correctly extracted in `fetch_credentials`) but were not
+    clipboard-verified — the X11 CLIPBOARD is single-slot, so clicking all
+    three in sequence left only the (corrupt) TOTP. V2.2 attempt 2 **blocked**;
+    the fix (extract `data_data` in the manual otp handler, mirroring the
+    auto path) is a separate dev-commits cycle.
+    **FIXED** (2026-11-28, dev-commits cycle): `_manual_clipboard_value`
+    now extracts the 6-digit `data.data` code from the TOTP endpoint's
+    response body (the auto path's `get_json_property_value` extraction)
+    instead of writing the raw Vaultwarden body to the X11 CLIPBOARD; a
+    body without a code raises the same clean "no TOTP entry" error. Tests
+    updated to the realistic body shape (plus a code-less-body case); full
+    suite green (1032 passed, 10 skipped, 142 subtests). V2.2 attempt 3
+    resumes at Phase 3 of a fresh run (steps 9-13).
+  - **V2.3 End-to-end training — the acceptance test for feature (b)**
   (scenario 3). Fresh manual session; user in noVNC: log in (the shared
   profile may already be logged in from V2.2 — either way is fine),
   **Start capture** mid-session (after login), open invoices, click a

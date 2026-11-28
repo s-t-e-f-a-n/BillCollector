@@ -46,6 +46,7 @@ import fcntl
 import json
 import logging
 import os
+import select
 import shutil
 import signal
 import sqlite3
@@ -523,27 +524,72 @@ def _stop_manual_browser(proc):
             pass
 
 
-def _x11_proc_gone(proc):
-    """Whether ``proc`` is really gone, not just reported so by ``poll()``.
+def _x11_clipboard_readback(xclip):
+    """Read the session display's X11 CLIPBOARD back via xclip.
 
-    ``poll()`` alone is not trustworthy here: on this host a forked child can
-    be reparented away from the runner (e.g. WSL2), which makes ``waitpid``
-    raise ECHILD and CPython mark the process dead even though it is alive
-    and owns the X11 selection. A signal-0 probe works on any pid we may
-    signal regardless of parentage, so it confirms liveness before a reported
-    exit is treated as real. A proc object without a usable ``pid`` (some
-    test stand-ins) is trusted as reported.
-    """
-    if proc.poll() is None:
-        return False
-    pid = getattr(proc, "pid", None)
-    if pid is None:
-        return True
+    Returns the clipboard content as bytes, or b"" when the display is
+    unreachable or the read fails (a missing selection owner is not an
+    error here: it only means the value is not on the clipboard yet). The
+    read is bounded by a timeout - a wedged selection owner must not stall
+    the verification in :func:`_x11_clipboard`."""
     try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return True
-    return False
+        proc = subprocess.run(
+            [xclip, "-o", "-selection", "clipboard"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            timeout=0.2,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return b""
+    if proc.returncode != 0:
+        return b""
+    return proc.stdout
+
+
+def _x11_clipboard_stderr(proc, timeout=0.5):
+    """The xclip owner's stderr as a short detail string, without ever
+    blocking past ``timeout``.
+
+    A raw ``read()`` here would wedge the runner's main thread: on this
+    host a live reparented owner (WSL2) keeps the pipe's write end open
+    for its whole lifetime, and the owner's process state is unprovable
+    (a fake ``poll()`` death with an unusable recorded pid), so a still-
+    alive owner can reach the error path and block the read forever.
+    ``select`` returns as soon as no data is coming, so the failed-set
+    error path - and the session-end clear, which goes through the same
+    path - stay responsive. A stderr without a usable fd (some test
+    stand-ins) is read as buffered, without blocking."""
+    stderr = proc.stderr
+    if stderr is None:
+        return ""
+    try:
+        fd = stderr.fileno()
+    except (AttributeError, OSError, ValueError):
+        try:
+            return stderr.read().decode("utf-8", "replace").strip()[:200]
+        except (OSError, ValueError):
+            return ""
+    chunks = []
+    try:
+        while True:
+            ready, _, _ = select.select([fd], [], [], timeout)
+            if not ready:
+                break
+            try:
+                chunk = os.read(fd, 4096)
+            except OSError:
+                break
+            if not chunk:
+                break
+            chunks.append(chunk)
+    except (OSError, ValueError):
+        pass
+    finally:
+        try:
+            stderr.close()
+        except (OSError, ValueError):
+            pass
+    return b"".join(chunks).decode("utf-8", "replace").strip()[:200]
 
 
 def _x11_clipboard(value):
@@ -552,19 +598,21 @@ def _x11_clipboard(value):
     The value goes over the xclip subprocess's stdin (never argv), so it
     never appears in the process list. DISPLAY is inherited from the
     runner process (the session's display, set by ``_run_task`` before the
-    browser launch). xclip stays alive as the X11 selection owner once it
-    takes the clipboard, so it is started non-waiting and left running:
-    the owner stays a child of the runner's process group, and the run
-    teardown's display-stack reap (or the shutdown killpg) ends its X
-    connection and reaps it. Waiting for its exit here would stall the
-    clipboard click and the session-end clear until the timeout. A short
-    liveness check right after the start catches an early exit (a missing
-    or dead display) and turns it into a clean RuntimeError (never the
-    value). Liveness is probed with a signal-0 check, not ``poll()`` alone:
-    on this host a forked child can be reparented away (e.g. WSL2), which
-    makes ``poll()`` report a fake death for a live selection owner and a
-    subsequent stderr read would block forever. Raises RuntimeError with a
-    clean message (never the value) when xclip is missing or fails."""
+    browser launch). Success is verified by reading the clipboard back and
+    comparing it with the value - never by the owner process's state: on
+    this host a forked child can be reparented away (e.g. WSL2), which
+    makes ``poll()`` report a fake death and the recorded pid unusable (a
+    signal-0 probe gets ESRCH), so the owner's liveness is unprovable and
+    a raw read of its still-held stderr pipe would block the main thread
+    forever. The owner is fire-and-forget: xclip stays alive as the X11
+    selection owner until the run teardown's display-stack reap (or the
+    shutdown killpg) ends its X connection and reaps it. When the read-
+    back never matches (a missing xclip binary, a dead display, or an
+    early xclip exit), the owner's stderr is read non-blocking with a
+    timeout so the error path - and the session-end clear, which goes
+    through the same path - can never wedge the runner. Raises RuntimeError
+    with a clean message (never the value) when the clipboard could not be
+    set."""
     xclip = shutil.which("xclip")
     if not xclip:
         raise RuntimeError("xclip is not available on this host")
@@ -581,19 +629,22 @@ def _x11_clipboard(value):
         proc.stdin.write(value.encode("utf-8"))
         proc.stdin.close()
     except (BrokenPipeError, OSError):
-        # xclip died before it read the value; the liveness check below
+        # xclip died before it read the value; the read-back below
         # reports it.
         pass
-    deadline = time.monotonic() + 0.25
-    while not _x11_proc_gone(proc) and time.monotonic() < deadline:
+    wanted = value.encode("utf-8")
+    deadline = time.monotonic() + 0.5
+    while True:
+        if _x11_clipboard_readback(xclip) == wanted:
+            # The clipboard holds the value: success, regardless of what
+            # the owner process reports. The owner stays alive until the
+            # display stack is reaped at run teardown (or the shutdown
+            # killpg) ends its X connection.
+            return
+        if time.monotonic() >= deadline:
+            break
         time.sleep(0.05)
-    if not _x11_proc_gone(proc):
-        # Still alive: xclip owns the CLIPBOARD and stays the owner until
-        # the display stack is reaped at run teardown (or the shutdown
-        # killpg) ends its X connection.
-        return
-    detail = proc.stderr.read().decode("utf-8", "replace").strip()[:200]
-    proc.stderr.close()
+    detail = _x11_clipboard_stderr(proc)
     if detail:
         raise RuntimeError(f"xclip failed to set the clipboard: {detail}")
     raise RuntimeError("xclip failed to set the clipboard")

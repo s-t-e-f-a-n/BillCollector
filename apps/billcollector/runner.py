@@ -529,31 +529,47 @@ def _x11_clipboard(value):
     The value goes over the xclip subprocess's stdin (never argv), so it
     never appears in the process list. DISPLAY is inherited from the
     runner process (the session's display, set by ``_run_task`` before the
-    browser launch). The xclip owner stays a child of the runner's process
-    group, so the session end and the shutdown killpg reap it. Raises
-    RuntimeError with a clean message (never the value) when xclip is
-    missing or fails."""
+    browser launch). xclip stays alive as the X11 selection owner once it
+    takes the clipboard, so it is started non-waiting and left running:
+    the owner stays a child of the runner's process group, and the run
+    teardown's display-stack reap (or the shutdown killpg) ends its X
+    connection and reaps it. Waiting for its exit here would stall the
+    clipboard click and the session-end clear until the timeout. A short
+    poll right after the start catches an early exit (a missing or dead
+    display) and turns it into a clean RuntimeError (never the value).
+    Raises RuntimeError with a clean message (never the value) when xclip
+    is missing or fails."""
     xclip = shutil.which("xclip")
     if not xclip:
         raise RuntimeError("xclip is not available on this host")
     try:
-        proc = subprocess.run(
+        proc = subprocess.Popen(
             [xclip, "-selection", "clipboard"],
-            input=value.encode("utf-8"),
+            stdin=subprocess.PIPE,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE,
-            timeout=10,
         )
-    except subprocess.TimeoutExpired:
-        raise RuntimeError(
-            "xclip timed out while setting the clipboard") from None
     except OSError:
         raise RuntimeError("xclip could not be started") from None
-    if proc.returncode != 0:
-        detail = proc.stderr.decode("utf-8", "replace").strip()[:200]
-        if detail:
-            raise RuntimeError(f"xclip failed to set the clipboard: {detail}")
-        raise RuntimeError("xclip failed to set the clipboard")
+    try:
+        proc.stdin.write(value.encode("utf-8"))
+        proc.stdin.close()
+    except (BrokenPipeError, OSError):
+        # xclip died before it read the value; the poll below reports it.
+        pass
+    deadline = time.monotonic() + 0.25
+    while proc.poll() is None and time.monotonic() < deadline:
+        time.sleep(0.05)
+    if proc.poll() is None:
+        # Still alive: xclip owns the CLIPBOARD and stays the owner until
+        # the display stack is reaped at run teardown (or the shutdown
+        # killpg) ends its X connection.
+        return
+    detail = proc.stderr.read().decode("utf-8", "replace").strip()[:200]
+    proc.stderr.close()
+    if detail:
+        raise RuntimeError(f"xclip failed to set the clipboard: {detail}")
+    raise RuntimeError("xclip failed to set the clipboard")
 
 
 def _manual_clipboard_value(db, credentials, field):

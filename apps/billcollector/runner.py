@@ -523,6 +523,29 @@ def _stop_manual_browser(proc):
             pass
 
 
+def _x11_proc_gone(proc):
+    """Whether ``proc`` is really gone, not just reported so by ``poll()``.
+
+    ``poll()`` alone is not trustworthy here: on this host a forked child can
+    be reparented away from the runner (e.g. WSL2), which makes ``waitpid``
+    raise ECHILD and CPython mark the process dead even though it is alive
+    and owns the X11 selection. A signal-0 probe works on any pid we may
+    signal regardless of parentage, so it confirms liveness before a reported
+    exit is treated as real. A proc object without a usable ``pid`` (some
+    test stand-ins) is trusted as reported.
+    """
+    if proc.poll() is None:
+        return False
+    pid = getattr(proc, "pid", None)
+    if pid is None:
+        return True
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return True
+    return False
+
+
 def _x11_clipboard(value):
     """Set the session display's X11 CLIPBOARD to ``value`` via xclip.
 
@@ -535,10 +558,13 @@ def _x11_clipboard(value):
     teardown's display-stack reap (or the shutdown killpg) ends its X
     connection and reaps it. Waiting for its exit here would stall the
     clipboard click and the session-end clear until the timeout. A short
-    poll right after the start catches an early exit (a missing or dead
-    display) and turns it into a clean RuntimeError (never the value).
-    Raises RuntimeError with a clean message (never the value) when xclip
-    is missing or fails."""
+    liveness check right after the start catches an early exit (a missing
+    or dead display) and turns it into a clean RuntimeError (never the
+    value). Liveness is probed with a signal-0 check, not ``poll()`` alone:
+    on this host a forked child can be reparented away (e.g. WSL2), which
+    makes ``poll()`` report a fake death for a live selection owner and a
+    subsequent stderr read would block forever. Raises RuntimeError with a
+    clean message (never the value) when xclip is missing or fails."""
     xclip = shutil.which("xclip")
     if not xclip:
         raise RuntimeError("xclip is not available on this host")
@@ -555,12 +581,13 @@ def _x11_clipboard(value):
         proc.stdin.write(value.encode("utf-8"))
         proc.stdin.close()
     except (BrokenPipeError, OSError):
-        # xclip died before it read the value; the poll below reports it.
+        # xclip died before it read the value; the liveness check below
+        # reports it.
         pass
     deadline = time.monotonic() + 0.25
-    while proc.poll() is None and time.monotonic() < deadline:
+    while not _x11_proc_gone(proc) and time.monotonic() < deadline:
         time.sleep(0.05)
-    if proc.poll() is None:
+    if not _x11_proc_gone(proc):
         # Still alive: xclip owns the CLIPBOARD and stays the owner until
         # the display stack is reaped at run teardown (or the shutdown
         # killpg) ends its X connection.

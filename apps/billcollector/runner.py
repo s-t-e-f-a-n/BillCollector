@@ -656,11 +656,13 @@ def _manual_clipboard_value(db, credentials, field):
     ``username`` and ``password`` come from the session-start preflight
     cache (locked decision 5: the static fields are not re-fetched per
     click); ``otp`` triggers a fresh ``vault.get_totp`` at click time (a
-    TOTP's 30 s validity makes the preflight copy unusable). Raises a
-    clean error - the value is never part of any message - when the field
-    is unavailable: no preflight credentials (the vault was absent at
-    session start), a field missing from the vault item, or a failed TOTP
-    fetch."""
+    TOTP's 30 s validity makes the preflight copy unusable) and unwraps
+    the TOTP endpoint's response body to the 6-digit ``data.data`` code
+    (the same extraction as the auto path's ``{{OTP}}`` resolution).
+    Raises a clean error - the value is never part of any message - when
+    the field is unavailable: no preflight credentials (the vault was
+    absent at session start), a field missing from the vault item, or a
+    failed TOTP fetch."""
     if field not in ("username", "password", "otp"):
         raise ValueError(f"unknown clipboard field {field!r}")
     if credentials is None:
@@ -684,7 +686,10 @@ def _manual_clipboard_value(db, credentials, field):
     totp = get_totp(f"{api_url}/object/totp/{credentials.get('item_id')}")
     if not totp:
         raise RuntimeError("the vault item has no TOTP entry")
-    return totp
+    value = get_json_property_value(totp, "data_data")
+    if value is None:
+        raise RuntimeError("the vault item has no TOTP entry")
+    return value
 
 
 class _ManualDownloadAdapter:

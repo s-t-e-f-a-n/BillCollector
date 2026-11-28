@@ -490,22 +490,170 @@ integration), Validation 3 (freenet pilot), and Rollout 2–4 (NAS deploy
 with the xclip image rebuild, pilot, delivery close-out), per the
 "Open steps" section below.
 
-## Open steps (2026-11-27 — implementation complete)
+## Open steps (2026-11-28 — chunked; implementation complete)
 
-1. **Validation 2 — local integration** (dev machine, display shim):
-   the three scenarios in the Validation section — a no-vault manual
-   run through the download pipeline to success; the vault-item
-   clipboard assist (incl. fresh TOTP per click); and the end-to-end
-   training run (Start capture → proposal → review/save in the editor
-   → switch the task to auto → a green auto run of the generated
-   recipe). This is the acceptance test for feature (b).
-2. **Rollout 2 — NAS deploy** via the deploy skill (image rebuild for
-   the xclip layer).
-3. **Validation 3 — freenet pilot** on the NAS (the Turnstile plan's
-   Phase 0 cooldown ended 2026-11-24; the pilot doubles as the
-   Turnstile plan's Phase 1 environment check on the NAS container).
-4. **Rollout 4 — delivery close-out**: the plans README row updated,
-   this file moved to `completed/` once the pilot is green.
+**User decisions (2026-11-28):** Rollout 2 is a **plain promotion**
+(no tag, no CHANGELOG section — the user wants to use the promoted
+state for a while before cutting a release; deploy-skill Stage 4
+release notes is deferred to that future release). After a green
+pilot, **freenet stays manual** (an auto switch of the generated
+`wait_user` recipe is deferred to the Turnstile plan's CDP finding).
+
+**Chunk protocol (2026-11-28 — one unit per session, the same rule as
+3a–3e / 5a–5f, to avoid the context overflows that killed the previous
+sessions):** one chunk per implementation session. A session reads only
+its own chunk plus the plan section it references (R2 chunks: the
+deploy skill's stage section), executes exactly that, and stops. Never
+start chunk N+1 in the same session as N. Context discipline
+(operational chunks): targeted state queries only (a sqlite3 one-liner,
+`ls`, `xclip -o`, `git log -1`); never dump the daemon log or a runfile
+in full. On completion: mark the chunk DONE below with a one-line
+outcome (evidence: run id / commit / verification result); the plan-doc
+update commits per the dev-commits skill (doc-only). Guardrail: if a
+chunk reveals a defect that needs a code change, STOP and report — a
+code fix is a separate dev-commits cycle, not part of an operational
+chunk. Order: V2.1 → V2.2 → V2.3 → R2.1–R2.4 → P.1–P.3 → R4.1 (R2
+stages follow the deploy-skill gates; P depends on R2.4; R4.1 depends
+on P.3).
+
+### V2 — local integration (dev machine, display shim)
+
+Common setup per chunk: daemon from the dev tree (venv, display shim);
+the mock portal on its default port 8787 (`python -m tests.mock_portal`
+— full local site: landing → login → OTP → dashboard → invoices →
+download); the mock's test credentials + the fake TOTP secrets are in
+`tests/scenarios.py`.
+
+- **V2.1 No-vault manual run** (Validation 2, scenario 1). First
+  action: commit + push this plan-doc chunking (doc-only). Create a
+  manual task `testmanual` / `user1` with start_url
+  `http://127.0.0.1:8787/testhappy/`; ensure no vault item
+  `testmanual user1` exists (the preflight must be empty → clipboard
+  buttons disabled; the start URL comes from `task.start_url`). Run now
+  → session page; user in noVNC: accept the consent banner (fresh
+  profile), log in (the OTP code: the agent computes it from the fake
+  secret, stdlib, and hands it over), open invoices, download one
+  document, Finish session. Agent verifies (targeted): run row
+  `success` + `new_documents`; the Download row + the file; the
+  `/downloads` page; no `capture_trace.json` in the run dir (capture
+  never started). Exit: run green.
+- **V2.2 Vault clipboard assist** (scenario 2). One-time vault setup
+  (user step in the dev Vaultwarden, or an agent API call): item
+  `testmanual user1` with the mock user1 username/password, the TOTP
+  secret from `tests/scenarios.py`, URI
+  `http://127.0.0.1:8787/testhappy/`. Fresh manual session: the
+  preflight finds the item → buttons enabled; the session opens the
+  item's URI (vault-URL start-URL resolution wins over
+  `task.start_url`). Verify: Copy username → `xclip -o` on the
+  session's display equals the item's username; Copy password → verify
+  without printing the value (length/hash comparison against the known
+  test password); Copy TOTP → equals the current TOTP computed from the
+  secret, and a second click after the 30 s boundary yields a different
+  value (fresh per click). User ends with a download + Finish → run
+  green. Exit: all three clipboard checks pass.
+- **V2.3 End-to-end training — the acceptance test for feature (b)**
+  (scenario 3). Fresh manual session; user in noVNC: log in (the shared
+  profile may already be logged in from V2.2 — either way is fine),
+  **Start capture** mid-session (after login), open invoices, click a
+  download link (the CDP download event records the URL), Finish.
+  Agent verifies: run green; the run dir holds `capture_trace.json`
+  (navigations + click + download event) and `recipe_proposal.yaml`
+  (existence = it passed `validate_recipe`). Review + save: the ended
+  view's **Review generated recipe** link → the editor preloads the
+  proposal + banner → save through the existing validate→save gate →
+  creates `apps/recipes_playwright/recipe-pw__testmanual.yaml` (a
+  **new** file — assert nothing existing was overwritten). Switch the
+  task to auto (task dialog) → Run now → the auto run pauses at the
+  generated recipe's `wait_user` step (by design — the semi-automatic
+  mode) → the user resumes (pause UI; ensure the logged-in state in
+  noVNC first if the shared profile's mock session expired) → the
+  recipe continues → the download lands → run green. Exit: a green auto
+  run of the generated recipe. Cleanup (user's call, default): remove
+  the `testmanual` recipe file + task (scaffolding); the run's trace /
+  proposal stay in the run dir as evidence.
+
+### R2 — promotion + NAS deploy (deploy skill, plain promotion)
+
+- **R2.1 Stage 1 — pre-promotion validation** (user runs): dev tree
+  clean + in sync with origin/dev (uncommitted work through dev-commits
+  first); the user runs the full scope `apps/.venv/bin/python
+  tests/run_regression.py --ini tests/bc_regression.ini` → exit 0 is
+  the gate. The image was touched (xclip) but Docker is unavailable on
+  the dev machine → the image smoke is deferred to R2.4 (the first NAS
+  production run). Exit: exit 0 reported by the user.
+- **R2.2 Stage 2 — promote dev → Gitea main** (user-confirmed gate):
+  the skill's ff-only sequence (checkout main, fetch --prune,
+  merge --ff-only origin/main, merge --ff-only dev, push, verify
+  `git diff main dev` empty). No release: no CHANGELOG finalization, no
+  tag (user decision 2026-11-28). Exit: main = dev tip, pushed.
+- **R2.3 Stage 3 — publish the GitHub mirror**: `bash .private/
+  sync_github.sh` (no tag) + the public-gate verification (ls-remote
+  github main = a new hash differing from Gitea by design; the file
+  listing has no private paths). Stage 4 (release notes) stays deferred
+  to the future release. Exit: mirror up to date, listing clean.
+- **R2.4 Stage 5 — NAS deploy** (user-confirmed gate): root `.env`
+  `GIT_BRANCH=main` + the existing CONSUMER_DIR/DB_DIR;
+  `./deploy_remote.sh` (NAS fetch + reset + image build — the xclip
+  layer lands here; also the image smoke for the xclip change).
+  Verify: the remote commit equals the Gitea main tip; the first
+  production run after the deploy is green (DB rows / the NAS cron
+  log). Exit: remote on the tip + one green run.
+
+### P — freenet pilot (NAS; depends on R2.4)
+
+- **P.1 Pilot setup (zero challenge attempts).** The NAS is on the
+  R2.4 state. Freenet task → Mode manual (task dialog; the existing
+  auto recipe stays in place, untouched). Verify the vault item
+  `freenet_mobilfunk <user>` (exact name) in the NAS vault. Profile
+  decision: wipe the NAS freenet profile if it may carry
+  challenge-platform cookies from the Turnstile forensics era
+  (Turnstile Phase 0 step 4) — safe: the auto recipe logs in from
+  scratch every run. Dry-run session: Run now → verify the session
+  page, the assist panel (credentials enabled), noVNC showing the
+  start URL (the vault item's URI — the freenet landing/consent page),
+  a clipboard button working (`xclip -o` on the NAS display) — **stop
+  at the consent/landing page and never proceed further** (the
+  Turnstile widget only appears on the password page → zero challenge
+  attempts consumed) → Cancel (cancelled run). Exit: the session
+  mechanics verified on the NAS container.
+- **P.2 Pilot session (the challenge attempt itself; one dedicated
+  session; the user drives noVNC, the agent monitors the run state).**
+  Consent → login (clipboard assist available: username/password/TOTP)
+  → password page: pass the Turnstile (a real-mouse click if a
+  checkbox appears). **This doubles as the Turnstile plan's Phase 1
+  environment check on the NAS container** — record the outcome:
+  (a) the widget resolves → environment fine, the CDP session model is
+  the blocker (Turnstile 1a); (b) the same stuck state / an
+  interstitial loop earlier → the environment is challenge-looped even
+  for a real human (Turnstile 1b → Phase 3). If (b) or a loop:
+  **stop immediately** — no retries (the attempt budget), end the run,
+  record the outcome. If (a): after login → **Start capture** → open
+  the invoice → download the PDF → **Finish session**. Exit: the run
+  ended with a result (expected: success + new_documents); the runfiles
+  exist (the trace when capture was active); the outcome (a/b)
+  recorded.
+- **P.3 Pilot finalize.** If the pilot was green: review the proposal
+  (the ended view's **Review generated recipe** link) and save it
+  through the editor's gate — **note: this overwrites
+  `apps/recipes_playwright/recipe-pw__freenet_mobilfunk.yaml`** (the
+  Turnstile-blocked auto recipe; the old content stays in git
+  history). The task **stays manual** (user decision 2026-11-28) — the
+  saved recipe becomes live only if the user later switches to auto,
+  which belongs to the Turnstile plan's CDP finding. Record the pilot
+  outcome (date, (a/b), evidence) against the Turnstile plan's phase
+  status (plan-file doc edit). If the pilot was (b): no proposal work —
+  record the outcome, freenet stays manual, and the Turnstile plan's
+  Phase 3 owns the next move. Exit: the proposal saved (or the (b)
+  outcome recorded) + the Turnstile plan updated.
+
+### R4 — delivery close-out (depends on P.3)
+
+- **R4.1 Close-out**: a final one-line state note in this plan (pilot
+  outcome, all chunks DONE); the plans README: drop this plan's row
+  from the Active table (the only cross-reference to this file —
+  verified 2026-11-28); move this file to `completed/`. The Turnstile
+  plan stays active (Track 1 open). Commit + push per the dev-commits
+  skill (doc-only, user-confirmed).
 
 ## Implementation tasks (ordered)
 

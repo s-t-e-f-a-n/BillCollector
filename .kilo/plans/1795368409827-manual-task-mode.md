@@ -563,20 +563,111 @@ download); the mock's test credentials + the fake TOTP secrets are in
    until the run teardown's display-stack reap (or the shutdown killpg)
    ends its X connection — per the docstring's stated intent. V2.2
    unblocked.
-- **V2.2 Vault clipboard assist** (scenario 2). One-time vault setup
-  (user step in the dev Vaultwarden, or an agent API call): item
-  `testmanual user1` with the mock user1 username/password, the TOTP
-  secret from `tests/scenarios.py`, URI
-  `http://127.0.0.1:8787/testhappy/`. Fresh manual session: the
-  preflight finds the item → buttons enabled; the session opens the
-  item's URI (vault-URL start-URL resolution wins over
-  `task.start_url`). Verify: Copy username → `xclip -o` on the
-  session's display equals the item's username; Copy password → verify
-  without printing the value (length/hash comparison against the known
-  test password); Copy TOTP → equals the current TOTP computed from the
-  secret, and a second click after the 30 s boundary yields a different
-  value (fresh per click). User ends with a download + Finish → run
-  green. Exit: all three clipboard checks pass.
+- **V2.2 Vault clipboard assist** (scenario 2). Precise step-by-step
+  (2026-11-28, planning session; every value verified against the tree):
+
+  **Verified state:** dev tree clean, HEAD = origin/dev = 521909c
+  (the xclip fix acfc8fd + its test 8463b16 are in); the
+  `testmanual`/`user1` manual task exists from V2.1; the dev vault is
+  the NAS Vaultwarden (`BW_API_URL=http://solg.fritz.box:8087`,
+  apps/.env); the mock serves the site under `/happy/` — **the vault
+  item's URI must be `http://127.0.0.1:8787/happy/`** (this chunk's
+  earlier `/testhappy/` is the service name, not the site path — the
+  V2.1 finding; the vault URI wins over `task.start_url`,
+  runner.py:1183-1187). Mock user1 values (tests/scenarios.py):
+  username `user1`, password `user1-pass`, TOTP secret
+  `ITMSBTU3L2H7CAOQWNRNCZIFDY` (the mock also accepts the static OTP
+  `123456`).
+
+  **Phase 0 — setup (agent):**
+  1. `git status --short` (empty) + `git rev-parse HEAD origin/dev`
+     (equal).
+  2. Mock portal (background, repo root): `apps/.venv/bin/python -m
+     tests.mock_portal` (default 127.0.0.1:8787); `curl -s
+     http://127.0.0.1:8787/health` → `{"ok": true}`.
+  3. Daemon (background, repo root): `PYTHONPATH=apps
+     apps/.venv/bin/python -m billcollector serve --port 18766`.
+  4. Task row: `sqlite3 apps/db/bc.db "SELECT id, service, user, mode,
+     start_url, enabled FROM Task WHERE service='testmanual';"` → mode
+     `manual`; if `start_url` ≠ `http://127.0.0.1:8787/happy/`, fix it
+     in the task dialog (fallback only — the vault URI wins).
+
+  **Phase 1 — one-time vault setup (user, dev Vaultwarden):**
+  5. New login item — the preflight requires **exactly one** item with
+     the exact name (case-sensitive, one space,
+     vault.py:168-178): Name `testmanual user1` · Username `user1` ·
+     Password `user1-pass` · TOTP `ITMSBTU3L2H7CAOQWNRNCZIFDY` · URI
+     `http://127.0.0.1:8787/happy/`. The vault must be **unlocked**
+     (the preflight needs the unlocked template). No other item may
+     carry the name `testmanual user1`.
+
+  **Phase 2 — session start:**
+  6. Web UI (127.0.0.1:18766) → `testmanual`/`user1` → **Run now**.
+  7. When the row shows "Session" (waiting): `sqlite3 apps/db/bc.db
+     "SELECT id, display, novnc_port FROM Run WHERE task_id=(SELECT id
+     FROM Task WHERE service='testmanual') ORDER BY id DESC LIMIT 1;"`
+     → remember `<run_id>` and `<display>`.
+  8. Open the session page — the "Open session" link on
+     `/tasks/<task_id>`, or directly `/runs/<run_id>`. The assist card
+     must read `Downloads: 0 · Capture: off · Credentials: available`
+     with all three buttons (Username / Password / TOTP) enabled. If
+     `Credentials: unavailable`: read the daemon log for the preflight
+     reason (unreachable / locked / no exact match), fix the vault
+     item, Cancel → Run now (a fresh session re-runs the preflight —
+     locked decision 5).
+
+  **Phase 3 — clipboard checks.** The user clicks a button on the
+  assist card; the agent verifies the X11 CLIPBOARD on the session's
+  display — `:display` works from the dev shell (the Xvfb loopback
+  TCP transport, display.py): `DISPLAY=:<display> xclip -o
+  -selection clipboard`. Paste = click the target input in noVNC, then
+  Ctrl+V (the keystroke is relayed into the X session; Chrome reads
+  the X CLIPBOARD — the operator's browser clipboard is never
+  involved, locked decision 5).
+  9. **Username:** user clicks **Username** → agent: the clipboard is
+     exactly `user1`. Then the user pastes it into the login form's
+     "User ID", "E-mail address", and the alias field (placeholder
+     "e.g. myusername").
+  10. **Password:** user clicks **Password** → agent verifies without
+      printing: `DISPLAY=:<display> xclip -o -selection clipboard |
+      sha256sum` equals `printf 'user1-pass' | sha256sum` (10 chars,
+      no trailing newline). The user pastes into both password inputs.
+  11. The user submits the login → the OTP page.
+  12. **TOTP:** user clicks **TOTP** → agent: the clipboard equals the
+      TOTP computed from the secret at that moment (single line,
+      mirrors tests/mock_portal/app.py:40-56):
+      `apps/.venv/bin/python -c "import base64,hmac,hashlib,struct,time; s='ITMSBTU3L2H7CAOQWNRNCZIFDY'; k=base64.b32decode(s+'='*((8-len(s))%8)); t=int(time.time()//30); d=hmac.new(k,struct.pack('>Q',t),hashlib.sha1).digest(); o=d[-1]&15; print('%06d' % ((struct.unpack('>I',d[o:o+4])[0] & 0x7FFFFFFF) % 10**6))"`
+      The user pastes it into the OTP field → submit → the dashboard.
+  13. **TOTP fresh per click:** wait until the 30 s window rolls over
+      (the agent compares `int(time.time()//30)` before/after), the
+      user clicks **TOTP** again → agent: the clipboard equals the
+      freshly computed TOTP and differs from the first value.
+
+  **Phase 4 — download + finish:**
+  14. User (noVNC): dashboard → "Invoices" → the "Invoice" link of the
+      first row ("Invoice dated 2026-07-01") → the download completes;
+      the assist card flips to `Downloads: 1`.
+  15. The user clicks **Finish session**.
+
+  **Phase 5 — agent verification (targeted only):**
+  16. `sqlite3 apps/db/bc.db "SELECT id, result, collection_outcome
+      FROM Run WHERE id=<run_id>;"` → `success` + `new_documents`.
+  17. `sqlite3 apps/db/bc.db "SELECT filename, duplicate_of_id FROM
+      Download WHERE run_id=<run_id>;"` → `invoice_happy_user1_1.pdf`,
+      non-duplicate; the file exists in
+      `apps/data/runs/<run_id>/downloads/` and is consumed into
+      `apps/Downloads/`.
+  18. Capture was never started in this chunk:
+      `apps/data/runs/<run_id>/capture_trace.json` is the
+      `captured: false` stub (by design; the V2.1 note).
+
+  **Exit:** all three clipboard checks pass (username exact match,
+  password hash match, TOTP match + freshness) and the run is green.
+  On completion: mark this chunk DONE with a one-line outcome
+  (evidence: run id + the three check results); the plan-doc update
+  commits per the dev-commits skill (doc-only). Guardrail: a defect
+  needing a code change → STOP and report (a separate dev-commits
+  cycle).
 - **V2.3 End-to-end training — the acceptance test for feature (b)**
   (scenario 3). Fresh manual session; user in noVNC: log in (the shared
   profile may already be logged in from V2.2 — either way is fine),

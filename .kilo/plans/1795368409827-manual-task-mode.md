@@ -711,6 +711,18 @@ download); the mock's test credentials + the fake TOTP secrets are in
     updated to the realistic body shape (plus a code-less-body case); full
     suite green (1032 passed, 10 skipped, 142 subtests). V2.2 attempt 3
     resumes at Phase 3 of a fresh run (steps 9-13).
+   **V2.2 DONE** (2026-11-28, attempt 3, run 42): all three clipboard
+   checks pass — Username pasted exactly `user1` (the mock's exact-match
+   validation of all three login fields), Password exactly `user1-pass`
+   (both fields), TOTP read-back `654172` = the 6-digit code computed for
+   the click window 23:04:00-23:04:30Z (no JSON body), and the fresh
+   second click `307645` = the new window's code, different from the
+   first. Run 42 ended `success` + `duplicates_only` (the plan's
+   `new_documents` line assumed a first-time download; V2.1 run 36 had
+   already ingested the same invoice, so the deduped row 7
+   `duplicate_of_id=6` maps to the designed healthy `duplicates_only` ->
+   success); the run dir holds the `captured: false` trace stub (capture
+   never started); the task is back to `idle`. Next: V2.3.
   - **V2.3 End-to-end training — the acceptance test for feature (b)**
   (scenario 3). Fresh manual session; user in noVNC: log in (the shared
   profile may already be logged in from V2.2 — either way is fine),

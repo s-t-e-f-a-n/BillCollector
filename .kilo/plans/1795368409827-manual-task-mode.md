@@ -537,6 +537,26 @@ download); the mock's test credentials + the fake TOTP secrets are in
   `success` + `new_documents`; the Download row + the file; the
   `/downloads` page; no `capture_trace.json` in the run dir (capture
   never started). Exit: run green.
+  **V2.1 DONE** (2026-11-28): run 36 green — `success` +
+  `new_documents`; Download row 6 `invoice_happy_user1_1.pdf` (595 B,
+  consumed, saved in `apps/Downloads/`); the `/downloads` data source
+  lists it; capture never started — the run dir's `capture_trace.json`
+  stub is `captured: false`, `events: []` (by design the empty trace
+  records phase B unused, so the stub's presence is expected; the
+  acceptance line's file absence was imprecise). Notes: start URL was
+  `http://127.0.0.1:8787/happy/` (the mock serves the site under
+  `/happy/`; the plan's `/testhappy/` is the service name, not the
+  site path); the mock login requires every field (user id, e-mail,
+  alias, and both password boxes all filled); run 35 (first attempt)
+  ended `browser_closed` → `needs_attention` (the browser closed
+  mid-session; expected path, the operator restarted as run 36).
+  DEFECT found (blocks V2.2; separate dev-commits cycle):
+  `_x11_clipboard` (runner.py) uses `subprocess.run(timeout=10)`, but
+  xclip stays alive as the X11 selection owner and never exits on this
+  host — every manual session end therefore stalls 10 s and warns
+  (runs 35/36 logs; the clear never takes effect) and the V2.2
+  clipboard-assist actions would fail the same way (10 s block, error
+  reply, xclip killed, value lost).
 - **V2.2 Vault clipboard assist** (scenario 2). One-time vault setup
   (user step in the dev Vaultwarden, or an agent API call): item
   `testmanual user1` with the mock user1 username/password, the TOTP

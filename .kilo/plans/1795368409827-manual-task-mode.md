@@ -453,8 +453,8 @@ Remaining: 7 (docs).
 
 ## Working-tree state (2026-11-27, after 7)
 
-Task 7 (docs) is in the working tree (uncommitted), README.md only — no
-code touched. A new `## Manual Tasks` section (between "Using the Web UI"
+Task 7 (docs) landed as commit 82e70d2, README.md only — no code
+touched. A new `## Manual Tasks` section (between "Using the Web UI"
 and "Configure BillCollector", with the TOC entry) documents: defining a
 manual task (the task dialog's Mode select, the optional Start URL, the
 start-page resolution vault item `URI` -> task Start URL -> blank tab);
@@ -478,6 +478,34 @@ ui/settings.py, notify.py `notify_manual_ready`, config.py). ruff clean
 (docs-only change, no test impact). Remaining: the Validation steps 2
 (local integration) and 3 (freenet pilot) and the Rollout steps 2–4
 (NAS deploy, pilot, plan to completed/) — per their sections.
+
+## Working-tree state (2026-11-27, after the task-7 commit)
+
+All seven implementation tasks (1–7) are committed and pushed to Gitea
+origin/dev; the working tree is clean (verified 2026-11-27: `git status`
+clean, dev in sync with origin/dev). The docs commit 82e70d2 (plus the
+plan-doc commit 6391582) closed Rollout step 1 entirely. No code or
+test work remains in this plan — the open steps are Validation 2 (local
+integration), Validation 3 (freenet pilot), and Rollout 2–4 (NAS deploy
+with the xclip image rebuild, pilot, delivery close-out), per the
+"Open steps" section below.
+
+## Open steps (2026-11-27 — implementation complete)
+
+1. **Validation 2 — local integration** (dev machine, display shim):
+   the three scenarios in the Validation section — a no-vault manual
+   run through the download pipeline to success; the vault-item
+   clipboard assist (incl. fresh TOTP per click); and the end-to-end
+   training run (Start capture → proposal → review/save in the editor
+   → switch the task to auto → a green auto run of the generated
+   recipe). This is the acceptance test for feature (b).
+2. **Rollout 2 — NAS deploy** via the deploy skill (image rebuild for
+   the xclip layer).
+3. **Validation 3 — freenet pilot** on the NAS (the Turnstile plan's
+   Phase 0 cooldown ended 2026-11-24; the pilot doubles as the
+   Turnstile plan's Phase 1 environment check on the NAS container).
+4. **Rollout 4 — delivery close-out**: the plans README row updated,
+   this file moved to `completed/` once the pilot is green.
 
 ## Implementation tasks (ordered)
 
@@ -658,7 +686,7 @@ in one pass is what blew the previous two runs.
     `runner._set_download_preference`, verified to win over the
     last-used dir on a used profile); dev WSL2 xclip present and
     round-trips on the display shim.
- 7. **Docs** — DONE (2026-11-27, working tree, see the state section
+ 7. **Docs** — DONE (2026-11-27, committed 82e70d2, see the state section
     above): README `## Manual Tasks` section (defining the task, the
     two-phase session flow, session end + the run results, the trainer's
     proposal, the `manual_session_deadline_seconds` setting) + the TOC
@@ -717,7 +745,8 @@ in one pass is what blew the previous two runs.
    5cf0e21 trainer, bde41d8/67dd22b 3e); (h) is committed (448cb05/f0646e3
    5a, 76f96c3 5b, 078c2c7 5c, 15ee86d 5d, 922a704 5e, 66a1eb2 5f); the
    task-6 image work is committed (563f75a xclip, 67abc12 the download
-   preference). Remaining: (i) the docs commit (task 7, working tree).
+   preference); (i) the docs commit is committed (82e70d2). Rollout
+   step 1 complete.
 2. NAS deploy via the deploy skill (image rebuild for the xclip layer).
 3. freenet pilot (above) in a dedicated session, coordinated with the
    Turnstile plan's phase ordering.
@@ -745,8 +774,8 @@ in one pass is what blew the previous two runs.
 - Profile lock: manual and auto runs of the same task cannot overlap
   (existing per-task flock); the shared profile's SingletonLock is
   consistent across both modes.
-- xclip availability on the dev WSL2 X server is unverified (check in
-  task 6).
+- xclip availability on the dev WSL2 X server: verified 2026-11-27 in
+  task 6 (present; round-trips on the display shim's X server).
 
 ## Out of scope
 

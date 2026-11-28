@@ -686,11 +686,17 @@ class ClipboardAssistTests(unittest.TestCase):
 
     def test_otp_fresh_fetch_per_call(self):
         creds = self._creds()
+        totp_bodies = [
+            json.dumps({"success": True, "data": {"object": "string",
+                                                  "data": "111111"}}),
+            json.dumps({"success": True, "data": {"object": "string",
+                                                  "data": "222222"}}),
+        ]
         with mock.patch.object(runner.config, "vault_settings",
                                return_value=("https://vault.example/api",
                                               "")), \
                 mock.patch.object(runner, "get_totp",
-                                  side_effect=["111111", "222222"]) as totp:
+                                  side_effect=totp_bodies) as totp:
             self.assertEqual(
                 runner._manual_clipboard_value(self.db, creds, "otp"),
                 "111111")
@@ -701,6 +707,23 @@ class ClipboardAssistTests(unittest.TestCase):
         for call in totp.call_args_list:
             self.assertEqual(call.args[0],
                              "https://vault.example/api/object/totp/i1")
+
+    def test_otp_body_without_code_raises_clean_error(self):
+        """A TOTP response body that carries no data.data code is treated
+        like a missing TOTP entry: a clean error, never the raw body."""
+        creds = self._creds()
+        with mock.patch.object(runner.config, "vault_settings",
+                               return_value=("https://vault.example/api",
+                                              "")), \
+                mock.patch.object(runner, "get_totp",
+                                  return_value=json.dumps(
+                                      {"success": False,
+                                       "message": "totp unavailable"})):
+            with self.assertRaises(RuntimeError) as ctx:
+                runner._manual_clipboard_value(self.db, creds, "otp")
+        message = str(ctx.exception)
+        self.assertIn("no TOTP entry", message)
+        self.assertNotIn("totp unavailable", message)
 
     def test_otp_without_totp_entry(self):
         creds = self._creds()
@@ -958,9 +981,15 @@ class ClipboardAssistTests(unittest.TestCase):
 
     def test_clipboard_otp_fresh_per_click(self):
         """Two clipboard otp clicks fetch two fresh TOTP values from the
-        vault (never the stale preflight copy)."""
+        vault (never the stale preflight copy) and put the 6-digit codes
+        (not the raw TOTP response bodies) on the X11 CLIPBOARD."""
         self.fake_proc = _FakeChromeProc()
-        totp_values = iter(["111111", "222222"])
+        totp_values = iter([
+            json.dumps({"success": True, "data": {"object": "string",
+                                                  "data": "111111"}}),
+            json.dumps({"success": True, "data": {"object": "string",
+                                                  "data": "222222"}}),
+        ])
         with mock.patch.object(runner.shutil, "which",
                                return_value="/fake/xclip"), \
                  mock.patch.object(runner, "get_totp",

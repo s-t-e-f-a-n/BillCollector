@@ -777,7 +777,23 @@ download); the mock's test credentials + the fake TOTP secrets are in
     fetch, command send + event forward, degrade-on-failure); manual suite
     70 passed. e2e vs real Chrome 158.0.8127.36: the invoice lands in the
     staging dir and the download event is recorded. V2.3 attempt 2 (a fresh
-    operator noVNC run) resumes at the download step.
+     operator noVNC run) resumes at the download step.
+   **V2.3 DONE** (2026-11-29): run 45 (manual) green — `success` +
+   `duplicates_only`; the run dir holds `capture_trace.json` (2
+   navigations, 6 clicks, 2 download events with the invoice URLs) and
+   `recipe_proposal.yaml` (existence = it passed `validate_recipe`). The
+   generated recipe needed one repair before the auto run: the
+   `get_by_text("Invoice", exact: true)` steps hit a Playwright strict-mode
+   violation (the mock's `invoices.html` has two rows, each with an
+   "Invoice" link — 2 matches) and one captured step clicked
+   non-interactive table text; `first` was added to both download steps
+   and the stray step removed (schema re-validated). Run 46 (old recipe
+   still loaded in memory) failed on the same strict-mode download and
+   was cancelled; run 47 (auto, repaired recipe) green — `success` +
+   `duplicates_only` (12:31–12:33), both downloads recorded (rows 10, 11,
+   `duplicate_of_id=6`, consumed — the mock re-serves the same invoice
+   sha256 for user1, first ingested in run 36). Exit criterion "a green
+   auto run of the generated recipe" is met.
 
 ### R2 — promotion + NAS deploy (deploy skill, plain promotion)
 

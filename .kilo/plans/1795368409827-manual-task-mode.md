@@ -741,8 +741,43 @@ download); the mock's test credentials + the fake TOTP secrets are in
   noVNC first if the shared profile's mock session expired) → the
   recipe continues → the download lands → run green. Exit: a green auto
   run of the generated recipe. Cleanup (user's call, default): remove
-  the `testmanual` recipe file + task (scaffolding); the run's trace /
-  proposal stay in the run dir as evidence.
+   the `testmanual` recipe file + task (scaffolding); the run's trace /
+   proposal stay in the run dir as evidence.
+    DEFECT found (V2.3 attempt 1, run 43, task `testmanual`; separate
+    dev-commits cycle): the per-run download staging dir stayed empty, so no
+    Download row was created, the assist card never flipped to `Downloads: 1`,
+    and the run ended `success`/`proved_empty`. Evidence:
+    `apps/data/runs/43/capture_trace.json` has 5 download events (url +
+    suggested_filename, recorded by `page.on("download")`), but
+    `apps/data/runs/43/downloads/` is empty and the `Download` table has no
+    rows. Root cause: the session already points Chrome at the staging dir
+    three ways (the profile's `download.default_directory` via
+    `_set_download_preference`, the `--download-path` launch flag, and now a
+    CDP command), but `connect_over_cdp` without `no_defaults` issues its own
+    `Browser.setDownloadBehavior(allowAndName -> a Playwright temp dir)` at the
+    CDP level, which overrides all of them; Chrome wrote the file into that
+    temp dir and `pw.stop()` deleted it before the staging watcher could track
+    it.
+    **FIXED** (2026-11-29, dev-commits cycle): `_ManualCapture.start()` now
+    uses `connect_over_cdp(url, no_defaults=True)` (Playwright skips its own
+    `setDownloadBehavior` + its dropped download-event routing) and starts an
+    independent raw-WS listener `_CdpDownloadEvents` that sends
+    `Browser.setDownloadBehavior(behavior:"allow", downloadPath:<staging>,
+    eventsEnabled:True)` on its own root session — guaranteeing the file lands
+    in the per-run staging dir (`config.RUN_DIR/<run_id>/downloads`) — and
+    forwards each `downloadWillBegin` (url + suggestedFilename) to
+    `_record_download` for the trace, since Playwright's own
+    `page.on("download")` does not fire in this `no_defaults` attach (its
+    download behavior is issued on the attached session, whose events are
+    dropped); that dead subscription is removed. `close()` stops the listener
+    before `pw.stop()`; a listener failure degrades to a log without breaking
+    the attach. `websockets==17.1` (an existing direct dep) supplies the sync
+    client. Tests: a fake CDP `connect_over_cdp(no_defaults=...)`, handler-count
+    + `no_defaults` assertions, and a new `CdpDownloadEventsTests` (endpoint
+    fetch, command send + event forward, degrade-on-failure); manual suite
+    70 passed. e2e vs real Chrome 158.0.8127.36: the invoice lands in the
+    staging dir and the download event is recorded. V2.3 attempt 2 (a fresh
+    operator noVNC run) resumes at the download step.
 
 ### R2 — promotion + NAS deploy (deploy skill, plain promotion)
 

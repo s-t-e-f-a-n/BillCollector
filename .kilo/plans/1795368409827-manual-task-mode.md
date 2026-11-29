@@ -851,9 +851,22 @@ download); the mock's test credentials + the fake TOTP secrets are in
    `${{ github.repository }}` (uppercase C); the v0.5 run (older
    workflow) was green. No production impact: the NAS builds the image
    locally from source. The README sample tag is still `v0.5` —
-   consistent while v0.6 is unpublished; it bumps after a successful
-   publish. Fix options pending the user's decision (2026-11-29
-   session).
+    consistent while v0.6 is unpublished; it bumps after a successful
+    publish.
+    **FIXED** (2026-11-29, user chose option A — fix + v0.6 republish):
+    `96577ba` (fix: publish.yml — lowercase the GHCR image and cache
+    refs; the `${{ github.repository }}` uppercase-C refs hardcoded to
+    `ghcr.io/s-t-e-f-a-n/billcollector`) promoted to Gitea main +
+    mirrored (GitHub main `4cbabc7`). A plain re-run of the failed v0.6
+    run was not possible — GitHub runs the workflow file of the commit
+    the tag points at, which carries the broken workflow — so the
+    GitHub `v0.6` tag was re-pointed to `c0fdfd2` (the v0.6 commit +
+    the one-file fix, `tag -f`-style force push; the Gitea and local
+    `v0.6` tags stay untouched). The tag push ran the fixed workflow:
+    run `46287255632` success; GHCR now holds `v0.5`, `v0.6`, `latest`
+    with `latest` aliasing the `v0.6` manifest (same digest). The image
+    is built from the true v0.6 code (no unreleased content). README
+    sample tag bumped `v0.5` → `v0.6` in the same cycle.
 - **R2.4 Stage 5 — NAS deploy** (user-confirmed gate): root `.env`
   `GIT_BRANCH=main` + the existing CONSUMER_DIR/DB_DIR;
   `./deploy_remote.sh` (NAS fetch + reset + image build — the xclip

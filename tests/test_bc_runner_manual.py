@@ -1096,11 +1096,12 @@ class _FakeCdpBrowserType:
     def __init__(self, pw):
         self._pw = pw
 
-    def connect_over_cdp(self, endpoint):
+    def connect_over_cdp(self, endpoint, no_defaults=None):
         pw = self._pw
         if pw.attach_error is not None:
             raise pw.attach_error
         pw.endpoint = endpoint
+        pw.no_defaults = no_defaults
         return _FakeCdpBrowser(pw.context)
 
 
@@ -1115,6 +1116,7 @@ class _FakeCdpPlaywright:
         self.attach_error = attach_error
         self.stop_error = stop_error
         self.endpoint = None
+        self.no_defaults = None
         self.stopped = False
         self.stop_calls = 0
         self.chromium = _FakeCdpBrowserType(self)
@@ -1272,7 +1274,7 @@ class CapturePlumbingTests(unittest.TestCase):
         with mock.patch.object(runner, "scan_elements", return_value=[]):
             self.capture.pump()
         self.assertEqual(self.capture._pages, [new_page])
-        self.assertEqual(len(new_page.handlers), 2)
+        self.assertEqual(len(new_page.handlers), 1)
         self.assertTrue(new_page.frames[0].evaluated)
         urls = [e["url"] for e in self.capture._events
                 if e["type"] == "navigation"]
@@ -1346,6 +1348,114 @@ class CapturePlumbingTests(unittest.TestCase):
         self.assertFalse(payload["captured"])
         self.assertIsNone(payload["started_at"])
         self.assertEqual(payload["events"], [])
+
+
+class CdpDownloadEventsTests(unittest.TestCase):
+    """3e: the independent CDP download listener's message handling (the
+    /json/version lookup, the setDownloadBehavior command, the
+    downloadWillBegin forward, the ack and foreign-domain skip, and the
+    degraded end). A duck-typed WebSocket stand-in plays the session browser
+    (the live attach is covered by Validation step 2)."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.tmp = Path(self._tmp.name)
+        self.commands = []
+        self.records = []
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def _record(self, url, name):
+        self.records.append((url, name))
+
+    def _ws(self, messages):
+        class _Ws:
+            def __init__(self, owner, messages):
+                self._owner = owner
+                self._queue = list(messages)
+                self.closed = False
+
+            def send(self, data):
+                self._owner.commands.append(json.loads(data))
+
+            def recv(self):
+                if not self._queue:
+                    raise runner.WsConnectionClosed(None, None)
+                return self._queue.pop(0)
+
+            def close(self):
+                self.closed = True
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                self.close()
+                return False
+        return _Ws(self, messages)
+
+    def test_ws_url_reads_websocket_debugger_url(self):
+        class _Resp:
+            def read(self):
+                return json.dumps(
+                    {"webSocketDebuggerUrl":
+                     "ws://127.0.0.1/x/devtools/browser/abc"}).encode()
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+        with mock.patch.object(runner.urllib.request, "urlopen",
+                               return_value=_Resp()):
+            self.assertEqual(
+                runner._CdpDownloadEvents(9, "s", self._record)._ws_url(),
+                "ws://127.0.0.1/x/devtools/browser/abc")
+
+    def test_ws_url_none_when_field_missing(self):
+        class _Resp:
+            def read(self):
+                return json.dumps({"Browser": "158.0"}).encode()
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+        with mock.patch.object(runner.urllib.request, "urlopen",
+                               return_value=_Resp()):
+            self.assertIsNone(
+                runner._CdpDownloadEvents(9, "s", self._record)._ws_url())
+
+    def test_serve_sends_command_and_forwards_download(self):
+        staging = self.tmp / "downloads"
+        ack = json.dumps({"id": 1, "result": {}})
+        foreign = json.dumps({"method": "Page.navigatedWithinDocument"})
+        dl = json.dumps({"method": "Browser.downloadWillBegin",
+                         "params": {"url": "https://portal/x.pdf",
+                                    "suggestedFilename": "x.pdf"}})
+        fake = self._ws([ack, foreign, dl])
+        with mock.patch.object(runner, "ws_connect", return_value=fake):
+            listener = runner._CdpDownloadEvents(1234, staging, self._record)
+            with self.assertRaises(runner.WsConnectionClosed):
+                listener._serve("ws://127.0.0.1:1234/devtools/browser/x")
+        self.assertEqual(len(self.commands), 1)
+        cmd = self.commands[0]
+        self.assertEqual(cmd["method"], "Browser.setDownloadBehavior")
+        self.assertEqual(cmd["params"]["behavior"], "allow")
+        self.assertEqual(cmd["params"]["downloadPath"], str(staging))
+        self.assertIs(cmd["params"]["eventsEnabled"], True)
+        # Only the downloadWillBegin is forwarded (ack + foreign skipped).
+        self.assertEqual(self.records,
+                         [("https://portal/x.pdf", "x.pdf")])
+        self.assertTrue(fake.closed)
+
+    def test_run_degrades_when_endpoint_unreadable(self):
+        with mock.patch.object(runner.urllib.request, "urlopen",
+                               side_effect=OSError("no browser")):
+            runner._CdpDownloadEvents(9, "s", self._record)._run()
+        self.assertEqual(self.records, [])
 
 
 class CaptureSessionTests(unittest.TestCase):
@@ -1458,10 +1568,14 @@ class CaptureSessionTests(unittest.TestCase):
         # installed the listener (init script for future loads, evaluate
         # for the open frame) plus the event subscriptions.
         self.assertEqual(fake_pw.endpoint, "http://127.0.0.1:9222")
+        # The attach uses no_defaults: Playwright must not issue its own
+        # download behavior (a temp redirect it deletes on teardown) or route
+        # download events (dropped on the attached session).
+        self.assertTrue(fake_pw.no_defaults)
         self.assertEqual(context.init_scripts,
                          [runner._CAPTURE_INSTALLER_JS])
         self.assertEqual(context.handlers, ["page"])
-        self.assertEqual(page.handlers, ["console", "download"])
+        self.assertEqual(page.handlers, ["console"])
         self.assertEqual(page.frames[0].evaluated,
                          [runner._CAPTURE_INSTALLER_JS])
         # The responses: ok, the live status (capture on), the one-shot

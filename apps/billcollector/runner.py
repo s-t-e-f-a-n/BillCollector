@@ -54,12 +54,15 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.request
 from datetime import datetime
 from pathlib import Path
 
 from helpers import ServiceObj, VARIABLE_MAP
 from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
 from playwright.sync_api import sync_playwright
+from websockets.exceptions import ConnectionClosed as WsConnectionClosed
+from websockets.sync.client import connect as ws_connect
 
 from . import collection, config, display, downloads, notify
 from .db import Database, now
@@ -932,6 +935,108 @@ _MANUAL_TRACE_FILENAME = "capture_trace.json"
 MANUAL_PROPOSAL_FILENAME = "recipe_proposal.yaml"
 
 
+class _CdpDownloadEvents:
+    """Capture the session browser's download URL and suggested filename
+    over an independent CDP session.
+
+    Playwright's ``connect_over_cdp`` (``no_defaults``) issues its download
+    behavior on the attached browser session; Chrome routes the
+    ``Browser.downloadWillBegin`` events back to that session, which
+    Playwright's connection does not register, so its ``page.on("download")``
+    handler never fires. This class opens its own WebSocket to the browser
+    endpoint, sends ``Browser.setDownloadBehavior(allow, <staging>,
+    eventsEnabled)`` on its own root session, and forwards each
+    ``downloadWillBegin`` (``url`` + ``suggestedFilename``) to the callback.
+
+    Runs in a daemon thread. A missing endpoint, a failed connect, a failed
+    command, or a dropped connection is logged and degrades: the session
+    continues, the file still lands in the staging dir (the profile's
+    ``download.default_directory``) and is tracked by the watcher - only the
+    URL record for the trace is lost.
+    """
+
+    def __init__(self, port, staging_dir, on_download):
+        self._port = int(port)
+        self._staging_dir = Path(staging_dir)
+        self._on_download = on_download
+        self._stop = threading.Event()
+        self._thread = None
+
+    def start(self):
+        self._thread = threading.Thread(
+            target=self._run, name=f"cdp-downloads-{self._port}",
+            daemon=True)
+        self._thread.start()
+
+    def stop(self):
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=5)
+            self._thread = None
+
+    def _run(self):
+        try:
+            ws_url = self._ws_url()
+        except Exception as e:
+            logger.warning(
+                "Manual CDP download listener: endpoint lookup failed "
+                "(port %s): %s", self._port,
+                failure_record("cdp_downloads", e))
+            return
+        if not ws_url:
+            logger.warning(
+                "Manual CDP download listener: no browser WS endpoint "
+                "(port %s)", self._port)
+            return
+        try:
+            self._serve(ws_url)
+        except WsConnectionClosed:
+            return  # the session browser closed: a clean end
+        except Exception as e:
+            logger.warning(
+                "Manual CDP download listener failed (port %s): %s",
+                self._port, failure_record("cdp_downloads", e))
+
+    def _ws_url(self):
+        """The browser's WebSocket debugger URL from the CDP /json/version
+        endpoint (None when it cannot be read)."""
+        with urllib.request.urlopen(
+                f"http://127.0.0.1:{self._port}/json/version", timeout=5) \
+                as resp:
+            info = json.loads(resp.read().decode("utf-8"))
+        return info.get("webSocketDebuggerUrl") or None
+
+    def _serve(self, ws_url):
+        with ws_connect(ws_url, open_timeout=5) as ws:
+            ws.send(json.dumps({
+                "id": 1,
+                "method": "Browser.setDownloadBehavior",
+                "params": {
+                    "behavior": "allow",
+                    "downloadPath": str(self._staging_dir),
+                    "eventsEnabled": True,
+                },
+            }))
+            while True:
+                if self._stop.is_set():
+                    return
+                raw = ws.recv()
+                try:
+                    msg = json.loads(raw)
+                except ValueError:
+                    continue
+                if msg.get("method") != "Browser.downloadWillBegin":
+                    continue  # the id-1 ack and every other domain
+                params = msg.get("params") or {}
+                try:
+                    self._on_download(
+                        params.get("url"), params.get("suggestedFilename"))
+                except Exception as e:
+                    logger.warning(
+                        "Manual CDP download record failed: %s",
+                        failure_record("cdp_downloads", e))
+
+
 class _ManualCapture:
     """Phase B trace capture for a manual session (one-shot per run).
 
@@ -949,9 +1054,14 @@ class _ManualCapture:
       waiting-loop ``tick``): one record per URL change per page (plus
       the URL at attach time as the starting record) with the sanitized
       URL, the title, and a ``pause.scan_elements`` snapshot.
-    - **downloads** - ``page.on("download")`` records the download URL
-      and suggested filename (loop thread, direct event properties only);
-      the download watcher consumes the URL for the row it tracks.
+    - **downloads** - an independent CDP session
+      (:class:`_CdpDownloadEvents`) enables ``Browser.setDownloadBehavior``
+      on its own root session and records each ``downloadWillBegin`` (url +
+      suggested filename) on its listener thread; the download watcher
+      consumes the URL for the row it tracks. (Playwright's own
+      ``page.on("download")`` does not fire in this ``no_defaults`` attach:
+      its download behavior is issued on the attached session, whose events
+      route to an unregistered session and are dropped.)
 
     The trace is written as JSON to the run's data dir on :meth:`close`
     (an empty trace when capture never started is the record that phase B
@@ -968,6 +1078,7 @@ class _ManualCapture:
         self._pending_pages = []  # new pages queued by the loop thread
         self._last_urls = {}    # id(page) -> last seen URL
         self._pw = None         # the playwright instance (None until attach)
+        self._cdp_downloads = None  # the independent CDP download listener
         self._started = False
         self._started_at = None
 
@@ -1002,8 +1113,15 @@ class _ManualCapture:
             raise RuntimeError("capture is already started for this session")
         pw = sync_playwright().start()
         try:
+            # no_defaults: Playwright skips its own
+            # Browser.setDownloadBehavior (which would redirect downloads to a
+            # temp dir it deletes on teardown) and its download event routing
+            # (dropped on the attached session - see the class docstring).
+            # Chrome then honors the profile's download.default_directory (the
+            # staging dir) for the file, and the download URL/name is captured
+            # by our own CDP session (see _CdpDownloadEvents, started below).
             browser = pw.chromium.connect_over_cdp(
-                f"http://127.0.0.1:{int(port)}")
+                f"http://127.0.0.1:{int(port)}", no_defaults=True)
             context = browser.contexts[0]
             context.add_init_script(_CAPTURE_INSTALLER_JS)
             for page in context.pages:
@@ -1023,6 +1141,22 @@ class _ManualCapture:
             self._started = True
             self._started_at = now()
         self._pw = pw
+        # The independent CDP session that captures the download URL/name. A
+        # failed listener must not break the (already successful) attach: the
+        # file still lands in staging and is tracked by the watcher, only the
+        # URL record for the trace is lost.
+        try:
+            listener = _CdpDownloadEvents(
+                int(port),
+                config.RUN_DIR / str(self._run_id) / "downloads",
+                self._record_download)
+            listener.start()
+        except Exception as e:
+            logger.warning(
+                "Manual CDP download listener start failed (run %s): %s",
+                self._run_id, failure_record("cdp_downloads", e))
+            listener = None
+        self._cdp_downloads = listener
 
     def pump(self):
         """Advance the capture (main thread, from the waiting-loop tick):
@@ -1061,6 +1195,10 @@ class _ManualCapture:
         """Tear down the CDP attach and write the trace (idempotent, safe
         when capture never started). Must run before the Chrome child is
         killed: a disconnect against a live browser is clean."""
+        listener = self._cdp_downloads
+        self._cdp_downloads = None
+        if listener is not None:
+            listener.stop()
         pw = self._pw
         self._pw = None
         if pw is not None:
@@ -1092,7 +1230,8 @@ class _ManualCapture:
     def _attach_page(self, page):
         """Subscribe one page to the trace (main thread): the installer
         runs in every already-open frame (future loads are covered by the
-        init script), the console and download events are subscribed."""
+        init script) and the console event is subscribed. The download
+        URL/name comes from the independent CDP session, not the page."""
         try:
             frames = list(page.frames)
         except RunInterrupted:
@@ -1107,7 +1246,6 @@ class _ManualCapture:
             except Exception:
                 continue  # detached frame: its next load gets the init script
         page.on("console", self._on_console)
-        page.on("download", self._on_download)
         with self._lock:
             if page not in self._pages:
                 self._pages.append(page)
@@ -1152,16 +1290,27 @@ class _ManualCapture:
             self._events.append(event)
 
     def _on_download(self, download):
-        """Download handler (loop thread): records the download URL and
-        suggested filename (direct event properties, no dispatcher
-        round-trip)."""
+        """Playwright download adapter (the direct-event path, kept for the
+        tests and any future re-enable): forwards to
+        :meth:`_record_download`. The production path is the CDP listener's
+        :meth:`_record_download` call (see :meth:`start`) - in the
+        ``no_defaults`` attach, ``page.on("download")`` does not fire."""
         try:
             url = str(download.url)
             name = str(download.suggested_filename)
         except Exception:
             return
-        record = {"type": "download", "url": url,
-                  "suggested_filename": name, "ts": time.time()}
+        self._record_download(url, name)
+
+    def _record_download(self, url, name):
+        """Record one download (url + suggested filename) for the trace and
+        the watcher's URL matching. Called from the CDP listener thread and
+        the Playwright adapter; no sync Playwright calls here. The trace copy
+        is a fresh dict (no consumption marker leaks into the written trace)."""
+        record = {"type": "download",
+                  "url": str(url) if url else "",
+                  "suggested_filename": str(name) if name else "",
+                  "ts": time.time()}
         with self._lock:
             self._downloads.append(dict(record))
             self._events.append(record)

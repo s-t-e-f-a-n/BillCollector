@@ -910,6 +910,15 @@ download); the mock's test credentials + the fake TOTP secrets are in
   Turnstile widget only appears on the password page → zero challenge
   attempts consumed) → Cancel (cancelled run). Exit: the session
   mechanics verified on the NAS container.
+    **P.1 DONE** (2026-11-29, merged into the P.2 run): the separate
+    zero-attempt dry run was not performed — the full pilot session
+    (run 157) verified the same NAS session mechanics end-to-end: the
+    manual task's session page, noVNC on the start URL, the download
+    pipeline into the consumer dir, and the Finish path. Exit met by
+    the full run. The clipboard assist was not separately verified
+    (the task's user field is empty, so the vault item name is
+    `freenet mobilfunk`; the assist state is not persisted in the run
+    row) — the user entered the credentials in noVNC.
 - **P.2 Pilot session (the challenge attempt itself; one dedicated
   session; the user drives noVNC, the agent monitors the run state).**
   Consent → login (clipboard assist available: username/password/TOTP)
@@ -926,6 +935,22 @@ download); the mock's test credentials + the fake TOTP secrets are in
   ended with a result (expected: success + new_documents); the runfiles
   exist (the trace when capture was active); the outcome (a/b)
   recorded.
+    **P.2 DONE** (2026-11-29, run 157, 18:51–18:53 UTC): the user drove
+    the full session in noVNC — consent → login → **the Cloudflare
+    Turnstile widget resolved for a real human in plain Chrome (no CDP)
+    on the NAS container** → invoices → Finish. Run 157
+    (`pause_reason='manual'`) ended `success` + `new_documents`;
+    Download rows 138–148 = 11 freenet invoice PDFs
+    (`rechnung-SP.P26*.pdf`, 102–127 KB each), all consumed into the
+    consumer dir, no duplicates. Run dir: `capture_trace.json` is the
+    `captured: false` stub (0 events) — **Start capture was never
+    clicked**, so there is no `recipe_proposal.yaml` (the training
+    feature (b) stays NAS-unexercised; it was exercised locally in
+    V2.3). Outcome **(a)** per the plan — this also settles the
+    Turnstile plan's Phase 1 environment check directly on the NAS
+    container (the production environment, not the WSL2 screening):
+    environment + egress IP are fine, the CDP-driven session model is
+    the blocker (Turnstile 1a → Phase 2).
 - **P.3 Pilot finalize.** If the pilot was green: review the proposal
   (the ended view's **Review generated recipe** link) and save it
   through the editor's gate — **note: this overwrites
@@ -939,6 +964,17 @@ download); the mock's test credentials + the fake TOTP secrets are in
   record the outcome, freenet stays manual, and the Turnstile plan's
   Phase 3 owns the next move. Exit: the proposal saved (or the (b)
   outcome recorded) + the Turnstile plan updated.
+    **P.3 DONE** (2026-11-29): no proposal work possible — capture was
+    never started in run 157, so no `recipe_proposal.yaml` exists to
+    review or save (the (b)-branch rule "no proposal work — record the
+    outcome, freenet stays manual" applies by analogy). The (a) outcome
+    was recorded against the Turnstile plan's Phase 1 (plan-file doc
+    edit, this cycle). Freenet **stays manual** per the user decision
+    2026-11-28. Optional deferred follow-up (its own session; consumes
+    challenge budget): re-run the manual session with Start capture to
+    generate the `wait_user` proposal — value only if the task later
+    switches to auto (the Turnstile plan's Phase 2 outcome).
+    Remaining: R4.1 (delivery close-out).
 
 ### R4 — delivery close-out (depends on P.3)
 

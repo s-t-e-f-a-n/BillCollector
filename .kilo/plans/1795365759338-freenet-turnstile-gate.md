@@ -103,6 +103,21 @@ itself is verified by the Phase 2.1 probe. If 2.1 fails despite 1a,
 repeat Phase 1 on the NAS container before concluding (one-off manual
 display-stack setup via `display.py`).
 
+**Phase 1 outcome (2026-11-29): (a) — the widget resolved, on the NAS
+container itself.** The manual-task-mode plan's freenet pilot (P.2,
+run 157, 2026-11-29 18:51–18:53 UTC) performed the Phase 1 test in its
+stronger form: plain Chrome with no CDP at all (the manual session's
+phase A), driven by a real human via noVNC inside the production NAS
+container — consent → login → the Turnstile widget resolved on the
+password page → the user logged in and collected all 11 open invoice
+PDFs (run `success` + `new_documents`). The caveat above is resolved in
+favor of the production environment: the egress IP + the NAS
+Chrome-158/SwiftShader class are fine for a real human, and the
+CDP-driven session model is the blocker → Phase 2 (2.1 nodriver probe
+is next). Note: the pilot went past the password page (a full
+collection, per the pilot's purpose); the environment question is
+answered at the password page, where the widget resolved.
+
 ### Phase 2 — only if 1a: make the automation pass (ranked)
 
 1. **nodriver probe** (NAS container; 2 attempts; standalone script —

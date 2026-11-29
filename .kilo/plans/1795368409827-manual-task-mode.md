@@ -819,6 +819,12 @@ download); the mock's test credentials + the fake TOTP secrets are in
   merge --ff-only origin/main, merge --ff-only dev, push, verify
   `git diff main dev` empty). No release: no CHANGELOG finalization, no
   tag (user decision 2026-11-28). Exit: main = dev tip, pushed.
+   **R2.2 DONE** (2026-11-29): user gate confirmed; ff-only promotion
+   executed — `main` fast-forwarded `29d05ba..873ff5c` (50 commits, 33
+   files) and pushed to `origin/main`. Verified: main = origin/main =
+   dev = origin/dev = `873ff5c`, `git diff main dev` empty, tree clean.
+   No CHANGELOG section, no tag (plain promotion per the 2026-11-28
+   user decision). Next: R2.3.
 - **R2.3 Stage 3 — publish the GitHub mirror**: `bash .private/
   sync_github.sh` (no tag) + the public-gate verification (ls-remote
   github main = a new hash differing from Gitea by design; the file

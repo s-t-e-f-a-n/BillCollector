@@ -830,6 +830,30 @@ download); the mock's test credentials + the fake TOTP secrets are in
   github main = a new hash differing from Gitea by design; the file
   listing has no private paths). Stage 4 (release notes) stays deferred
   to the future release. Exit: mirror up to date, listing clean.
+   **R2.3 DONE** (2026-11-29): `sync_github.sh` (no tag) — GitHub
+   `main` force-updated `8cacc59...32a0348` (the sanitized amend of
+   Gitea main `873ff5c`; the hash differs by design). Public gate
+   verified: the root listing has no private paths (no `.kilo`,
+   `.vscode`, `.private`, `openwiki`, `AGENTS.md`, `.openwikiignore`),
+   the only workflow is `publish.yml`; tags unchanged (`v0.5` at
+   `10a7820` as recorded, `v0.6` at `bc8589434`; no new tag — plain
+   promotion). Stage 4 (release notes) stays deferred to the future
+   release.
+   DEFECT found (2026-11-29, on the requested GH Actions / GHCR check;
+   pre-existing from the v0.6 release 2026-11-16; separate dev-commits
+   cycle): the GHCR package `s-t-e-f-a-n/billcollector` holds only
+   `v0.5` + `latest` (= v0.5) — no `v0.6` image. The v0.6 tag-push run
+   `43952013214` failed at "Build and push the image": `invalid
+   reference format: repository name (s-t-e-f-a-n/BillCollector/cache)
+   must be lowercase`. Introduced by `add04c4` (v0.5→v0.6, the
+   latest-alias change), which switched the image + cache refs from the
+   hardcoded lowercase `ghcr.io/s-t-e-f-a-n/billcollector` to
+   `${{ github.repository }}` (uppercase C); the v0.5 run (older
+   workflow) was green. No production impact: the NAS builds the image
+   locally from source. The README sample tag is still `v0.5` —
+   consistent while v0.6 is unpublished; it bumps after a successful
+   publish. Fix options pending the user's decision (2026-11-29
+   session).
 - **R2.4 Stage 5 — NAS deploy** (user-confirmed gate): root `.env`
   `GIT_BRANCH=main` + the existing CONSUMER_DIR/DB_DIR;
   `./deploy_remote.sh` (NAS fetch + reset + image build — the xclip

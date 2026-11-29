@@ -73,6 +73,43 @@ from billcollector.ui.dashboard import (  # noqa: E402
 
 GOOD_PASSWORD = "ui-test-pass-1"
 
+# A recipe for svc-a that opts into the phased login method (the
+# "protected" kind of the Login column, C7).
+LOGIN_RECIPE = """\
+services:
+- serviceName: "svc-a"
+  steps:
+  - step: 1
+    description: "Open the mock site landing page."
+    methods:
+    - method: "goto"
+      arguments:
+      - url: "http://127.0.0.1:8787/happy/"
+  - step: 2
+    description: "Phased login."
+    methods:
+    - method: "login"
+      arguments:
+      - success:
+          selector: "#account"
+    steps:
+    - step: 21
+      methods:
+      - method: "locator"
+        arguments:
+        - selector: "#password"
+      - method: "fill"
+        arguments:
+        - value: "synthetic-password"
+    submit:
+      step: 22
+      methods:
+      - method: "locator"
+        arguments:
+        - selector: "#submit"
+      - method: "click"
+"""
+
 
 @pytest.fixture
 def testdb():
@@ -328,7 +365,7 @@ async def test_one_row_per_task_sorted_and_populated(user, testdb, tmp_path):
     # The active run has no result yet: the last-run cell says running.
     assert running_row["last_run"].endswith("· running")
     assert running_row["session"].endswith("last used "
-                                          + running_row["last_run"][:10])
+                                           + running_row["last_run"][:10])
     # The finished run: its started_at date + result; the download's
     # filename + date.
     assert idle_row["last_run"].endswith("· success")
@@ -337,6 +374,52 @@ async def test_one_row_per_task_sorted_and_populated(user, testdb, tmp_path):
     assert idle_row["last_download"].startswith("invoice-a.pdf · ")
     # The waiting badge counts the waiting rows of the unfiltered table.
     await user.should_see("1 waiting")
+    # The Login column (C7): no recipe file resolves for the seeded
+    # services, so every unblocked row reports the legacy kind.
+    assert all(r["login"] == "legacy" for r in rows)
+
+
+async def test_login_column_reports_the_recipe_kind_and_budget_states(
+        user, testdb, tmp_path, monkeypatch):
+    """The Login column (C7): an unblocked row reports the effective
+    recipe's login-method kind - ``protected`` when the recipe uses the
+    phased ``login`` method, ``legacy`` when no recipe file resolves -
+    and the budget states ``blocked`` (locked) and ``pending`` (an
+    attempt in flight) take priority over the kind. The effective path
+    is the runner's run-time resolution, so the label matches what a
+    Run would execute."""
+    seed = _seed(testdb, tmp_path)
+    # A phased-login recipe for svc-a only (svc-b has no recipe file,
+    # so its row stays legacy).
+    built_in = tmp_path / "recipes"
+    built_in.mkdir()
+    (built_in / "recipe-pw__svc-a.yaml").write_text(
+        LOGIN_RECIPE, encoding="utf-8")
+    monkeypatch.setattr(config, "RECIPE_DIR", built_in)
+    # Budget states: the running task is locked, the waiting task is
+    # mid-attempt (a pending run on its own run row).
+    waiting_run = testdb.list_runs(seed["waiting"])[0]["id"]
+    with testdb._lock:
+        testdb.conn.execute(
+            "UPDATE Task SET login_locked=1 WHERE id=?", (seed["running"],))
+        testdb.conn.execute(
+            "UPDATE Task SET login_pending_run_id=? WHERE id=?",
+            (waiting_run, seed["waiting"]))
+        testdb.conn.commit()
+    await _login(user, testdb)
+    await user.open("/")
+
+    rows = {r["id"]: r for r in _table_rows(user)}
+    # Unblocked rows report the effective recipe's kind.
+    assert rows[seed["idle"]]["login"] == "protected"
+    assert rows[seed["running"]]["login_blocked"] is True
+    assert rows[seed["waiting"]]["login_blocked"] is True
+    # Blocked and pending stay the budget states, even though the
+    # blocked row's recipe resolves to a kind too.
+    assert rows[seed["running"]]["login"] == "blocked"
+    assert rows[seed["waiting"]]["login"] == "pending"
+    # The unblocked row's run button is not disabled by the budget.
+    assert rows[seed["idle"]]["login_blocked"] is False
 
 
 async def test_last_run_cell_appends_the_collection_outcome(user, testdb,

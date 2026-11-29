@@ -47,9 +47,11 @@ from fastapi import Request
 from nicegui import background_tasks
 from nicegui import ui
 
+from ..config import resolve_recipe_path
 from ..control import ControlError
 from ..db import Database
 from ..orchestrator import Orchestrator
+from ..recipes import recipe_login_kind
 from ..scheduler import TaskScheduler, job_id_for
 from .auth import require_auth
 from .format import table_column
@@ -131,10 +133,13 @@ ROW_BODY = """
       :class="[props.row.status === 'waiting' ? 'bg-amber-500/10' : '', 'cursor-pointer']"
       @click="$event.currentTarget.dispatchEvent(new CustomEvent('rowclick', {detail: {id: props.row.id}, bubbles: true}))">
   <q-td v-for="col in props.cols" :key="col.name" :props="{ ...props, col: col }">
-     <q-badge v-if="col.name === 'status'"
-              :color="props.row.status === 'running' ? 'blue' : (props.row.status === 'waiting' ? 'orange' : 'grey')"
-              outline>{{ props.row.status_label }}</q-badge>
-      <span v-else-if="col.name === 'task'" class="flex items-center gap-2">
+      <q-badge v-if="col.name === 'status'"
+               :color="props.row.status === 'running' ? 'blue' : (props.row.status === 'waiting' ? 'orange' : 'grey')"
+               outline>{{ props.row.status_label }}</q-badge>
+      <q-badge v-else-if="col.name === 'login'"
+               :color="props.row.login === 'blocked' ? 'red' : (props.row.login === 'pending' ? 'orange' : (props.row.login === 'protected' ? 'blue' : 'grey'))"
+               outline>{{ props.row.login }}</q-badge>
+       <span v-else-if="col.name === 'task'" class="flex items-center gap-2">
         {{ props.row[col.name] }}
         <q-badge v-if="props.row.manual" color="teal" outline>Manual</q-badge>
       </span>
@@ -262,6 +267,21 @@ def kpi_data(db: Database, scheduler: TaskScheduler) -> dict:
     }
 
 
+def _login_cell(task) -> str:
+    """The Login column of an unblocked row: the effective recipe's
+    login-method kind - ``protected`` when it uses the phased ``login``
+    method, ``legacy`` otherwise (C7). The previous ``available`` label
+    said nothing about the recipe and could be mistaken for a verified
+    login/session state, so it is gone: blocked/pending stay the budget
+    states, everything else reports the recipe kind. The effective path
+    is the runner's run-time resolution (stored ``recipe_file`` only
+    when it is a non-default existing file, else the overlay-aware
+    per-service path), so the label always matches what a Run would
+    execute."""
+    return recipe_login_kind(
+        resolve_recipe_path(task["recipe_file"], task["service"]))
+
+
 def _last_run_cell(run) -> str:
     """Last run: timestamp + result + collection outcome (``—`` when the
     task never ran; the outcome is omitted when the row predates it)."""
@@ -338,8 +358,13 @@ def build_rows(db: Database, scheduler: TaskScheduler,
                              else task["status"]),
             "manual": manual,
             "login_blocked": bool(task["login_locked"] or task["login_pending_run_id"] is not None),
+            # Login column: the budget states (blocked/pending) take
+            # priority; an unblocked row reports the effective recipe's
+            # login-method kind instead of a state word (protected/
+            # legacy; C7).
             "login": ("blocked" if task["login_locked"] else
-                      "pending" if task["login_pending_run_id"] is not None else "available"),
+                      "pending" if task["login_pending_run_id"] is not None
+                      else _login_cell(task)),
             "last_run": _last_run_cell(latest),
             "next_run": next_run(scheduler, task["id"]),
             "session": _session_cell(task, latest),

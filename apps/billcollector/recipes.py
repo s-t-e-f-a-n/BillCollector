@@ -22,7 +22,7 @@ import jsonschema
 import yaml
 
 from . import config
-from .login import validate_login_recipe
+from .login import recipe_uses_login, validate_login_recipe
 from .methods import validate_method_recipe
 from .notice import validate_notice_recipe
 from .variables import validate_variable_recipe
@@ -111,6 +111,27 @@ def load_recipe(path, *, check_methods=True) -> tuple:
     if not ok:
         return False, error, text, None
     return True, None, text, data
+
+
+def recipe_login_kind(path) -> str:
+    """``"protected"`` when the recipe file at ``path`` uses the phased
+    ``login`` method, else ``"legacy"``.
+
+    Used by the dashboard's Login column to report the recipe's
+    login-method kind on rows that are not in a budget state
+    (blocked/pending). A missing, unreadable or unparsable file is
+    ``"legacy"`` (the run itself would fail at the ``validate_recipe``
+    gate before vault or browser access, so the display degrades to the
+    non-protected label rather than an error). Only the document is read
+    (no schema or method validation), so a broken recipe still reports a
+    label instead of blanking the column."""
+    path = Path(path)
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = yaml.safe_load(f)
+    except (OSError, yaml.YAMLError):
+        return "legacy"
+    return "protected" if recipe_uses_login(data) else "legacy"
 
 
 def list_recipe_files() -> list[tuple[str, Path, bool]]:

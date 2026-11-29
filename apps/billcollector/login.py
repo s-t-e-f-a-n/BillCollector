@@ -27,6 +27,25 @@ def is_login(step):
     return any(m.get("method") == "login" for m in step.get("methods", []))
 
 
+def recipe_uses_login(recipe):
+    """Whether a parsed recipe document opts into the phased login method.
+
+    Validation (``validate_login_recipe``) restricts the login block to a
+    top-level standalone step and to one per recipe, so the top-level
+    steps alone decide. The document is read-only and may be malformed
+    (a display-side parse, not a validated document): non-dict services
+    or steps are skipped, never raised on."""
+    if not isinstance(recipe, dict):
+        return False
+    for service in recipe.get("services") or []:
+        if not isinstance(service, dict):
+            continue
+        for step in service.get("steps") or []:
+            if isinstance(step, dict) and is_login(step):
+                return True
+    return False
+
+
 def _action(step, terminals):
     methods = step.get("methods", []) if isinstance(step, dict) else []
     nested_actions = bool(step.get("steps") or step.get("submit") or step.get("phases")) if isinstance(step, dict) else False

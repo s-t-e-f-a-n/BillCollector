@@ -24,7 +24,8 @@ from playwright.sync_api import sync_playwright
 from billcollector import config, runner
 from billcollector.db import Database, SCHEMA
 from billcollector.interrupt import RunInterrupted
-from billcollector.login import login_options, settle_attempt, validate_login_recipe
+from billcollector.login import (
+    login_options, recipe_uses_login, settle_attempt, validate_login_recipe)
 from billcollector.orchestrator import Orchestrator
 from billcollector.recipes import validate_recipe
 
@@ -209,6 +210,47 @@ def test_valid_contract_accepted():
     validate_login_recipe(recipe)
     assert validate_recipe(yaml.safe_dump(recipe))[0]
     assert login_options(login_step())["max_failures"] == 2
+
+
+def test_recipe_uses_login_flags_a_top_level_login_step():
+    # The phased login block (a top-level standalone step) is the
+    # protection signal the dashboard's Login column reports.
+    assert recipe_uses_login(
+        {"services": [{"serviceName": "mock", "steps": [
+            {"step": 1, "methods": [{"method": "goto",
+                                     "arguments": [{"url": "http://x/"}]}]},
+            login_step(),
+        ]}]}) is True
+    # The same document without the login block is not protected.
+    assert recipe_uses_login(
+        {"services": [{"serviceName": "mock", "steps": [
+            {"step": 1, "methods": [{"method": "goto",
+                                     "arguments": [{"url": "http://x/"}]}]},
+        ]}]}) is False
+    assert recipe_uses_login({"services": []}) is False
+    assert recipe_uses_login({}) is False
+
+
+def test_recipe_uses_login_ignores_nested_login_blocks():
+    # Validation forbids a nested login block, but the display-side read
+    # only reports on top-level steps (a nested block is a broken
+    # recipe, not a protection signal).
+    assert recipe_uses_login(
+        {"services": [{"serviceName": "mock", "steps": [
+            {"step": 1, "methods": [{"method": "expect_download"}],
+             "steps": [login_step()]},
+        ]}]}) is False
+
+
+def test_recipe_uses_login_tolerates_malformed_documents():
+    # A display-side read (the dashboard's column, not the validated
+    # document): never raises on an unparsable document, degrades to
+    # the legacy answer instead of blanking the column.
+    assert recipe_uses_login(None) is False
+    assert recipe_uses_login(["not", "a", "dict"]) is False
+    assert recipe_uses_login({"services": ["not-a-dict", 42]}) is False
+    assert recipe_uses_login({"services": [
+        {"serviceName": "mock", "steps": ["not-a-dict", None]}]}) is False
 
 
 @pytest.fixture

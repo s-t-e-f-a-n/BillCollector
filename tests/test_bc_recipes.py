@@ -70,6 +70,43 @@ services:
         - selector: "#invoice"
 """
 
+# A recipe that opts into the phased login method (the "protected"
+# kind of the dashboard's Login column).
+PROTECTED = """\
+services:
+- serviceName: "testhappy"
+  steps:
+  - step: 1
+    description: "Open the mock site landing page."
+    methods:
+    - method: "goto"
+      arguments:
+      - url: "http://127.0.0.1:8787/happy/"
+  - step: 2
+    description: "Phased login."
+    methods:
+    - method: "login"
+      arguments:
+      - success:
+          selector: "#account"
+    steps:
+    - step: 21
+      methods:
+      - method: "locator"
+        arguments:
+        - selector: "#password"
+      - method: "fill"
+        arguments:
+        - value: "synthetic-password"
+    submit:
+      step: 22
+      methods:
+      - method: "locator"
+        arguments:
+        - selector: "#submit"
+      - method: "click"
+"""
+
 
 REPAIR = """\
 services:
@@ -588,6 +625,37 @@ def test_recipe_extra_dir_none_when_env_unset_or_blank(monkeypatch):
 def test_recipe_extra_dir_reads_env(tmp_path, monkeypatch):
     monkeypatch.setenv("BC_RECIPE_EXTRA_DIR", str(tmp_path / "overlay"))
     assert config._recipe_extra_dir() == tmp_path / "overlay"
+
+
+# --- Login-method kind (the dashboard's Login column) -----------------
+
+def test_recipe_login_kind_reports_protected_for_a_login_method_file(tmp_path):
+    # A valid recipe that opts into the phased login method reads
+    # "protected".
+    assert recipes.validate_recipe(PROTECTED)[0] is True
+    path = tmp_path / "recipe-pw__winsim.yaml"
+    path.write_text(PROTECTED, encoding="utf-8")
+    assert recipes.recipe_login_kind(path) == "protected"
+
+
+def test_recipe_login_kind_reports_legacy_for_a_legacy_file(tmp_path):
+    # A recipe without the phased login method reads "legacy".
+    path = tmp_path / "recipe-pw__winsim.yaml"
+    path.write_text(VALID, encoding="utf-8")
+    assert recipes.recipe_login_kind(path) == "legacy"
+
+
+def test_recipe_login_kind_degrades_to_legacy_on_missing_or_broken_files(tmp_path):
+    # A missing, unparsable or non-recipe file degrades to the non-
+    # protected label (the run itself would fail the validate gate
+    # before vault or browser access).
+    assert recipes.recipe_login_kind(tmp_path / "missing.yaml") == "legacy"
+    broken = tmp_path / "broken.yaml"
+    broken.write_text("services: [unclosed", encoding="utf-8")
+    assert recipes.recipe_login_kind(broken) == "legacy"
+    scalar = tmp_path / "scalar.yaml"
+    scalar.write_text("just a string\n", encoding="utf-8")
+    assert recipes.recipe_login_kind(scalar) == "legacy"
 
 
 if __name__ == "__main__":

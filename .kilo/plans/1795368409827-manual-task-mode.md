@@ -867,13 +867,31 @@ download); the mock's test credentials + the fake TOTP secrets are in
     with `latest` aliasing the `v0.6` manifest (same digest). The image
     is built from the true v0.6 code (no unreleased content). README
     sample tag bumped `v0.5` → `v0.6` in the same cycle.
-- **R2.4 Stage 5 — NAS deploy** (user-confirmed gate): root `.env`
-  `GIT_BRANCH=main` + the existing CONSUMER_DIR/DB_DIR;
-  `./deploy_remote.sh` (NAS fetch + reset + image build — the xclip
-  layer lands here; also the image smoke for the xclip change).
-  Verify: the remote commit equals the Gitea main tip; the first
-  production run after the deploy is green (DB rows / the NAS cron
-  log). Exit: remote on the tip + one green run.
+ - **R2.4 Stage 5 — NAS deploy** (user-confirmed gate): root `.env`
+   `GIT_BRANCH=main` + the existing CONSUMER_DIR/DB_DIR;
+   `./deploy_remote.sh` (NAS fetch + reset + image build — the xclip
+   layer lands here; also the image smoke for the xclip change).
+   Verify: the remote commit equals the Gitea main tip; the first
+   production run after the deploy is green (DB rows / the NAS cron
+   log). Exit: remote on the tip + one green run.
+    **R2.4 DONE** (2026-11-29): user gate confirmed; `./deploy_remote.sh`
+    (`GIT_BRANCH=main`) — NAS checkout reset to `114f8a8` (the Gitea
+    main tip); image rebuilt as `billcollector:latest` with the xclip
+    layer building cleanly (`Setting up xclip (0.13-3)`) — the xclip
+    image smoke passed. Finding: `install_docker-image.sh` only builds
+    the image — it does not recreate the running daemon container
+    (still on `fb35ca06aff7`, 2026-11-22; no NAS cron — the daemon
+    self-schedules). After a second user gate, the container was
+    recreated (`docker compose up -d billcollector`) and runs the new
+    image `1b387a755be9` (healthy). First post-deploy production run
+    (manual trigger, user gate): task 7 (datev) via
+    `python3 -m billcollector run 7` — the same spawn path the
+    orchestrator uses (direct CLI is supported: per-task flock, the
+    Run-row lifecycle is self-contained) — Run 156 `result=success`
+    (2026-11-29 18:46–18:47 UTC; `collection_outcome=duplicates_only`
+    — the January payroll report was already collected by the 02:00
+    run and deduplicated; the task returned to `idle`). Exit
+    satisfied: remote on the tip + one green run on the new code.
 
 ### P — freenet pilot (NAS; depends on R2.4)
 

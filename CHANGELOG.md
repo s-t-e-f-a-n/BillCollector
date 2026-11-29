@@ -75,6 +75,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   login page, and the status/error accents are restyled onto the dark
   token set, so every page renders on the slate surface without
   light-mode remnants.
+- Dashboard Login column: the `available` label is replaced by the
+  effective recipe's login-method kind - `protected` when the recipe
+  uses the phased `login` method, `legacy` otherwise - so the column
+  states the recipe's protection instead of a word that could be
+  mistaken for a verified login/session state; `pending` and `blocked`
+  keep their budget-state meaning and still take priority.
 
 ### Fixed
 

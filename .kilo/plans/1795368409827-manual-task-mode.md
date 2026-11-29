@@ -793,7 +793,9 @@ download); the mock's test credentials + the fake TOTP secrets are in
    `duplicates_only` (12:31–12:33), both downloads recorded (rows 10, 11,
    `duplicate_of_id=6`, consumed — the mock re-serves the same invoice
    sha256 for user1, first ingested in run 36). Exit criterion "a green
-   auto run of the generated recipe" is met.
+   auto run of the generated recipe" is met. Cleanup (2026-11-29,
+   default): the `testmanual` recipe file + task row removed (scaffolding);
+   the run trace + proposal stay in the run dir as evidence.
 
 ### R2 — promotion + NAS deploy (deploy skill, plain promotion)
 
@@ -804,6 +806,14 @@ download); the mock's test credentials + the fake TOTP secrets are in
   the gate. The image was touched (xclip) but Docker is unavailable on
   the dev machine → the image smoke is deferred to R2.4 (the first NAS
   production run). Exit: exit 0 reported by the user.
+   **R2.1 DONE** (2026-11-29): full-scope regression on dev `5268315`
+   (= origin/dev, clean tree) → exit 0, VERDICT: PASS — all 7 pairs
+   matched (testhappy user1-3 + testgraceful success; testbadlogin /
+   testempty / testdlfail the expected failures; downloads exactly the 8
+   expected files). Preceded by the pending V2.3 cleanup (default): the
+   `testmanual` recipe file (untracked) + task row removed; the run 45/47
+   trace + proposal stay in the run dir as evidence. Image smoke deferred
+   to R2.4 (no Docker on the dev machine).
 - **R2.2 Stage 2 — promote dev → Gitea main** (user-confirmed gate):
   the skill's ff-only sequence (checkout main, fetch --prune,
   merge --ff-only origin/main, merge --ff-only dev, push, verify

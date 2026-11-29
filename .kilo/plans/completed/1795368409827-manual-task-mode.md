@@ -1,5 +1,10 @@
 # Manual in-service tasks: user-driven browser sessions with vault credential assist and recipe training
 
+> Status: DELIVERED (2026-11-29) — all chunks DONE (V2.1–V2.3, R2.1–R2.4,
+> P.1–P.3); freenet pilot outcome (a): Turnstile passed by a real human in
+> no-CDP Chrome (run 157 green, 11 PDFs), freenet stays manual; R4.1
+> close-out done 2026-11-29, archived to `completed/`.
+
 **Strategy (user, 2026-11-22):** two-fold. Track 1 keeps following the
 automatic challenge-passing plan
 (`1795365759338-freenet-turnstile-gate.md`) — untouched by this plan.
@@ -984,6 +989,13 @@ download); the mock's test credentials + the fake TOTP secrets are in
   verified 2026-11-28); move this file to `completed/`. The Turnstile
   plan stays active (Track 1 open). Commit + push per the dev-commits
   skill (doc-only, user-confirmed).
+  **R4.1 DONE** (2026-11-29): state note added (header above); README
+  row dropped (plus the drive row added and the doctor row's stale
+  freenet note refreshed — findings 1–3 of the 2026-11-29 close-out
+  report, folded in); the V2.2 chunk file archived in the same
+  doc-only commit with its two references prefixed `completed/`; this
+  file moved to `completed/`. The Turnstile plan stays active (Track 1
+  open — next step Phase 2.1 nodriver probe).
 
 ## Implementation tasks (ordered)
 

@@ -1,11 +1,16 @@
 # Manual task mode — V2.2: vault clipboard assist (local integration, scenario 2)
 
+> Status: CONSUMED (2026-11-29) — chunk V2.2 delivered (attempt 3, run 42,
+> 2026-11-28; all three clipboard checks passed, recorded in the master
+> plan); archived to `completed/` with the master plan's R4.1 close-out.
+
 **Chunk protocol:** this is one chunk of
-`.kilo/plans/1795368409827-manual-task-mode.md` (Open steps → V2.2; V2.1
-DONE, run 36 green). One chunk per session: execute exactly this plan and
-stop — never start V2.3 in the same session. Context discipline: targeted
-state queries only (sqlite3 one-liner, `ls`, `xclip -o`, `git log -1`);
-never dump the daemon log or a runfile in full.
+`.kilo/plans/completed/1795368409827-manual-task-mode.md` (Open steps →
+V2.2; V2.1 DONE, run 36 green). One chunk per session: execute exactly
+this plan and stop — never start V2.3 in the same session. Context
+discipline: targeted state queries only (sqlite3 one-liner, `ls`,
+`xclip -o`, `git log -1`); never dump the daemon log or a runfile in
+full.
 
 **Nature:** integration/verification chunk on the dev machine (display
 shim + mock portal + the dev Vaultwarden). No code changes are expected.
@@ -194,8 +199,8 @@ hash match, TOTP match + freshness) and the run is green.
 ## On completion
 
 - Mark chunk V2.2 DONE in the master plan
-  (`.kilo/plans/1795368409827-manual-task-mode.md`) with a one-line
-  outcome (evidence: run id + the three check results).
+  (`.kilo/plans/completed/1795368409827-manual-task-mode.md`) with a
+  one-line outcome (evidence: run id + the three check results).
 - Commit the plan-doc update per the dev-commits skill (doc-only,
   user-confirmed); this execution plan file is a versioned plan artifact
   and commits with it (or as its own doc-only item).

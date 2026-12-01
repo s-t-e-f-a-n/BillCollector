@@ -27,6 +27,15 @@ disabled with a hint, the YAML path): a non-``step_failed`` pause
 (``wait_user``, ``download_failed``), a missing/corrupt context, a
 context without a step number, or a step the replacement does not
 apply to (no locator prefix, nested ``expect_download`` step).
+
+Manual task mode 3f: opened with ``?proposal=<run_id>`` (the session
+page's **Review generated recipe** link), the editor preloads the
+session's trained **recipe proposal** (``recipe_proposal.yaml`` in the
+run's data dir, written by the session-end trainer when the capture
+trace held a download event) with a banner - the editor stays fully
+editable (the operator fine-tunes), and the existing Validate -> Save
+-> git commit flow activates it. A missing run or a run without a
+proposal file shows a hint and the current recipe instead.
 """
 
 import json
@@ -38,6 +47,7 @@ from nicegui import ui
 from .. import config, gitcommit
 from ..db import Database
 from ..orchestrator import Orchestrator
+from ..runner import MANUAL_PROPOSAL_FILENAME
 from ..recipes import (apply_candidate_to_step, load_recipe, parse_steps,
                        repair_target, save_recipe, validate_recipe)
 from .auth import require_auth
@@ -141,10 +151,10 @@ def _render_step(container, entry) -> None:
     if entry["graceful"]:
         title += " (graceful)"
     with container:
-        ui.label(indent + title).classes("text-grey-9")
+        ui.label(indent + title).classes("text-slate-300")
         for method in entry["methods"]:
             ui.label(indent + "  " + method).classes(
-                "text-grey-6 text-xs font-mono")
+                "text-slate-400 text-xs font-mono")
     for child in entry["children"]:
         _render_step(container, child)
 
@@ -157,7 +167,7 @@ def register_recipe_editor(db: Database, orchestrator: Orchestrator) -> None:
         redirect = require_auth(request)
         if redirect is not None:
             return redirect
-        build_layout()
+        build_layout(active="Recipes")
 
         path = config.recipe_path_for(service)
         # UI edits are written to the overlay save path (a save of a built-in
@@ -167,16 +177,56 @@ def register_recipe_editor(db: Database, orchestrator: Orchestrator) -> None:
         state = "" if path.exists() else " (missing)"
         tasks = [t for t in db.list_tasks() if t["service"] == service]
 
+        # ---- Proposal preload (?proposal=<run_id>, manual mode 3f) ------
+        proposal_param = request.query_params.get("proposal")
+        try:
+            proposal_run_id = int(proposal_param) \
+                if proposal_param is not None else None
+        except (TypeError, ValueError):
+            proposal_run_id = None
+        proposal_run = db.get_run(proposal_run_id) \
+            if proposal_run_id is not None else None
+        proposal_text = None
+        proposal_hint = None
+        if proposal_run_id is not None and proposal_run is None:
+            proposal_hint = (f"No run with id {proposal_run_id} "
+                             "exists; the recipe below is the current "
+                             "one.")
+        elif proposal_run is not None:
+            proposal_path = config.RUN_DIR / str(proposal_run_id) \
+                / MANUAL_PROPOSAL_FILENAME
+            if proposal_path.is_file():
+                try:
+                    proposal_text = proposal_path.read_text(
+                        encoding="utf-8")
+                except OSError:
+                    proposal_hint = ("The generated recipe proposal "
+                                     "could not be read; the recipe "
+                                     "below is the current one.")
+            else:
+                proposal_hint = (
+                    "No generated recipe proposal for this run (the "
+                    "session trace had no download event to train "
+                    "from); the recipe below is the current one.")
+
         with ui.row().classes("w-full items-center gap-3"):
             ui.label(f"Recipe: {service}").classes("text-h6")
-            ui.label(f"{path.name}{state}").classes("text-grey-6")
+            ui.label(f"{path.name}{state}").classes("text-slate-400")
         ui.label("The recipe is shared by all tasks of this service."
-                 ).classes("text-grey-6")
+                 ).classes("text-slate-400")
         if tasks:
             task_list = ", ".join(
                 f"{t['service']} / {t['user'] or '—'}" for t in tasks)
-            ui.label(f"Tasks: {task_list}").classes("text-grey-7") \
+            ui.label(f"Tasks: {task_list}").classes("text-slate-400") \
                 .mark("recipe-tasks")
+        if proposal_text is not None:
+            ui.label(
+                f"Generated from run {proposal_run_id} — review, then "
+                "save to activate").classes("text-emerald-400") \
+                .mark("recipe-proposal-banner")
+        elif proposal_hint is not None:
+            ui.label(proposal_hint).classes("text-slate-400") \
+                .mark("recipe-proposal-hint")
 
         # ---- Failure panel (?run=<run_id>, M3 S2.3, decision 7) ----------
         run_param = request.query_params.get("run")
@@ -239,26 +289,27 @@ def register_recipe_editor(db: Database, orchestrator: Orchestrator) -> None:
             step_label = f"Step {step_no if step_no is not None else '?'}"
             if panel["step"] is not None and panel["step"].get("description"):
                 step_label += f": {panel['step']['description']}"
-            with ui.card().classes("w-full bg-red-50") \
+            with ui.card().classes(
+                    "w-full border border-slate-800 bg-rose-500/10") \
                     .mark("recipe-failure"):
                 ui.label(f"Failure (run {repair_run['id']})") \
-                    .classes("text-red-900 text-h6") \
+                    .classes("text-rose-300 text-h6") \
                     .mark("recipe-failure-title")
                 if panel["shot_url"]:
                     ui.image(panel["shot_url"]).classes("max-h-[24rem]") \
                         .mark("recipe-failure-shot")
                 if panel["step"] is not None:
-                    ui.label(step_label).classes("text-red-900") \
+                    ui.label(step_label).classes("text-rose-300") \
                         .mark("recipe-failure-step")
                     for loc in panel["step"].get("locators") or []:
                         ui.label(_locator_text(loc)).classes(
-                            "text-sm font-mono text-grey-8") \
+                            "text-sm font-mono text-slate-300") \
                             .mark("recipe-failure-locator")
                 if panel["error"]:
                     ui.label(f"Error: {panel['error']}").classes(
-                        "text-red-800").mark("recipe-failure-error")
+                        "text-rose-400").mark("recipe-failure-error")
                 if repair_hint:
-                    ui.label(repair_hint).classes("text-grey-7") \
+                    ui.label(repair_hint).classes("text-slate-400") \
                         .mark("recipe-repair-hint")
                 for cand in panel["candidates"]:
                     with ui.row().classes("items-center gap-2") \
@@ -267,8 +318,10 @@ def register_recipe_editor(db: Database, orchestrator: Orchestrator) -> None:
                             f"{cand['n']} · {cand['role']} · "
                             f"{cand['name']} ({cand['locator_type']})"
                         ).classes("text-sm").mark("recipe-candidate")
-                        use_btn = ui.button("Use").props("no-caps dense") \
+                        use_btn = ui.button(icon="check").props("no-caps dense") \
                             .mark(f"recipe-use-{cand['n']}")
+                        with use_btn:
+                            ui.tooltip("Use this candidate's locator")
                         if repair_hint is None:
                             use_btn.on("click",
                                        lambda _e, c=cand: on_use(c))
@@ -280,14 +333,26 @@ def register_recipe_editor(db: Database, orchestrator: Orchestrator) -> None:
                 ui.label("Step tree").classes("text-subtitle1")
                 tree_body = ui.column().classes("w-full gap-1 text-sm")
             with ui.column().classes("flex-grow items-start gap-2"):
+                # The proposal (manual mode 3f) preloads over the
+                # current recipe; the editor stays fully editable
+                # either way.
                 editor = ui.codemirror(
-                    value=text or "", language="YAML"
+                    value=proposal_text if proposal_text is not None
+                    else text or "",
+                    language="YAML"
                 ).classes("w-full h-[480px]").mark("recipe-editor")
+                editor.set_theme("oneDark")
                 result_label = ui.label().mark("recipe-result")
+                # Icon actions (hover tooltips carry the action text).
                 with ui.row().classes("gap-2"):
-                    validate_btn = ui.button("Validate").mark("recipe-validate")
-                    save_btn = ui.button("Save").mark("recipe-save").props(
-                        "color=primary")
+                    validate_btn = ui.button(icon="check_circle") \
+                        .mark("recipe-validate")
+                    with validate_btn:
+                        ui.tooltip("Validate recipe")
+                    save_btn = ui.button(icon="save").mark("recipe-save") \
+                        .props("color=primary")
+                    with save_btn:
+                        ui.tooltip("Save (validates first)")
                 run_section = ui.column().classes("w-full")
 
         def render_tree() -> None:
@@ -299,11 +364,11 @@ def register_recipe_editor(db: Database, orchestrator: Orchestrator) -> None:
                     doc = yaml.safe_load(editor.value)
                 except yaml.YAMLError as e:
                     ui.label(f"(YAML parse error: {str(e).strip()})").classes(
-                        "text-red-600").mark("recipe-tree-error")
+                        "text-rose-400").mark("recipe-tree-error")
                     return
                 steps = parse_steps(doc)
                 if not steps:
-                    ui.label("(no steps)").classes("text-grey-6")
+                    ui.label("(no steps)").classes("text-slate-400")
                     return
                 for step in steps:
                     _render_step(tree_body, step)
@@ -311,15 +376,16 @@ def register_recipe_editor(db: Database, orchestrator: Orchestrator) -> None:
         def set_result(message: str, ok: bool) -> None:
             result_label.text = message
             result_label.classes(
-                replace="text-green-700" if ok else "text-red-600")
+                replace="text-emerald-400" if ok else "text-rose-400")
 
         def on_validate(_e=None) -> None:
             ok, error, _data = validate_recipe(editor.value)
             set_result("Valid." if ok else error, ok)
 
         def build_run_section() -> None:
-            """After a successful save: one Run now button per task of
-            the service (the D3 action, one click away)."""
+            """After a successful save: one run button per task of the
+            service (the D3 action, one click away): a play icon plus the
+            username as the label (data, not a verb)."""
             run_section.clear()
             current = [t for t in db.list_tasks() if t["service"] == service]
             if not current:
@@ -328,8 +394,8 @@ def register_recipe_editor(db: Database, orchestrator: Orchestrator) -> None:
                 ui.label("Run now:").classes("text-subtitle1")
                 with ui.row().classes("gap-2"):
                     for task in current:
-                        btn = ui.button(
-                            f"{task['user'] or '—'}: Run now").mark("recipe-run-now")
+                        btn = ui.button(task["user"] or "—",
+                                        icon="play_arrow").mark("recipe-run-now")
 
                         async def on_run(_e=None, tid=task["id"],
                                          label=task["user"] or "—") -> None:

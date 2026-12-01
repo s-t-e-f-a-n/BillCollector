@@ -23,6 +23,7 @@ Compose service includes a pinned seccomp profile. See
   - [Environment Variables](#environment-variables)
   - [Container Semantics](#container-semantics)
 - [Using the Web UI](#using-the-web-ui)
+- [Manual Tasks](#manual-tasks)
 - [Configure BillCollector](#configure-billcollector)
   - [Vaultwarden and Bitwarden](#vaultwarden-and-bitwarden)
   - [Web Service Config](#web-service-config)
@@ -86,7 +87,8 @@ BillCollector runs entirely on your hardware and keeps your data there:
 
 > 💡 **Tip**  
 > Make yourself familiar with the Playwright [Locator API](https://playwright.dev/python/docs/locators): BillCollector recipes are nothing but chains of locator calls and actions.  
-> `playwright codegen <url>` lets you walk through your web portal to record a draft of the procedure - don't forget to delete the cookies of that web portal to start with a clean session when training the procedure. `helpers/BillCollectorCreateRecipe_pw.py` can translate the codegen Python output into a BillCollector YAML recipe.
+> `playwright codegen <url>` lets you walk through your web portal to record a draft of the procedure - don't forget to delete the cookies of that web portal to start with a clean session when training the procedure. `helpers/BillCollectorCreateRecipe_pw.py` can translate the codegen Python output into a BillCollector YAML recipe.  
+> In service (an existing portal on the daemon), a [manual task session](#manual-tasks) supersedes this workflow: the session browser runs on the task's production profile with real downloads, and the captured session trains the recipe proposal directly. The helper stays for offline and dev use.
 
 ### Contributors
 
@@ -230,7 +232,7 @@ Both paths share the same host setup: the data folders the container writes to a
 1. Pull the prebuilt image. The sample tag in the docs is updated with each release:
 
    ```bash
-    docker pull ghcr.io/s-t-e-f-a-n/billcollector:v0.5
+    docker pull ghcr.io/s-t-e-f-a-n/billcollector:v0.6
    ```
 
 2. Save the compose file below as `docker-compose.yml` in the project folder. It is the reference service from the repository's `docker-compose.yml` without its `build:` section; the pinned Chromium seccomp profile it references is fetched from the repository too:
@@ -244,7 +246,7 @@ Both paths share the same host setup: the data folders the container writes to a
    ```yaml
    services:
      billcollector:
-        image: ghcr.io/s-t-e-f-a-n/billcollector:v0.5
+         image: ghcr.io/s-t-e-f-a-n/billcollector:v0.6
        container_name: billcollector
        restart: unless-stopped
        init: true
@@ -256,10 +258,9 @@ Both paths share the same host setup: the data folders the container writes to a
          BC_UI_HOST: "0.0.0.0"
          NTFY_HOST: ${NTFY_HOST:-https://ntfy.sh}
          BC_RECIPE_EXTRA_DIR: /apps/recipes
-       ports:
-         - "${BC_UI_PORT:-8766}:8000"
-         - "6080-6095:6080-6095"
-       volumes:
+        ports:
+          - "${BC_UI_PORT:-8766}:8000"
+        volumes:
          - ./apps/.env:/apps/.env:ro
          - ./apps/Downloads:/apps/Downloads
          - ./apps/db:/apps/db
@@ -330,6 +331,7 @@ On the first start (while the task list is still empty), the `[Playwright]` sect
 - `BC_UI_PASSWORD` (optional): seeds the UI password hash on the first start (a hash set via the UI is never overwritten)
 - `NTFY_HOST`: push server for the ntfy notifications (default `https://ntfy.sh`)
 - `BC_CHROMIUM_ARGS=--disable-software-rasterizer`: dev-host launch workaround only; leave unset for stock behavior
+- `BC_BROWSER_CHANNEL=chrome`: launch the installed browser binary (e.g. `google-chrome-stable`) instead of the bundled Chromium build; leave unset for stock behavior. The Docker image ships Google Chrome, so the `chrome` channel is available out of the box; on a bare host the channel binary must be installed first. Useful for bot-challenged portals (e.g. freenet's Cloudflare) that flag the bundled Chromium build
 - `VAULT_HOST` is no longer used, see [doc/vault_transport.md](doc/vault_transport.md)
 
 The vault API can also be configured from the UI (the onboarding wizard's vault step or the Settings page, fields `vault_api_url` / `vault_api_host`): a non-empty Settings value wins over the environment, so a wrong URL can be fixed from the browser even though `apps/.env` is mounted read-only. An empty value falls back to the environment (legacy env-only deployments are unchanged).
@@ -339,7 +341,7 @@ The vault API can also be configured from the UI (the onboarding wizard's vault 
 From the compose file (`docker-compose.yml`):
 
 - **UI port** `${BC_UI_PORT:-8766}:8000` - the daemon UI.
-- **noVNC live view** websockify ports `6080-6095` - one port per allocated Xvfb display (websockify port = `6080 + (display - display_start)`); the range matches the default Settings `display_start=99` / `display_count=16` - change them together if you change the display range.
+- **noVNC live view** - no separate noVNC ports: the per-run live view is served by the daemon at `/vnc/<port>/` on the UI port, authenticated by the UI session (one loopback-bound websockify port per allocated Xvfb display, `6080 + (display - display_start)`, reached through the daemon's `/vnc/<port>/websockify` tunnel).
 - **Volumes**: `./apps/.env` (read-only), `./apps/Downloads`, `./apps/db`, `./apps/data`, `./apps/browser/profiles` (profiles only - mounting all of `apps/browser` would hide the Chromium build installed in the image), `./apps/recipes` (the user recipe overlay, read-write - the UI recipe editor saves there).
 - **`host.docker.internal:host-gateway`** - reach host-local services (Vaultwarden, `bw serve`, the mock portal) from the container as `http://host.docker.internal:<port>`. Vaultwarden itself stays a prerequisite in its own compose stack.
 - `restart: unless-stopped`, `init: true`, a health check on `/_alive`, and the non-root user from the `APP_UID`/`APP_GID` build args.
@@ -353,18 +355,37 @@ All pages require sign-in (a session cookie set on `/login`).
   1. **Vault** - the vault API URL (+ optional host override) with a **Check** button (the same DNS vetting + status check the run preflight makes: reachable and unlocked / reachable but locked / network error) and **Save** (the Settings keys `vault_api_url` / `vault_api_host`; empty is allowed = environment fallback). Skipping is allowed but flagged: while no URL resolves, runs fail at the vault preflight.
   2. **Tasks** - the imported task list (id, service, user, cron, whether the recipe file exists) with per-task enable toggles, an **Import from INI** button (re-runs the import: only (service, user) pairs missing from the table are added - including ones you deleted; existing tasks are left untouched), and a **New task** form (service, user, cron, enabled; the recipe path and the per-task browser profile dir are derived as in the INI import).
   3. **Finish** - a summary (task counts, missing recipe files, vault state) and **Finish onboarding**.
-- **Dashboard** (`/`) - all tasks with their status (color-coded, `waiting` rows highlighted), last/next run (the last-run cell shows the run's collection outcome when set), latest download, a Login column (available / pending / blocked for tasks with a phased login), and a `[N waiting]` badge for paused runs; a live log pane following the active run and a step-screenshot strip; per row **Run now** (works for disabled tasks as a manual one-off, schedule untouched; disabled while the login is blocked), **Stop**, and **Edit** (cron + enabled); toolbar **Run (filtered)** (enqueues all enabled tasks in the filtered set, skipping blocked ones) and **Add task**.
-- **Task detail** (`/tasks/<id>`) - the run history of one task with the per-step records, step screenshots, and downloads; each history entry shows the run result and, when set, its collection outcome (`new_documents` / `duplicates_only` / `proved_empty` / `partial` / `failed`); for a phased login the budget state (unproven attempts / limit) and, while idle and locked, a **Clear login block** button (grants exactly one further attempt, profile and schedule preserved).
+- **Dashboard** (`/`) - all tasks with their status (color-coded, `waiting` rows highlighted), last/next run (the last-run cell shows the run's collection outcome when set), latest download, a Login column (available / pending / blocked for tasks with a phased login), and a `[N waiting]` badge for paused runs; a live log pane following the active run and a step-screenshot strip; per row the icon actions **Run now** / **Pause** / **Resume** (one morphing button: works for disabled tasks as a manual one-off, schedule untouched; disabled only while the login is blocked; while the run is active it morphs into **Pause**, which pauses it at the next step boundary, and while it is paused it morphs back into **Resume**, which resumes the paused run), **Stop** (enabled while the run is active or paused), **Edit** (cron + enabled), and **View run** (opens the task's newest run, live or ended); toolbar **Run (filtered)** (enqueues all enabled tasks in the filtered set, skipping blocked ones) and **Add task**.
+- **Tasks** (`/tasks`) - one row per task: the status badge (running / waiting / idle), the enabled flag, the cron, the last run (timestamp + result badge), and the next scheduled fire; a row click opens the task detail. No run actions live here - those stay on the dashboard and the task detail.
+- **Task detail** (`/tasks/<id>`) - the run history of one task with the per-step records, step screenshots, and downloads; each history entry shows the run result and, when set, its collection outcome (`new_documents` / `duplicates_only` / `proved_empty` / `partial` / `failed`), and carries a **View run** link to the run's session page (live view while the run is open, ended view after it finishes); the action buttons are the morphing **Run now** / **Pause** / **Resume** button (see the dashboard), **Stop** (enabled while the run is active or paused), **Reset profile** (confirm dialog), and - for a phased login - the budget state (unproven attempts / limit) and, while idle and locked, a **Clear login block** button (grants exactly one further attempt, profile and schedule preserved).
+- **Recipes** (`/recipes`) - one row per recipe file: the service name (link to the recipe editor), the task count, an overlay badge for user-overlay files, a valid/invalid badge (the tooltip carries the first error line), and the Last evidence badge - the service's newest conclusive run (`success` / `failure` / `needs_attention`) as verified or failing with the run date, linked to the run's session page, or unverified when no conclusive run exists; a service with tasks but no recipe file gets a flagged row.
 - **Session** (`/runs/<id>`) - the live view of one run (the ntfy deep-link target): while it runs, you watch the progress; while it is paused, you get the "Copilot" view - a screenshot, the numbered interactive elements, click/fill/press/drag actions, and Resume / Cancel - plus a noVNC tab that shows the actual browser window. A step that failed and paused also offers a Repair link into the recipe editor.
 - **Recipe editor** (`/recipes/<service>`) - edit the YAML recipe with schema and method-chain validation (see [recipe method contract](doc/RECIPE_METHODS.md)), and optionally auto-commit the change to git (Settings switch). The [Bourse Direct adapter boundary](doc/BOURSE_DIRECT_ADAPTER.md) uses trusted catalog code, native login and original tracking.
 - **Downloads** (`/downloads`) - the downloaded files of all runs; a file whose sha256 was already seen for the same task is marked as a duplicate (the consumer hook is not re-run for it). The Delivery column shows each row's delivery state (downloaded / pending delivery / delivered / failed delivery with its attempt count), and a **Retry delivery** action on undelivered, non-duplicate rows re-delivers the row at-least-once on the task + sha256 key. See [download recovery](doc/DOWNLOAD_RECOVERY.md) for the state machine and retry semantics, staged publication, recovery and the at-least-once consumer contract.
-- **Settings** (`/settings`) - UI password, ntfy topic, pause deadline, max concurrency, display start, download directory, UI base URL, VNC password, the vault API URL/host, and the git auto-commit switch. Each field writes its own Settings row on save, so an invalid value only fails that field.
+- **Settings** (`/settings`) - the fields grouped into cards (Security / Notifications / Runs / Storage & session / Vault / Git): UI password, ntfy topic, UI base URL, pause deadline, manual session deadline, max concurrency, display start, download directory, VNC password, the vault API URL/host (an empty field shows the effective environment value in its hint), and the git auto-commit switch. One Save button writes all daemon settings with all-or-nothing validation (an invalid value writes nothing and names the failing fields); the UI password keeps its own **Change password** action.
 
-**Pausing a stuck run.** A non-graceful step that still fails after three attempts, a failed download, or an explicit `wait_user` recipe step does not abort the run: it pauses (the task shows `waiting`), stores a machine-readable pause context on the run, pushes an ntfy notification with a deep link to the session page, and waits - until you resume or cancel it from the UI, or the pause deadline passes (default 30 minutes, configurable in Settings). A `wait_user` step pauses before execution and is consumed on resume (not re-executed - a consumed CAPTCHA code cannot be re-entered); it can carry an optional `prompt` and an optional `until` locator, the pause then completing as soon as that element appears on the page.
+**Pausing a stuck run.** A non-graceful step that still fails after three attempts, a failed download, or an explicit `wait_user` recipe step does not abort the run: it pauses (the task shows `waiting`), stores a machine-readable pause context on the run, pushes an ntfy notification with a deep link to the session page, and waits - until you resume or cancel it from the UI, or the pause deadline passes (default 30 minutes, configurable in Settings). A run can also be paused manually: while it is active, the morphing **Run now** / **Pause** button (dashboard row or task detail) signals the runner to pause at the next step boundary - the pause then behaves exactly like a portal-triggered one, and a pause requested after the last step completes the run normally. While a run is paused, the same button morphs back into **Resume** and **Stop** stays enabled, so a paused run can be resumed or stopped directly from the dashboard row or the task detail, without opening the session page. A `wait_user` step pauses before execution and is consumed on resume (not re-executed - a consumed CAPTCHA code cannot be re-entered); it can carry an optional `prompt` and an optional `until` locator, the pause then completing as soon as that element appears on the page.
 
 **Blocking repeated login failures.** A task whose recipe uses the phased `login` step (contract in [doc/SAFE_LOGIN.md](doc/SAFE_LOGIN.md)) consumes one attempt of a persistent budget per unproven login transaction (default limit 2, configurable per task and per recipe); reaching the limit locks the task for login runs until you clear the block from the task detail page - one attempt, schedule and profile preserved - or a later run proves the session. Locking sends one ntfy notification (deep link when the UI base URL is set), and a concurrent second start of the same task is refused by a per-task file lock held for the duration of the run.
 
 For a cron-style single-shot run without the daemon, `python3 -m billcollector run <task_id>` executes one task run.
+
+## Manual Tasks
+
+Some portals cannot be automated - for example, a bot challenge (Cloudflare Turnstile) blocks the scripted browser, or the login flow is too unstable to keep a recipe maintained. For such services, run the task in **manual mode**: instead of executing a recipe, the daemon opens a user-driven browser session on its display stack, driven live through the noVNC view of the [session page](#using-the-web-ui) (`/runs/<id>`). The downloads land in the normal pipeline (Downloads page, per-task deduplication, consumer), and the session can optionally record your steps and generate a recipe proposal for future automation.
+
+**Defining a manual task.** In the task dialog (the dashboard toolbar's **Add task**, a row's **Edit**), set **Mode** to `manual` (default `auto`). A manual task needs no recipe - the recipe label reads "(not required for manual mode)" and the missing-recipe warning is suppressed - and can carry an optional **Start URL**. The session's start page is resolved in this order: the task's vault item `URI` -> the task's Start URL -> a blank tab (the session page then hints to navigate manually).
+
+**Running a session (two phases).** Press **Run now** for the manual task (the dashboard row shows a *Manual* badge; a waiting manual run reads *Session* instead of *waiting*). The daemon starts the display stack and a plain browser - no Playwright, no CDP connection (the Docker image ships Google Chrome, so the session runs in it) - and holds the run open. With an ntfy topic set, the push reads "session is live" and carries the deep link to the session page. The session page shows an assist panel beside the noVNC tab:
+
+- **Phase A - no automation.** The browser behaves exactly like a desktop browser: you pass any challenge and log in yourself, in the noVNC view. The **Copy username** / **Copy password** / **Copy TOTP** buttons put the task's vault item value onto the browser's own X11 clipboard (written with `xclip` on the daemon's display) - you just press `Ctrl+V` in the noVNC view. Your own browser's clipboard is never involved, and the value is wiped from the clipboard when the session ends. Username and password come from the vault fetched once at session start: if the vault was unavailable then (or the exact `<service> <user>` item was missing), the buttons stay disabled for the whole session - restart the session after unlocking the vault. The TOTP is fetched fresh on every click.
+- **Phase B - capture (optional).** Once you are logged in and about to navigate to the documents, press **Start capture**: the runner attaches to the already-running browser over the loopback-only debug port (enabled at launch, never connected during phase A - attaching after a passed challenge cannot re-trigger it) and records the rest of the session: clicks and field changes (element metadata only, never field values), navigations, and the download URLs. The session page's Copilot tab becomes available while capturing.
+
+The session browser shares the task's persistent profile with the auto runs, so a manual login persists for later auto runs (and vice versa).
+
+**Ending the session.** **Finish session** ends the run (the same protocol path a resume takes), **Cancel** cancels it, and closing the browser window yourself ends the run as well. The run result follows the collection outcome: at least one tracked download -> `success` (new documents, or duplicates only if every file was already collected); a Finish with zero downloads -> `success` (the empty portal is confirmed); a browser close with zero downloads -> needs attention. **Cancel** ends the run as `cancelled`, and reaching the **Manual session deadline (seconds)** setting (`manual_session_deadline_seconds`, default 3600, Settings -> Runs) ends the run with needs attention.
+
+**Training: from a session to a recipe.** If the capture trace contains a download, the daemon trains a recipe proposal deterministically at session end (no LLM): a `goto` start step, a single `wait_user` step covering everything before capture (the challenge, the login - you log in manually, then resume), the captured events as locator steps, and the download-triggering click wrapped in `expect_download`. The proposal is validated against the recipe schema but **never auto-applied**: the ended session view offers a **Review generated recipe** link that opens the recipe editor with the proposal preloaded ("Generated from run ... - review, then save to activate"), and saving goes through the usual validation gate. Switching the task back to `auto` mode is your explicit action in the task dialog; from then on the scheduled runs execute the recipe, and the `wait_user` step keeps every run recoverable by hand. For in-service re-authoring, the manual session supersedes the codegen helper workflow (see the [Contributing tip](#contributing)): same production profile, real downloads, no separate codegen login.
 
 ## Configure BillCollector
 
@@ -542,7 +563,7 @@ What happens:
 
 - The run uses the same engine as the daemon: the task's recipe, the vault credentials, the per-task browser profile, and the per-step DB recording.
 - The browser runs headful on an allocated virtual display (Xvfb, from the configured range - default `:99`), so no physical display is needed. The display stack must be installed on the dev host: `install_local.sh` already installs `xvfb`; additionally `sudo apt install x11vnc websockify novnc`.
-- The run's browser is viewable in your browser over noVNC: open `http://localhost:<websockify port>/vnc.html` (websockify serves the noVNC web client from the `novnc` apt package). The port is printed in the log line `Display stack started for :N (x11vnc port ..., websockify port ...)`; websockify port = `6080 + (display - display_start)`.
+- The run's browser is viewable over noVNC. When the run goes through the daemon, the session page's noVNC tab shows the live browser (same-origin, UI-session-authenticated). In a standalone F5 debug run, websockify serves the noVNC web client (the `novnc` apt package) on loopback - open `http://localhost:<websockify port>/vnc.html` on the dev host. The port is printed in the log line `Display stack started for :N (x11vnc port ..., websockify port ...)`; websockify port = `6080 + (display - display_start)`.
 - `--debug` pauses before every step: `Step N: <description> [press Enter to continue]` on stdin - step through the portal and watch what the engine sees. A closed stdin (EOF) logs once and continues without pausing.
 - Every step is recorded in the SQLite DB (`apps/db/bc.db`) together with the interactive elements that were found on the page - use these records to identify and fix failing steps.
 

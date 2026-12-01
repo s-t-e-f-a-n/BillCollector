@@ -32,18 +32,29 @@ RUN pip3 install -r requirements.txt --break-system-packages
 RUN python3 -m playwright install --with-deps chromium ffmpeg
 
 # Install dependencies (the per-run display stack: Xvfb virtual screens +
-# x11vnc + websockify/noVNC live view, and git for recipe auto-commits)
+# x11vnc + websockify/noVNC live view + xclip for the manual session's
+# clipboard credential assist, and git for recipe auto-commits)
 RUN apt-get update && apt-get install -y --no-install-recommends \
     fonts-liberation fonts-dejavu-core fonts-dejavu-mono git \
     libasound2t64 libatk-bridge2.0-0 libatk1.0-0 libatspi2.0-0 \
     libcairo2 libcups2 libdbus-1-3 libdrm2 libegl1 libgbm1 libglib2.0-0 \
     libgtk-3-0 libnspr4 libnss3 libpango-1.0-0 libx11-6 libx11-xcb1 libxcb1 \
     libxcomposite1 libxdamage1 libxext6 libxfixes3 libxrandr2 libxshmfence1 \
-    xvfb x11vnc websockify novnc \
+    xvfb x11vnc websockify novnc xclip \
     fonts-noto-color-emoji fonts-unifont libfontconfig libfreetype6 \
     xfonts-cyrillic xfonts-scalable fonts-ipafont-gothic fonts-wqy-zenhei \
     fonts-tlwg-loma-otf fonts-ubuntu \
     && rm -rf /var/lib/apt/lists/*
+
+# Install Google Chrome (the Playwright "chrome" channel). Bot-challenged
+# portals (e.g. freenet's Cloudflare) flag the bundled Chromium build; a
+# genuine Chrome binary passes. Opt-in at runtime via BC_BROWSER_CHANNEL=chrome
+# (see README). Its own cached layer so a Chrome update invalidates only this
+# step, never the pip/playwright/app layers above.
+RUN apt-get update && apt-get install -y --no-install-recommends wget ca-certificates \
+    && wget -qO /tmp/google-chrome.deb https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb \
+    && apt-get install -y /tmp/google-chrome.deb \
+    && rm -f /tmp/google-chrome.deb && rm -rf /var/lib/apt/lists/*
 
 # Validate installed dependencies before removing build-only Python installers.
 # Keep runtime libraries and headed/debug browser support intact.

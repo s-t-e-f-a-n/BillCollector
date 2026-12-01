@@ -15,21 +15,45 @@ D3.2 adds the run actions: the row **Run now** / **Stop** buttons route
 through the ``rowaction`` CustomEvent to ``orchestrator.start_run`` /
 ``stop_run`` (stubbed), and the toolbar **Run (filtered)** button
 enqueues exactly the enabled, non-active tasks in the filtered set
-(disabled and active tasks are skipped and reported in a notify).
+(disabled and active tasks are skipped and reported in a notify). The
+row **Open session** button navigates same-tab to the run's session
+page: the tests pin the row's ``active_run_id`` (the newest
+result-IS-NULL run per task, ``None`` for idle rows) and the
+rowaction-to-``/runs/<run_id>`` navigation.
+
+The morphing row button's **Resume** state (waiting after a manual
+pause) is covered too: the dispatch carries the run id (the row's
+``active_run_id``) and the action lands on the run's control socket
+through the session module's ``control_client`` factory (stubbed, the
+D3.2 shared-module pattern) - with no orchestrator start/stop/pause in
+between; a waiting row whose pause is no longer live degrades to a
+notify instead.
 
 D3.3 adds the task management dialogs: the toolbar **Add task** button
 (create: service/user/cron/enabled, the derived recipe file shown
 read-only with a missing-file warning, duplicate and invalid-cron
 rejections) and the row **Edit** button (cron + the enabled toggle;
 enabling flips the row's next-run cell from — to the live job's fire
-time via ``scheduler.sync_task``)."""
+time via ``scheduler.sync_task``).
+
+The KPI strip (the dark-theme plan's D3) pins ``kpi_data`` (task
+counts, the 30-day download window, the next cron fire's countdown)
+against a real jobstore, the ``_countdown`` zero floor, and the
+strip's render of the seed state.
+
+Manual task mode (5c) is pinned at the row level: a manual task's row
+carries the ``manual`` flag (the body slot renders the teal **Manual**
+badge from it) and a waiting manual run's ``status_label`` reads
+**Session** (the status badge's text - a live session, not a stuck
+pause) while an auto waiting row stays ``waiting``; the rows keep
+their service/user position (the standing constraint)."""
 
 import asyncio
 import os
 import sys
 import tempfile
 import time
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -43,7 +67,9 @@ from billcollector.db import Database  # noqa: E402
 from billcollector.orchestrator import Orchestrator  # noqa: E402
 from billcollector.scheduler import TaskScheduler  # noqa: E402
 from billcollector.ui import auth  # noqa: E402
-from billcollector.ui.dashboard import next_run  # noqa: E402
+from billcollector.ui import session as ui_session  # noqa: E402
+from billcollector.ui.dashboard import (  # noqa: E402
+    _countdown, kpi_data, next_run, next_run_countdown)
 
 GOOD_PASSWORD = "ui-test-pass-1"
 
@@ -103,7 +129,8 @@ def _set_filter(user, marker: str, value: str) -> None:
     select.value = value
 
 
-def _stub_orchestrator(monkeypatch, started: list, stopped: list) -> None:
+def _stub_orchestrator(monkeypatch, started: list, stopped: list,
+                       paused: list = None) -> None:
     """Replace the orchestrator's run actions with recording stubs (D3.2).
 
     The patch targets the class methods rather than the instance so it
@@ -111,7 +138,11 @@ def _stub_orchestrator(monkeypatch, started: list, stopped: list) -> None:
     test and the runpy'd main file share the same
     ``billcollector.orchestrator`` module (and hence class object). The
     stubs record the task id and return ``True`` so the row-action
-    handlers take their success path (no warning notify)."""
+    handlers take their success path (no warning notify). ``pause_run``
+    is the sync manual-pause signal (the morphing row button, N4)."""
+    if paused is None:
+        paused = []
+
     async def fake_start(self, task_id):
         started.append(task_id)
         return True
@@ -120,8 +151,13 @@ def _stub_orchestrator(monkeypatch, started: list, stopped: list) -> None:
         stopped.append(task_id)
         return True
 
+    def fake_pause(self, task_id):
+        paused.append(task_id)
+        return True
+
     monkeypatch.setattr(Orchestrator, "start_run", fake_start)
     monkeypatch.setattr(Orchestrator, "stop_run", fake_stop)
+    monkeypatch.setattr(Orchestrator, "pause_run", fake_pause)
 
 
 async def _wait(predicate, message: str, timeout: float = 2.0) -> None:
@@ -175,20 +211,119 @@ def test_next_run_reads_the_live_jobstore():
         tmp.cleanup()
 
 
+def test_countdown_formats_and_floors_at_zero():
+    """``_countdown`` renders ``in HH:MM:SS`` and never goes negative (a
+    fire time in the past - between jobstore read and poll - reads
+    zero)."""
+    assert _countdown(datetime.now() - timedelta(minutes=5)) == \
+        "in 00:00:00"
+    future = datetime.now() + timedelta(hours=2, minutes=3, seconds=4)
+    # The clock moves between the two now() calls, so the seconds field
+    # can drop by one.
+    assert _countdown(future) in ("in 02:03:03", "in 02:03:02")
+
+
+def test_kpi_data_counts_tasks_windowed_downloads_and_next_run():
+    """``kpi_data`` (the dark-theme plan's D3): enabled/total with the
+    running/waiting breakdown, only the downloads inside the 30-day
+    window (the older row is backdated out of it via raw SQL, since
+    ``insert_download`` always stamps ``now()``), and the next cron
+    fire's countdown + task from the live jobstore; ``(None, None)``
+    while the scheduler is not running."""
+    tmp = tempfile.TemporaryDirectory()
+    try:
+        db = Database(Path(tmp.name) / "bc.db")
+        t_running = db.create_task("svc", "u1", enabled=True,
+                                   cron="* * * * *")
+        t_waiting = db.create_task("svc", "u2", enabled=True,
+                                   cron="* * * * *")
+        db.create_task("svc", "u3", enabled=False, cron="* * * * *")
+        db.set_task_status(t_running, "running")
+        db.set_task_status(t_waiting, "waiting")
+
+        # One in-window download and one backdated 45 days (outside the
+        # 30-day window).
+        dl_new = db.insert_download(db.create_run(t_running), t_running,
+                                    "http://dl.example/a.pdf",
+                                    "invoice-a.pdf", 1234, "sha-a",
+                                    "/tmp/invoice-a.pdf")
+        dl_old = db.insert_download(db.create_run(t_waiting), t_waiting,
+                                    "http://dl.example/b.pdf",
+                                    "invoice-b.pdf", 2345, "sha-b",
+                                    "/tmp/invoice-b.pdf")
+        old = (datetime.now() - timedelta(days=45)).strftime(
+            "%Y-%m-%d %H:%M:%S")
+        with db._lock:
+            db.conn.execute("UPDATE Download SET created_at=? WHERE id=?",
+                            (old, dl_old))
+            db.conn.commit()
+        dl_new_date = db.get_download(dl_new)["created_at"][:10]
+
+        async def run_stub(task_id):
+            pass
+
+        sched = TaskScheduler(db, run_stub)
+        try:
+            # No live jobs while the scheduler is not running.
+            assert next_run_countdown(sched, db) == (None, None)
+
+            async def cycle():
+                sched.start()
+                try:
+                    return kpi_data(db, sched)
+                finally:
+                    sched.stop()
+            data = asyncio.run(cycle())
+        finally:
+            sched_mod._run_callback = None
+            db.close()
+
+        assert data["tasks"] == ("2/3", "1 running · 1 waiting")
+        assert data["downloads"][0] == "1"
+        assert data["downloads"][1] == dl_new_date
+        assert data["next_run"][0].startswith("in ")
+        assert data["next_run"][1] in ("svc / u1", "svc / u2")
+    finally:
+        tmp.cleanup()
+
+
+async def test_kpi_strip_renders_the_seed_state(user, testdb, tmp_path):
+    """The KPI strip renders the seed state (the dark-theme plan's D3):
+    2/3 tasks with the running/waiting breakdown, the single in-window
+    download with its date, and no countdown (the scheduler started
+    before any task existed, so no live job). The marked value labels
+    are what the ~2 s poll updates in place."""
+    _seed(testdb, tmp_path)
+    await _login(user, testdb)
+    await user.open("/")
+
+    (kpi_tasks,) = user.find(marker="kpi-tasks").elements
+    (kpi_downloads,) = user.find(marker="kpi-downloads").elements
+    (kpi_next,) = user.find(marker="kpi-next").elements
+    assert kpi_tasks.kpi_value.text == "2/3"
+    assert kpi_tasks.kpi_sub.text == "1 running · 1 waiting"
+    (dl,) = testdb.list_downloads()
+    assert kpi_downloads.kpi_value.text == "1"
+    assert kpi_downloads.kpi_sub.text == dl["created_at"][:10]
+    assert kpi_next.kpi_value.text == "—"
+    assert kpi_next.kpi_sub.text == ""
+
+
 async def test_one_row_per_task_sorted_and_populated(user, testdb, tmp_path):
     seed = _seed(testdb, tmp_path)
     await _login(user, testdb)
     await user.open("/")
 
     rows = _table_rows(user)
-    # running/waiting first (service/user order), then the idle task.
+    # Rows keep their service/user position: running/waiting tasks do
+    # not jump to the top of the table.
     assert [r["task"] for r in rows] == [
-        "svc-a / user2", "svc-b / user1", "svc-a / user1"]
-    assert [r["status"] for r in rows] == ["waiting", "running", "idle"]
+        "svc-a / user1", "svc-a / user2", "svc-b / user1"]
+    assert [r["status"] for r in rows] == ["idle", "waiting", "running"]
     # No live job for any seeded task (the scheduler started empty).
     assert all(r["next_run"] == "—" for r in rows)
 
-    waiting_row, running_row, idle_row = rows
+    idle_row, waiting_row, running_row = rows
     assert "profile missing" in waiting_row["session"]
     # The active run has no result yet: the last-run cell says running.
     assert running_row["last_run"].endswith("· running")
@@ -226,7 +361,9 @@ async def test_service_filter_narrows_the_rows(user, testdb, tmp_path):
 
     _set_filter(user, "service-filter", "svc-a")
     rows = _table_rows(user)
-    assert [r["task"] for r in rows] == ["svc-a / user2", "svc-a / user1"]
+    # The filtered rows keep their service/user position (the waiting
+    # task does not jump to the top).
+    assert [r["task"] for r in rows] == ["svc-a / user1", "svc-a / user2"]
     # The waiting row survives the filter: the badge stays at one.
     await user.should_see("1 waiting")
     assert all(r["service"] == "svc-a" for r in rows)
@@ -250,7 +387,9 @@ async def test_row_click_navigates_to_the_task_detail(user, testdb, tmp_path):
     await user.open("/")
 
     row = next(r for r in _table_rows(user) if r["id"] == seed["running"])
-    user.find(kind=ui.table).trigger("rowclick", {"row": row})
+    # The bare ``detail`` payload (the tr's rowclick CustomEvent contract,
+    # see the page's ROW_BODY note).
+    user.find(kind=ui.table).trigger("rowclick", {"id": row["id"]})
     # The navigation is a background page load: allow a few extra retries.
     await user.should_see(f"Task {seed['running']}: svc-b / user1", retries=10)
 
@@ -356,6 +495,145 @@ async def test_stop_calls_stop_run(user, testdb, tmp_path, monkeypatch):
                 "Stop did not call stop_run")
     assert stopped == [seed["running"]]
     assert started == []
+
+
+async def test_pause_calls_pause_run(user, testdb, tmp_path, monkeypatch):
+    """The morphing row button (running state) dispatches action 'pause'
+    and routes to the sync ``orchestrator.pause_run`` (the manual-pause
+    signal, N4)."""
+    seed = _seed(testdb, tmp_path)
+    started, stopped, paused = [], [], []
+    _stub_orchestrator(monkeypatch, started, stopped, paused)
+    await _login(user, testdb)
+    await user.open("/")
+
+    user.find(kind=ui.table).trigger(
+        "rowaction", {"action": "pause", "id": seed["running"],
+                      "task": "svc-b / user1"})
+    await _wait(lambda: seed["running"] in paused,
+                "Pause did not call pause_run")
+    assert paused == [seed["running"]]
+    assert started == []
+    assert stopped == []
+
+
+class _StubControlClient:
+    """A recording stand-in for ``ControlClient``: the session module's
+    ``control_client`` factory is patched to return this instance, so
+    the row's Resume hits it instead of a real socket (the D3.2
+    shared-module pattern; ``send_action`` resolves ``control_client``
+    in the session module at call time)."""
+
+    def __init__(self, calls: list):
+        self.calls = calls
+
+    def request(self, action, **args):
+        self.calls.append((action, args))
+        return {}
+
+
+async def test_resume_row_action_sends_resume_via_the_control_socket(
+        user, testdb, tmp_path, monkeypatch):
+    """The morphing row button (waiting state) dispatches action
+    'resume' with the run id (the row's ``active_run_id``) and the
+    action lands on the run's control socket - the session page's own
+    path - with no orchestrator start/stop/pause in between."""
+    seed = _seed(testdb, tmp_path)
+    waiting_run = next(r["id"] for r in testdb.list_active_runs()
+                       if r["task_id"] == seed["waiting"])
+    sock_path = tmp_path / f"run-{waiting_run}.sock"
+    sock_path.touch()  # presence is what control_sock_alive checks
+    testdb.update_run(waiting_run, control_sock=str(sock_path))
+
+    started, stopped, paused = [], [], []
+    _stub_orchestrator(monkeypatch, started, stopped, paused)
+    calls: list = []
+    monkeypatch.setattr(ui_session, "control_client",
+                        lambda path: _StubControlClient(calls))
+    await _login(user, testdb)
+    await user.open("/")
+
+    row = next(r for r in _table_rows(user) if r["id"] == seed["waiting"])
+    user.find(kind=ui.table).trigger(
+        "rowaction", {"action": "resume", "id": row["active_run_id"],
+                      "task": "svc-a / user2"})
+    await _wait(lambda: ("resume", {}) in calls,
+                "Resume did not reach the run's control socket")
+    assert started == []
+    assert stopped == []
+    assert paused == []
+
+
+async def test_resume_row_action_degrades_without_a_live_pause(
+        user, testdb, tmp_path, monkeypatch):
+    """A waiting row whose pause is no longer live (the seed run has no
+    control socket) degrades to a notify: no socket call, no
+    orchestrator action."""
+    seed = _seed(testdb, tmp_path)
+    started, stopped, paused = [], [], []
+    _stub_orchestrator(monkeypatch, started, stopped, paused)
+    await _login(user, testdb)
+    await user.open("/")
+
+    row = next(r for r in _table_rows(user) if r["id"] == seed["waiting"])
+    user.find(kind=ui.table).trigger(
+        "rowaction", {"action": "resume", "id": row["active_run_id"],
+                      "task": "svc-a / user2"})
+    await _wait(lambda: user.notify.contains("no active pause to resume"),
+                "Resume did not degrade to a notify")
+    assert started == []
+    assert stopped == []
+    assert paused == []
+
+
+async def test_row_carries_the_active_and_latest_run_ids(user, testdb,
+                                                          tmp_path):
+    """The row's run ids, resolved in build_rows (the body-slot template
+    cannot query the DB): active_run_id is the task's newest
+    result-IS-NULL run (None without a live run) and latest_run_id its
+    newest Run row at all (None for a task that never ran) - together
+    the View run button's target (active first, latest for ended runs)."""
+    seed = _seed(testdb, tmp_path)
+    never = testdb.create_task("svc-d", "user1", enabled=True)
+    await _login(user, testdb)
+    await user.open("/")
+
+    rows = {r["id"]: r for r in _table_rows(user)}
+    assert rows[seed["running"]]["active_run_id"] == seed["run_running"]
+    # The waiting seed run is created inline, so fetch its id to pin the
+    # exact resolution (not just non-None).
+    waiting_run = next(r["id"] for r in testdb.list_active_runs()
+                       if r["task_id"] == seed["waiting"])
+    assert rows[seed["waiting"]]["active_run_id"] == waiting_run
+    assert rows[seed["idle"]]["active_run_id"] is None
+    # latest_run_id: the newest Run row at all - for the running and
+    # waiting rows the same run as active_run_id, for the idle row its
+    # finished run, for the never-run task None.
+    assert rows[seed["running"]]["latest_run_id"] == seed["run_running"]
+    assert rows[seed["waiting"]]["latest_run_id"] == waiting_run
+    assert rows[seed["idle"]]["latest_run_id"] == seed["run_idle"]
+    assert rows[never]["latest_run_id"] is None
+    assert rows[never]["active_run_id"] is None
+
+
+async def test_view_run_row_action_navigates_to_the_session_page(
+        user, testdb, tmp_path):
+    """Row View run navigates same-tab to the run's session page
+    (``/runs/<run_id>``, mirroring the row-click navigation test; the
+    payload id is the run id - active first, else the newest finished)."""
+    seed = _seed(testdb, tmp_path)
+    await _login(user, testdb)
+    await user.open("/")
+
+    user.find(kind=ui.table).trigger(
+        "rowaction",
+        {"action": "view-run", "id": seed["run_running"],
+         "task": "svc-b / user1"})
+    # The navigation is a background page load: allow a few extra retries.
+    # The session page header ``Run <run_id>`` is the assertion target
+    # (run_running has result IS NULL and no pause: it renders the
+    # running state).
+    await user.should_see(f"Run {seed['run_running']}", retries=10)
 
 
 async def test_run_filtered_enqueues_only_enabled_tasks(user, testdb, tmp_path,
@@ -524,6 +802,206 @@ async def test_edit_dialog_cron_and_enable_flip_the_row(user, testdb, tmp_path):
     assert row["next_run"] != "—"
     datetime.strptime(row["next_run"], "%Y-%m-%d %H:%M:%S")
     assert user.notify.contains("Task svc-a / user2 updated")
+
+
+async def test_add_task_dialog_mode_defaults_auto_and_manual_toggle_reveals_start_url(
+        user, testdb, tmp_path):
+    """Create dialog (manual task mode, 5b): the Mode select defaults to
+    auto and the Start URL input is hidden; switching to manual reveals
+    the input and switches the recipe label to the "not required" text;
+    switching back hides the input and restores the auto label."""
+    _seed(testdb, tmp_path)
+    await _login(user, testdb)
+    await user.open("/")
+
+    user.find(marker="add-task").click()
+    service = _latest(user, "task-service")
+    mode = _latest(user, "task-mode")
+    (recipe,) = user.find(marker="task-recipe").elements
+
+    # Default: auto mode, the Start URL input is hidden, no service ->
+    # no recipe state yet.
+    assert mode.value == "auto"
+    await user.should_not_see(marker="task-start-url")
+    assert recipe.text == "Recipe (shared): —"
+
+    service.value = "svc-e"
+    assert recipe.text == "Recipe (shared): recipe-pw__svc-e.yaml (missing)"
+
+    mode.value = "manual"
+    await user.should_see(marker="task-start-url")
+    (start_url,) = user.find(marker="task-start-url").elements
+    assert start_url.value == ""
+    assert recipe.text == (
+        "Recipe (shared): recipe-pw__svc-e.yaml "
+        "(not required for manual mode)")
+
+    mode.value = "auto"
+    await user.should_not_see(marker="task-start-url")
+    assert recipe.text == "Recipe (shared): recipe-pw__svc-e.yaml (missing)"
+
+
+async def test_add_task_dialog_manual_persists_mode_start_url_and_skips_the_recipe_warning(
+        user, testdb, tmp_path, monkeypatch):
+    """Create dialog (5b): saving a manual task persists ``mode`` +
+    ``start_url`` and suppresses the missing-recipe warning; an auto
+    task for a recipe-less service still warns (the warning stays
+    auto-only)."""
+    _seed(testdb, tmp_path)
+    await _login(user, testdb)
+    await user.open("/")
+
+    monkeypatch.setattr(TaskScheduler, "sync_task", lambda self, task_id: None)
+
+    user.find(marker="add-task").click()
+    _latest(user, "task-service").value = "svc-e"
+    _latest(user, "task-user").value = "user1"
+    _latest(user, "task-mode").value = "manual"
+    _latest(user, "task-start-url").value = "https://portal.example/start"
+    user.find(marker="task-save").click()
+
+    task = testdb.get_task_by_service_user("svc-e", "user1")
+    assert task is not None
+    assert task["mode"] == "manual"
+    assert task["start_url"] == "https://portal.example/start"
+    assert user.notify.contains("Task svc-e / user1 created")
+    # Manual mode needs no recipe: the missing-recipe warning is auto-only.
+    assert not user.notify.contains("is missing")
+
+    # A closed dialog stays in the page layout (hidden, not deleted), so
+    # the auto attempt opens on a fresh page load.
+    await user.open("/")
+    user.find(marker="add-task").click()
+    _latest(user, "task-service").value = "svc-f"
+    _latest(user, "task-user").value = "user1"
+    user.find(marker="task-save").click()
+
+    task = testdb.get_task_by_service_user("svc-f", "user1")
+    assert task is not None
+    assert task["mode"] == "auto"
+    assert task["start_url"] is None
+    assert user.notify.contains("Task svc-f / user1 created")
+    assert user.notify.contains("recipe-pw__svc-f.yaml is missing")
+
+
+async def test_edit_dialog_pre_fills_mode_and_start_url_and_persists_the_change(
+        user, testdb, tmp_path):
+    """Edit dialog (5b): a manual task's mode + start URL are pre-filled
+    (the Start URL input visible in manual mode); switching to auto and
+    clearing the URL persists via ``update_task`` (start_url -> NULL)."""
+    _seed(testdb, tmp_path)
+    manual = testdb.create_task(
+        "svc-e", "user1", enabled=True, cron="0 0 1 * *",
+        mode="manual", start_url="https://portal.example/start")
+    await _login(user, testdb)
+    await user.open("/")
+
+    user.find(kind=ui.table).trigger(
+        "rowaction",
+        {"action": "edit", "id": manual, "task": "svc-e / user1"})
+    await user.should_see("Edit task: svc-e / user1")
+
+    mode = _latest(user, "task-mode")
+    start_url = _latest(user, "task-start-url")
+    (recipe,) = user.find(marker="task-recipe").elements
+    assert mode.value == "manual"
+    assert start_url.value == "https://portal.example/start"
+    assert start_url.visible is True
+    assert recipe.text == (
+        "Recipe (shared): recipe-pw__svc-e.yaml "
+        "(not required for manual mode)")
+
+    mode.value = "auto"
+    start_url.value = ""
+    user.find(marker="task-save").click()
+
+    task = testdb.get_task(manual)
+    assert task["mode"] == "auto"
+    assert task["start_url"] is None
+    assert user.notify.contains("Task svc-e / user1 updated")
+
+
+async def test_edit_dialog_switches_an_auto_task_to_manual_with_a_start_url(
+        user, testdb, tmp_path):
+    """Edit dialog (5b): the inverse direction — an auto task (Start URL
+    hidden, empty) switched to manual reveals the input; saving persists
+    ``mode`` + ``start_url`` via ``update_task``."""
+    _seed(testdb, tmp_path)
+    auto = testdb.create_task("svc-f", "user1", enabled=True,
+                              cron="0 0 1 * *")
+    await _login(user, testdb)
+    await user.open("/")
+
+    user.find(kind=ui.table).trigger(
+        "rowaction",
+        {"action": "edit", "id": auto, "task": "svc-f / user1"})
+    await user.should_see("Edit task: svc-f / user1")
+
+    mode = _latest(user, "task-mode")
+    assert mode.value == "auto"
+    await user.should_not_see(marker="task-start-url")
+
+    mode.value = "manual"
+    await user.should_see(marker="task-start-url")
+    (start_url,) = user.find(marker="task-start-url").elements
+    assert start_url.value == ""
+    start_url.value = "https://portal.example/other"
+    user.find(marker="task-save").click()
+
+    task = testdb.get_task(auto)
+    assert task["mode"] == "manual"
+    assert task["start_url"] == "https://portal.example/other"
+    assert user.notify.contains("Task svc-f / user1 updated")
+
+
+async def test_manual_rows_carry_the_badge_flag_and_the_session_status_label(
+        user, testdb, tmp_path):
+    """Manual task mode (5c): the row's ``manual`` flag feeds the body
+    slot's teal **Manual** badge, and a waiting manual run's
+    ``status_label`` reads **Session** (the status badge's text - a
+    live session, not a stuck pause) while an auto waiting row stays
+    ``waiting`` and an idle manual row keeps its bare status label;
+    the rows keep their service/user position (the standing
+    constraint)."""
+    _seed(testdb, tmp_path)
+    manual_waiting = testdb.create_task(
+        "svc-a", "user3", enabled=False, mode="manual")
+    testdb.update_run(testdb.create_run(manual_waiting),
+                      pause_reason="manual")
+    testdb.set_task_status(manual_waiting, "waiting")
+    testdb.create_task("svc-b", "user2", enabled=True,
+                       cron="0 0 1 * *", mode="manual")
+    await _login(user, testdb)
+    await user.open("/")
+
+    rows = _table_rows(user)
+    # The waiting manual row keeps its service/user position: it does
+    # not jump to the top of the table.
+    assert [r["task"] for r in rows] == [
+        "svc-a / user1", "svc-a / user2", "svc-a / user3", "svc-b / user1",
+        "svc-b / user2"]
+    by_task = {r["task"]: r for r in rows}
+    # The waiting manual run: the flag is set and the status label
+    # reads Session.
+    mrow = by_task["svc-a / user3"]
+    assert mrow["status"] == "waiting"
+    assert mrow["status_label"] == "Session"
+    assert mrow["manual"] is True
+    # The auto waiting seed row stays "waiting" (the label change is
+    # manual-only).
+    arow = by_task["svc-a / user2"]
+    assert arow["status"] == "waiting"
+    assert arow["status_label"] == "waiting"
+    assert arow["manual"] is False
+    # An idle manual row carries the flag but keeps its bare status
+    # label (Session is the waiting state's label, not the mode's).
+    irow = by_task["svc-b / user2"]
+    assert irow["manual"] is True
+    assert irow["status"] == "idle"
+    assert irow["status_label"] == "idle"
+    # The auto rows never carry the flag.
+    assert by_task["svc-a / user1"]["manual"] is False
+    assert by_task["svc-b / user1"]["manual"] is False
 
 
 if __name__ == "__main__":

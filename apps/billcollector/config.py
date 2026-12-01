@@ -67,6 +67,10 @@ if not os.environ.get("PLAYWRIGHT_BROWSERS_PATH"):
 # Values are strings to match the TEXT Settings table; parse at the call site.
 DEFAULT_SETTINGS = {
     "pause_deadline_seconds": "1800",    # 30 min hold before a pause aborts
+    # A manual session hold is a working session, not a stuck run: the
+    # operator is expected to log in and download in the browser, so the
+    # default hold is an hour.
+    "manual_session_deadline_seconds": "3600",
     "max_concurrency": "1",              # global runner semaphore
     "display_start": "99",               # first Xvfb display (:99)
     "display_count": "16",               # how many displays to scan when allocating
@@ -76,7 +80,10 @@ DEFAULT_SETTINGS = {
     "ntfy_topic": "",
     "download_dir": str(DOWNLOAD_DIR),
     "download_recovery_timeout_seconds": "300",
-    "vnc_password": "",                  # empty: noVNC is localhost-only, no auth
+    # Empty: no RFB auth. The supported noVNC path is the UI session; this is
+    # the optional second layer only for non-standard deployments that publish
+    # the websockify ports.
+    "vnc_password": "",
 }
 
 
@@ -136,6 +143,20 @@ def chromium_args() -> list[str]:
     if any("--" + arg.split("=", 1)[0].lstrip("-") in forbidden for arg in args):
         raise ValueError("BC_CHROMIUM_ARGS must not disable Chromium sandbox isolation")
     return args
+
+
+def browser_channel() -> str | None:
+    """Playwright browser channel (e.g. ``chrome``) from ``BC_BROWSER_CHANNEL``.
+
+    Opt-in: when unset, Playwright uses its bundled Chromium build (stock
+    behavior). Set it to ``chrome`` (or another Playwright channel) to launch
+    the locally installed browser binary instead — e.g.
+    ``google-chrome-stable`` on a WSL2 host — for portals whose bot challenge
+    flags the bundled Chromium build but passes Google Chrome. The channel
+    binary must be installed on the machine running the browser; an unknown
+    value fails at browser launch with Playwright's channel error."""
+    channel = str(os.environ.get("BC_BROWSER_CHANNEL") or "").strip()
+    return channel or None
 
 
 def recipe_filename_for(service: str) -> str:

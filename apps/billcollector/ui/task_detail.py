@@ -3,21 +3,28 @@
 
 The operator's per-task page (``/tasks/<task_id>``; replaces the D2
 placeholder): the header (service/user, status, enabled/cron, recipe
-file), the run actions (**Run now** / **Stop** / **Reset profile** with
-a confirmation dialog, locked decision 8 / D3.4, **Recipe** -> the D5
-page), the pause section while a run is ``waiting`` (D4.1c; M3 S1.1
-adds the **Open session** link to the intervention page), the run
-history with per-run step rows and screenshot thumbnails (D4.1b), the
-task's downloads (D4.3), and the live log of the selected run (D4.1c,
-the shared D2.3 log pane).
+file), the icon run actions - the morphing **Run/Pause/Resume** button
+(play_arrow idle, pause while running, play_arrow while waiting - the
+paused run is resumed from the button via its control socket; a hover
+tooltip carries the action text), **Stop** (enabled while the run is
+running or paused), **Reset profile** with a confirmation dialog
+(locked decision 8 / D3.4), **Clear login block**, and the **Recipe**
+link -> the D5 page - the pause section while a run is ``waiting``
+(D4.1c; M3 S1.1 adds the **Open session** link to the intervention
+page), the run history with a per-run **View run** link (the session
+page's live or ended view), per-run step rows and screenshot
+thumbnails (D4.1b), the task's downloads (D4.3), and the live log of
+the selected run (D4.1c, the shared D2.3 log pane).
 
-All run actions go through ``orchestrator.start_run`` / ``stop_run``
-(the same callbacks the scheduler uses); **Reset profile** goes through
-``db.reset_profile`` (rejected unless the task is idle). ``ui.timer``
-polls the DB (~2 s) and updates the status badge, the action button
-states, the pause section, and the history/downloads sections.
+All run actions go through ``orchestrator.start_run`` / ``stop_run`` /
+``pause_run`` (the same callbacks the scheduler uses); **Reset
+profile** goes through ``db.reset_profile`` (rejected unless the task
+is idle). ``ui.timer`` polls the DB (~2 s) and updates the status
+badge, the action button states (icon, tooltip, enabled), the pause
+section, and the history/downloads sections.
 """
 
+import asyncio
 import json
 from datetime import datetime
 from pathlib import Path
@@ -26,6 +33,7 @@ from fastapi import Request
 from nicegui import ui
 
 from .. import config
+from ..control import ControlError
 from ..db import Database
 from ..orchestrator import Orchestrator
 from .auth import require_auth
@@ -33,10 +41,11 @@ from .downloads import BODY as DOWNLOAD_BODY
 from .downloads import COLUMNS as DOWNLOAD_COLUMNS
 from .downloads import build_download_rows
 from .downloads import open_download_retry
-from .format import deadline_text
+from .format import deadline_text, table_column
 from .layout import build_layout
 from .logpane import LogPane
 from .runfiles import runfile_url
+from .session import control_sock_alive, send_action
 
 # The badge colors of the task statuses (the dashboard's own mapping,
 # rendered through its body slot).
@@ -113,18 +122,22 @@ def _pause_screenshot_url(run) -> str | None:
     return runfile_url(path)
 
 
+# The columns follow the shared table convention (``format.table_column``;
+# see the note in format.py): numeric cells (Step) right-aligned mono, the
+# technical Action cell mono.
 STEP_COLUMNS = [
-    {"name": "step", "label": "Step", "field": "step"},
-    {"name": "action", "label": "Action", "field": "action"},
-    {"name": "error", "label": "Error", "field": "error"},
-    {"name": "screenshot", "label": "Screenshot", "field": "screenshot"},
+    table_column("step", "Step", align="right", mono=True),
+    table_column("action", "Action", mono=True),
+    table_column("error", "Error"),
+    table_column("screenshot", "Screenshot"),
 ]
 
 # The screenshot cell is an image thumbnail (a plain string cell cannot
 # carry one): the slot renders ``props.row.screenshot`` as a ``q-img`` and
 # the click dispatches a bubbling ``stepshot`` CustomEvent (the same
 # pattern as the dashboard's ``rowaction``) that opens the full image in
-# a dialog.
+# a dialog. The default cell span carries the mono flag of the table
+# convention.
 STEP_BODY = """
 <q-tr :props="props">
   <q-td v-for="col in props.cols" :key="col.name">
@@ -132,7 +145,7 @@ STEP_BODY = """
            :src="props.row.screenshot"
            style="height: 4rem; cursor: pointer;"
            @click="$event.currentTarget.dispatchEvent(new CustomEvent('stepshot', {detail: {url: props.row.screenshot}, bubbles: true}))"/>
-    <span v-else>{{ props.row[col.name] }}</span>
+    <span v-else :class="col.mono ? 'font-mono' : ''">{{ props.row[col.name] }}</span>
   </q-td>
 </q-tr>
 """
@@ -146,10 +159,10 @@ def register_task_detail(db: Database, orchestrator: Orchestrator) -> None:
         redirect = require_auth(request)
         if redirect is not None:
             return redirect
-        build_layout()
+        build_layout(active="Tasks")
         task = db.get_task(task_id)
         if task is None:
-            ui.label(f"Unknown task id: {task_id} (404)").classes("text-red-600")
+            ui.label(f"Unknown task id: {task_id} (404)").classes("text-rose-400")
             return
 
         # ---- Header -----------------------------------------------------
@@ -159,6 +172,8 @@ def register_task_detail(db: Database, orchestrator: Orchestrator) -> None:
             status_badge = ui.badge(
                 task["status"],
                 color=STATUS_COLORS.get(task["status"], "grey")).mark("detail-status")
+            if task["mode"] == "manual":
+                ui.badge("Manual", color="teal").mark("detail-manual")
             ui.label(f"Enabled: {'yes' if task['enabled'] else 'no'} · "
                      f"Cron: {task['cron'] or '—'}").mark("detail-schedule")
         recipe_path = task["recipe_file"] or str(
@@ -169,20 +184,63 @@ def register_task_detail(db: Database, orchestrator: Orchestrator) -> None:
                  ).mark("detail-recipe-label")
 
         # ---- Actions ----------------------------------------------------
+        # Icon action buttons (hover tooltips carry the action text): the
+        # morphing Run/Pause button (play_arrow idle, pause while running -
+        # updated in the ~2 s refresh) starts or pauses the run; Stop and
+        # Reset profile and Clear login block are the D3/D3.4 actions.
         with ui.row().classes("items-center gap-2"):
-            run_btn = ui.button("Run now").mark("detail-run").props("color=primary")
-            stop_btn = ui.button("Stop").mark("detail-stop").props("color=negative")
-            reset_btn = ui.button("Reset profile").mark("detail-reset")
-            clear_login_btn = ui.button("Clear login block").mark("detail-login-clear")
-            ui.link("Recipe", f"/recipes/{task['service']}").mark("detail-recipe")
+            run_btn = ui.button(icon="play_arrow").mark("detail-run").props("color=primary")
+            with run_btn:
+                run_btn_tooltip = ui.tooltip("Run now")
+            stop_btn = ui.button(icon="stop").mark("detail-stop").props("color=negative")
+            with stop_btn:
+                ui.tooltip("Stop run")
+            reset_btn = ui.button(icon="restart_alt").mark("detail-reset")
+            with reset_btn:
+                ui.tooltip("Reset profile")
+            clear_login_btn = ui.button(icon="lock_open").mark("detail-login-clear")
+            with clear_login_btn:
+                ui.tooltip("Clear login block")
+            with ui.link("Recipe", f"/recipes/{task['service']}").mark("detail-recipe"):
+                ui.icon("description").classes("text-lg")
 
         recovery_input = ui.input(
             "Start date for this run (optional, YYYY-MM-DD)"
         ).mark("detail-date-from")
 
         async def on_run_now(_e) -> None:
-            """Row Run now: a manual one-off (works for disabled tasks,
-            the schedule is untouched), disabled while the task is active."""
+            """The morphing Run/Pause/Resume button: the click re-reads
+            the task status (the icon state can be a poll behind, so a
+            stale icon can never dispatch the wrong action) - running
+            sends the manual-pause signal (pause at the next step
+            boundary), waiting sends the paused run's control socket the
+            protocol ``resume`` (the session page's own path), idle
+            starts a manual one-off (works for disabled tasks, the
+            schedule is untouched)."""
+            task = db.get_task(task_id)
+            if task is None:
+                return
+            if task["status"] == "waiting":
+                run = next((r for r in db.list_active_runs()
+                            if r["task_id"] == task_id and r["pause_reason"]),
+                           None)
+                if run is None or not control_sock_alive(run):
+                    ui.notify("No active pause to resume", type="warning")
+                else:
+                    try:
+                        await asyncio.to_thread(
+                            send_action, run["control_sock"], "resume")
+                    except ControlError:
+                        ui.notify("The run ended while resuming",
+                                  type="warning")
+                refresh()
+                return
+            if task["status"] == "running":
+                paused = orchestrator.pause_run(task_id)
+                if not paused:
+                    ui.notify("No live runner to pause", type="warning")
+                refresh()
+                return
             override = recovery_input.value
             try:
                 started = (await orchestrator.start_run(task_id, date_from=override)
@@ -256,13 +314,20 @@ def register_task_detail(db: Database, orchestrator: Orchestrator) -> None:
         pause_sig = {"sig": None}
         pause_state = {"deadline": None}
 
-        def render_pause() -> None:
-            """While the task's run is ``waiting``: the pause prompt,
-            reason, deadline countdown (updated every poll), and the
-            last pause screenshot (from ``Run.pause_context``)."""
-            runs = [r for r in db.list_active_runs()
-                    if r["task_id"] == task_id and r["pause_reason"]]
-            run = runs[-1] if runs else None
+        def render_pause(status: str) -> None:
+            """While the task is ``waiting`` (an open pause): the pause
+            prompt, reason, deadline countdown (updated every poll), and
+            the last pause screenshot (from ``Run.pause_context``). The
+            task status is the live signal - the Run's pause columns
+            survive the resume (the ended view still shows the last
+            pause context), so they alone would keep this section on
+            screen while the resumed run executes."""
+            if status != "waiting":
+                run = None
+            else:
+                runs = [r for r in db.list_active_runs()
+                        if r["task_id"] == task_id and r["pause_reason"]]
+                run = runs[-1] if runs else None
             sig = run["id"] if run is not None else None
             if sig != pause_sig["sig"]:
                 pause_sig["sig"] = sig
@@ -273,7 +338,11 @@ def register_task_detail(db: Database, orchestrator: Orchestrator) -> None:
                         with ui.card().classes(
                                 "w-full bg-orange-50").mark("detail-pause"):
                             with ui.row().classes("items-center gap-2"):
-                                ui.label("Paused").classes(
+                                # A manual hold is a live session, not a
+                                # stuck pause (manual task mode).
+                                ui.label("Session"
+                                         if run["pause_reason"] == "manual"
+                                         else "Paused").classes(
                                     "text-orange-900 text-h6")
                                 # The intervention page (M3 decision 2):
                                 # the operator acts from the session view,
@@ -297,7 +366,8 @@ def register_task_detail(db: Database, orchestrator: Orchestrator) -> None:
                 pause_state["deadline"].set_text(
                     deadline_text(run["pause_deadline_at"]))
 
-        render_pause()
+        first_task = db.get_task(task_id)
+        render_pause(first_task["status"] if first_task else "idle")
 
         # ---- Run history -------------------------------------------------
         ui.label("Run history").classes("text-h6")
@@ -327,9 +397,17 @@ def register_task_detail(db: Database, orchestrator: Orchestrator) -> None:
                     if run["collection_outcome"]:
                         label += f" · {run['collection_outcome']}"
                     with ui.expansion(label).classes("w-full"):
+                        # Run-review reachability: the session page's live
+                        # view while the run is open, its ended view after
+                        # it finishes (a navigation link, R5).
+                        with ui.row().classes("w-full justify-end"):
+                            with ui.link("View run",
+                                         f"/runs/{run['id']}"
+                                         ).mark(f"detail-view-run-{run['id']}"):
+                                ui.icon("open_in_browser").classes("text-lg")
                         if run["notes"]:
                             ui.label(f"Notes: {_tail(run['notes'], NOTES_TAIL)}"
-                                     ).classes("text-grey-6").mark("detail-notes")
+                                     ).classes("text-slate-400").mark("detail-notes")
                         steps = _step_rows(db, run["id"])
                         if steps:
                             table = ui.table(columns=STEP_COLUMNS,
@@ -354,7 +432,7 @@ def register_task_detail(db: Database, orchestrator: Orchestrator) -> None:
                                      js_handler="(event) => emit(event.detail)")
                         else:
                             ui.label("No step rows recorded.").classes(
-                                "text-grey-6")
+                                "text-slate-400")
 
         render_history()
 
@@ -438,9 +516,10 @@ def register_task_detail(db: Database, orchestrator: Orchestrator) -> None:
         # ---- Refresh ----------------------------------------------------
         def refresh() -> None:
             """DB poll (~2 s): the status badge and the action button
-            states (Run now disabled while active, Stop enabled only
-            while running, Reset profile only while idle), plus the
-            history rebuild when the run set changed."""
+            states (the morphing Run/Pause/Resume icon, tooltip and
+            enabled state self-heal here; Stop enabled while running or
+            waiting, Reset profile only while idle), plus the history
+            rebuild when the run set changed."""
             task = db.get_task(task_id)
             if task is None:
                 return
@@ -454,11 +533,26 @@ def register_task_detail(db: Database, orchestrator: Orchestrator) -> None:
             login_status.set_text(
                 f"Login: {login_state} · "
                 f"Unproven attempts: {task['login_failures']}/{task['login_failure_limit']}")
-            run_btn.set_enabled(status not in ("running", "waiting") and not blocked)
+            run_btn.icon = "pause" if status == "running" else "play_arrow"
+            if status == "running":
+                run_btn_tooltip.set_text("Pause at next step boundary")
+            elif status == "waiting":
+                run_btn_tooltip.set_text("Resume run")
+            elif blocked:
+                run_btn_tooltip.set_text("Run now (login blocked)")
+            else:
+                run_btn_tooltip.set_text("Run now")
+            # Enabled while running (the morphed Pause sends the
+            # manual-pause signal) and while waiting (the morphed Resume
+            # resumes the paused run via its control socket); disabled
+            # only while login-blocked.
+            run_btn.set_enabled(not blocked)
             clear_login_btn.set_enabled(status == "idle" and bool(task["login_locked"]))
-            stop_btn.set_enabled(status == "running")
+            # Stop reaches the live runner while the run is running or
+            # paused (waiting).
+            stop_btn.set_enabled(status in ("running", "waiting"))
             reset_btn.set_enabled(status == "idle")
-            render_pause()
+            render_pause(status)
             render_history()
             render_downloads()
             refresh_log()

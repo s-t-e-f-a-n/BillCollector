@@ -6,9 +6,12 @@ runner allocates a display number from the configured range
 (``display_start`` .. ``display_start + display_count - 1``), claims it
 with an atomic lockfile under ``data/displays/``, and owns the child
 process stack (Xvfb + x11vnc + websockify) that gives the run its virtual
-screen and the noVNC fallback channel. The display is released when the
-run finishes; a lock left behind by a crashed run is freed by the
-orchestrator's startup cleanup (C7.4).
+screen and the noVNC channel. The websockify child binds loopback
+(C6: the daemon's UI serves the noVNC live view at ``/vnc/<port>/`` on
+the UI port under the UI session and tunnels this port - no noVNC port
+is published). The display is released when the run finishes; a lock
+left behind by a crashed run is freed by the orchestrator's startup
+cleanup (C7.4).
 
 The runner allocates the display (not the orchestrator) so that the
 standalone ``python -m billcollector run <task_id>`` works without the
@@ -22,6 +25,7 @@ runner even when the runner cannot clean up itself.
 import logging
 import os
 import shutil
+import socket
 import subprocess
 import time
 from pathlib import Path
@@ -32,9 +36,11 @@ logger = logging.getLogger("billcollector.display")
 
 WEBSOCKIFY_BASE_PORT = 6080  # websockify port = 6080 + (display - display_start)
 VNC_BASE_PORT = 5900         # x11vnc RFB port = 5900 + display
+CDP_BASE_PORT = 9222         # manual-session Chrome debug port = 9222 + (display - display_start)
 XVFB_DEFAULT_SCREEN = "1280x1024x24"
 NOVNC_WEB_DIR = Path("/usr/share/novnc")  # apt novnc web client (vnc.html)
 X_SOCKET_DIR = Path("/tmp/.X11-unix")
+X_TCP_PORT_BASE = 6000  # Xvfb TCP listener port = 6000 + display
 XVFB_READY_TIMEOUT = 10.0
 _STOP_TIMEOUT = 5.0
 
@@ -46,6 +52,16 @@ class DisplayError(Exception):
 def websockify_port_for(display, display_start):
     """Websockify (noVNC) port of a display within the configured range."""
     return WEBSOCKIFY_BASE_PORT + (display - display_start)
+
+
+def cdp_port_for(display, display_start):
+    """Chrome remote-debugging port of a manual session on a display.
+
+    The manual session's plain Chrome runs with ``--remote-debugging-port``
+    (loopback-only, the Chrome default) so the user can attach trace
+    capture mid-session; the port stays in the allocated display's port
+    family so concurrent sessions never collide."""
+    return CDP_BASE_PORT + (display - display_start)
 
 
 def lock_path_for(display, display_dir=None):
@@ -194,16 +210,64 @@ def _spawn(binary, *args, env=None):
         raise DisplayError(f"could not start {binary}: {e}") from e
 
 
+def _tcp_port_open(port):
+    """True when a TCP listener accepts a connection on 127.0.0.1:port."""
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.settimeout(0.2)
+    try:
+        return sock.connect_ex(("127.0.0.1", port)) == 0
+    finally:
+        sock.close()
+
+
+def x_display_ref(display, transport):
+    """The DISPLAY string for a display given the working transport.
+
+    ``"unix"`` -> ``":N"`` (the socket under /tmp/.X11-unix), ``"tcp"`` ->
+    ``"127.0.0.1:N"`` (the Xvfb loopback TCP listener, the WSL2/WSLg
+    fallback when the X socket dir is not writable or lacks the 1777
+    sticky bit and Xvfb cannot bind the unix socket)."""
+    if transport == "unix":
+        return f":{display}"
+    return f"127.0.0.1:{display}"
+
+
+def _detect_transport(display):
+    """The live transport of a running display: the unix socket when it
+    exists, else the loopback TCP listener (the WSL2/WSLg fallback)."""
+    if (X_SOCKET_DIR / f"X{display}").exists():
+        return "unix"
+    return "tcp"
+
+
+def x_display_ref_for(display):
+    """The DISPLAY string for a running display, detected from its live
+    transport (unix socket when present, else the loopback TCP listener)."""
+    return x_display_ref(display, _detect_transport(display))
+
+
 def _wait_for_x_display(display, timeout=XVFB_READY_TIMEOUT):
-    """Wait for the X server socket of a display (Xvfb startup)."""
+    """Wait for Xvfb to accept connections and report the working transport.
+
+    Prefers the unix socket (the normal case, e.g. the NAS) and falls back
+    to the loopback TCP listener when the socket never appears (WSL2/WSLg,
+    where /tmp/.X11-unix is not writable or lacks the 1777 sticky bit and
+    Xvfb cannot bind the unix socket). Returns ``"unix"`` or ``"tcp"``."""
     socket_path = X_SOCKET_DIR / f"X{display}"
+    tcp_port = X_TCP_PORT_BASE + display
     deadline = time.monotonic() + timeout
+    tcp_up = False
     while time.monotonic() < deadline:
         if socket_path.exists():
-            return
+            return "unix"
+        if not tcp_up and _tcp_port_open(tcp_port):
+            tcp_up = True
         time.sleep(0.05)
+    if tcp_up:
+        return "tcp"
     raise DisplayError(
-        f"Xvfb :{display} did not create {socket_path} within {int(timeout)}s")
+        f"Xvfb :{display} did not create {socket_path} (or open TCP "
+        f"{tcp_port}) within {int(timeout)}s")
 
 
 def start_display_stack(display, rfb_auth_file=None, websockify_port=None,
@@ -211,11 +275,18 @@ def start_display_stack(display, rfb_auth_file=None, websockify_port=None,
     """Spawn the per-run display stack for one display:
 
     - ``Xvfb :N`` (the virtual screen, default 1280x1024x24),
-    - ``x11vnc -display :N -rfbport 5900+N -localhost`` - password auth
-      only when an rfb auth file is given (default: localhost-only, no
-      auth; the setting is empty by default),
-    - ``websockify <port> 127.0.0.1:5900+N`` - the noVNC channel, serving
-      the noVNC web client when the apt ``novnc`` package is present.
+    - ``x11vnc -display :N -rfbport 5900+N -localhost -forever`` -
+      password auth only when an rfb auth file is given (default:
+      localhost-only, no auth; the setting is empty by default).
+      ``-forever`` keeps the VNC server listening after the noVNC viewer
+      disconnects (plain x11vnc exits with the last viewer, which broke
+      the second NoVNC connect of a run: websockify then failed to dial
+      the RFB port with ECONNREFUSED),
+    - ``websockify 127.0.0.1:<port> 127.0.0.1:5900+N`` - the noVNC
+      channel, loopback-bound (C6: the daemon's UI serves the noVNC
+      live view at ``/vnc/<port>/`` on the UI port under the UI session
+      and tunnels this port; no noVNC port is published), serving the
+      noVNC web client when the apt ``novnc`` package is present.
 
     ``binaries`` may override the binary per role ({"Xvfb", "x11vnc",
     "websockify"}) for tests. Returns the list of child Popen objects
@@ -233,23 +304,34 @@ def start_display_stack(display, rfb_auth_file=None, websockify_port=None,
     env = _stack_env()
     children = []
     try:
+        # -listen tcp keeps a loopback TCP listener (6000+display) up even
+        # when the unix socket cannot be bound (WSL2/WSLg, where the X
+        # socket dir lacks the 1777 sticky bit); the normal unix transport
+        # is still preferred and used when it comes up.
         xvfb = _spawn(bins["Xvfb"], f":{display}", "-screen", "0",
-                      XVFB_DEFAULT_SCREEN, env=env)
+                      XVFB_DEFAULT_SCREEN, "-listen", "tcp", env=env)
         children.append(xvfb)
         if xvfb.poll() is not None:
             raise DisplayError(
                 f"Xvfb :{display} exited immediately (rc={xvfb.returncode})")
-        _wait_for_x_display(display)
+        transport = _wait_for_x_display(display)
+        display_ref = x_display_ref(display, transport)
 
-        vnc_args = ["-display", f":{display}", "-rfbport",
-                    VNC_BASE_PORT + display, "-localhost"]
+        vnc_args = ["-display", display_ref, "-rfbport",
+                    VNC_BASE_PORT + display, "-localhost", "-forever"]
+        if transport == "tcp":
+            # Over a TCP X connection the MIT-SHM (shared memory) extension
+            # cannot attach (BadAccess on X_ShmAttach) and x11vnc exits;
+            # disable it so the VNC server polls via XGetImage instead.
+            vnc_args.append("-noshm")
         if rfb_auth_file is not None:
             vnc_args += ["-rfbauth", str(rfb_auth_file)]
         else:
             vnc_args += ["-nopw"]
         children.append(_spawn(bins["x11vnc"], *vnc_args, env=env))
 
-        ws_args = [websockify_port, f"127.0.0.1:{VNC_BASE_PORT + display}"]
+        ws_args = [f"127.0.0.1:{websockify_port}",
+                   f"127.0.0.1:{VNC_BASE_PORT + display}"]
         if NOVNC_WEB_DIR.is_dir():
             ws_args = ["--web", str(NOVNC_WEB_DIR), *ws_args]
         children.append(_spawn(bins["websockify"], *ws_args, env=env))

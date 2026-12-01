@@ -26,6 +26,9 @@ wired in here. M2 D4: ``config.RUN_DIR`` is exposed as the ``runfiles``
    page (``/settings``, the Settings-table fields of locked decision 12)
    is registered. M3 S1.1: the session page (``/runs/<run_id>``, the ntfy
    deep-link target; M3 decision 2) replaces the M2 dashboard redirect.
+   C6: the noVNC live-view proxy (``/vnc/<port>/`` on the UI port, the
+   UI session gate - no noVNC ports are published) is registered from
+   ``vncproxy``.
 """
 
 import logging
@@ -38,16 +41,19 @@ from nicegui import ui
 from ..db import Database
 from ..orchestrator import Orchestrator
 from ..scheduler import TaskScheduler
+from ..vncproxy import register_vnc_proxy
 from .auth import register_auth
 from .dashboard import register_dashboard
 from .downloads import register_downloads
 from .login import register_login_page
 from .onboarding import register_onboarding
+from .recipe_list import register_recipe_index
 from .recipes import register_recipe_editor
 from .runfiles import register_runfiles
 from .session import register_session
 from .settings import register_settings
 from .task_detail import register_task_detail
+from .task_list import register_task_index
 
 logger = logging.getLogger("billcollector.ui.app")
 
@@ -167,12 +173,15 @@ def build_app(db: Database, orchestrator: Orchestrator,
     register_login_page(db)
     register_onboarding(db, scheduler)
     register_dashboard(db, orchestrator, scheduler)
+    register_task_index(db, scheduler)
     register_task_detail(db, orchestrator)
     register_session(db)
+    register_recipe_index(db)
     register_recipe_editor(db, orchestrator)
     register_downloads(db, orchestrator)
     register_settings(db)
     register_runfiles(nicegui_app)
+    register_vnc_proxy(nicegui_app, db)
 
 
 def start(host: str, port: int) -> None:

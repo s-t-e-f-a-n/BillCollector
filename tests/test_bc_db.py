@@ -5,6 +5,7 @@ import configparser
 import sqlite3
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 
@@ -253,6 +254,115 @@ class DeliveryAttemptsColumnTests(unittest.TestCase):
             db2.close()
 
 
+class TaskModeColumnTests(unittest.TestCase):
+    """Manual-task-mode: the additive mode + start_url Task migration."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.db = bcd.Database(path=self.root / "test.db")
+
+    def tearDown(self):
+        self.db.close()
+        self.tmp.cleanup()
+
+    def task_columns(self, conn):
+        return {r["name"] for r in
+                conn.execute("PRAGMA table_info(Task)").fetchall()}
+
+    def test_fresh_db_has_the_mode_columns(self):
+        cols = self.task_columns(self.db.conn)
+        self.assertIn("mode", cols)
+        self.assertIn("start_url", cols)
+
+    def test_migration_adds_the_columns_to_a_pre_existing_db(self):
+        # A DB file created with the pre-manual-mode Task schema.
+        legacy = self.root / "legacy.db"
+        conn = sqlite3.connect(legacy)
+        conn.execute(
+            """CREATE TABLE Task (
+                   id INTEGER PRIMARY KEY AUTOINCREMENT,
+                   service TEXT NOT NULL, user TEXT NOT NULL,
+                   recipe_file TEXT, enabled INTEGER NOT NULL DEFAULT 0,
+                   cron TEXT, last_run TEXT, next_run TEXT,
+                   status TEXT NOT NULL DEFAULT 'idle', profile_dir TEXT,
+                   profile_reset_at TEXT,
+                   date_window_days INTEGER NOT NULL DEFAULT 90,
+                   login_failures INTEGER NOT NULL DEFAULT 0,
+                   login_failure_limit INTEGER NOT NULL DEFAULT 2,
+                   login_locked INTEGER NOT NULL DEFAULT 0,
+                   login_cycle_active INTEGER NOT NULL DEFAULT 0,
+                   login_pending_run_id INTEGER,
+                   created_at TEXT, updated_at TEXT)""")
+        conn.execute("INSERT INTO Task (service, user) VALUES ('svc', 'u1')")
+        conn.commit()
+        conn.close()
+
+        db2 = bcd.Database(path=legacy)
+        try:
+            cols = self.task_columns(db2.conn)
+            self.assertIn("mode", cols)
+            self.assertIn("start_url", cols)
+            # The migration is additive: the pre-existing row keeps its data
+            # and inherits the 'auto' mode default with no start URL.
+            row = db2.get_task(1)
+            self.assertEqual(row["service"], "svc")
+            self.assertEqual(row["mode"], "auto")
+            self.assertIsNone(row["start_url"])
+        finally:
+            db2.close()
+
+    def test_migration_is_idempotent(self):
+        bcd.Database(path=self.root / "again.db")
+        db2 = bcd.Database(path=self.root / "again.db")
+        try:
+            cols = [r["name"] for r in
+                    db2.conn.execute("PRAGMA table_info(Task)").fetchall()]
+            self.assertEqual(cols.count("mode"), 1)
+            self.assertEqual(cols.count("start_url"), 1)
+        finally:
+            db2.close()
+
+    def test_create_task_defaults_to_auto_with_no_start_url(self):
+        tid = self.db.create_task("svc", "u1")
+        row = self.db.get_task(tid)
+        self.assertEqual(row["mode"], "auto")
+        self.assertIsNone(row["start_url"])
+
+    def test_create_task_roundtrips_manual_mode_and_start_url(self):
+        tid = self.db.create_task(
+            "svc", "u2", mode="manual", start_url="https://portal.example")
+        row = self.db.get_task(tid)
+        self.assertEqual(row["mode"], "manual")
+        self.assertEqual(row["start_url"], "https://portal.example")
+        # Mode is normalized: case- and whitespace-insensitive.
+        tid2 = self.db.create_task("svc", "u3", mode="  MANUAL  ")
+        self.assertEqual(self.db.get_task(tid2)["mode"], "manual")
+
+    def test_create_task_rejects_an_unknown_mode(self):
+        with self.assertRaises(ValueError):
+            self.db.create_task("svc", "u4", mode="semi")
+
+    def test_update_task_roundtrips_mode_and_start_url(self):
+        tid = self.db.create_task("svc", "u5")
+        self.db.update_task(tid, mode="manual",
+                            start_url=" https://portal.example/login ")
+        row = self.db.get_task(tid)
+        self.assertEqual(row["mode"], "manual")
+        self.assertEqual(row["start_url"], "https://portal.example/login")
+        # A blank start_url normalizes to NULL (the session opens a blank tab
+        # and the page shows the hint).
+        self.db.update_task(tid, mode="auto", start_url="   ")
+        row = self.db.get_task(tid)
+        self.assertEqual(row["mode"], "auto")
+        self.assertIsNone(row["start_url"])
+
+    def test_update_task_rejects_an_unknown_mode(self):
+        tid = self.db.create_task("svc", "u6")
+        with self.assertRaises(ValueError):
+            self.db.update_task(tid, mode="manualish")
+
+
 class DatabaseTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -418,6 +528,119 @@ class DatabaseTests(unittest.TestCase):
         # Finalized: no longer active nor waiting, even though pause_reason is set.
         self.assertEqual(self.db.list_waiting_runs(), [])
         self.assertEqual([r["id"] for r in self.db.list_active_runs()], [rid2])
+
+
+class ConcurrentAccessTests(unittest.TestCase):
+    """Regression (C6 noVNC incident): the daemon shares ONE sqlite3
+    connection across threads (event loop, anyio workers, APScheduler).
+    Without the Database lock, concurrent execute/fetch corrupts the
+    statement state and surfaces IndexError / InterfaceError inside
+    get_setting() - which killed the vncproxy port check and left the
+    noVNC tab stuck on "waiting to connect". This test hammers the same
+    connection from several threads and requires zero errors plus intact
+    data afterwards."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.db = bcd.Database(path=self.root / "test.db")
+        self.errors = []
+        self.error_lock = threading.Lock()
+
+    def tearDown(self):
+        self.db.close()
+        self.tmp.cleanup()
+
+    def _record(self, exc):
+        with self.error_lock:
+            self.errors.append(f"{type(exc).__name__}: {exc}")
+
+    def test_hammer_from_multiple_threads_is_error_free(self):
+        iters = 2000
+        stop = threading.Event()
+
+        def settings_worker():
+            for i in range(iters):
+                try:
+                    self.db.set_setting("display_start", str(99 + i % 4))
+                    self.assertEqual(
+                        self.db.get_setting("display_count"), "16")
+                except BaseException as e:
+                    self._record(e)
+                    return
+                if stop.is_set():
+                    return
+
+        def tasks_worker():
+            for i in range(iters):
+                try:
+                    tid = self.db.create_task(
+                        "svc-hammer", f"user-{i}")
+                    self.db.update_task(tid, enabled=True)
+                    self.db.set_task_status(tid, "idle")
+                    self.assertIsNotNone(self.db.get_task(tid))
+                except BaseException as e:
+                    self._record(e)
+                    return
+                if stop.is_set():
+                    return
+
+        def runs_worker():
+            tid = self.db.create_task("svc-runs", "u1")
+            for i in range(iters):
+                try:
+                    rid = self.db.create_run(
+                        tid, display=99 + (i % 16),
+                        novnc_port=6080 + (i % 16))
+                    self.assertTrue(self.db.has_live_novnc_port(6080 + (i % 16)))
+                    self.db.list_active_runs()
+                    self.db.update_run(rid, result="success", ended_at="now")
+                    self.assertFalse(self.db.has_live_novnc_port(6080 + (i % 16)))
+                except BaseException as e:
+                    self._record(e)
+                    return
+                if stop.is_set():
+                    return
+
+        def readers_worker():
+            for i in range(iters):
+                try:
+                    self.db.list_tasks()
+                    self.db.list_runs()
+                    self.db.list_downloads()
+                    self.db.get_setting("ntfy_topic")
+                    self.db.known_source_keys(1)
+                    self.db.list_page_status(1)
+                except BaseException as e:
+                    self._record(e)
+                    return
+                if stop.is_set():
+                    return
+
+        threads = [
+            threading.Thread(target=settings_worker, daemon=True),
+            threading.Thread(target=tasks_worker, daemon=True),
+            threading.Thread(target=runs_worker, daemon=True),
+            threading.Thread(target=readers_worker, daemon=True),
+            threading.Thread(target=settings_worker, daemon=True),
+            threading.Thread(target=readers_worker, daemon=True),
+        ]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=60)
+
+        self.assertEqual(
+            self.errors, [],
+            "concurrent access to the shared connection raised: "
+            + "; ".join(self.errors[:5]))
+        # Data integrity: every hammer task is retrievable and the live-run
+        # bookkeeping survived the interleaving.
+        tasks = self.db.list_tasks()
+        self.assertTrue(any(t["service"] == "svc-hammer" for t in tasks))
+        self.assertTrue(any(t["service"] == "svc-runs" for t in tasks))
+        for run in self.db.list_active_runs():
+            self.fail(f"a run stayed active after the hammer: {run['id']}")
 
 
 if __name__ == "__main__":

@@ -6,10 +6,10 @@ client (the web UI's Copilot view, or a test harness) and the runner's
 waiting loop. The first field of every message is ``v`` (starts at 1);
 protocol changes need a version bump and a doc update.
 
-Protocol (v1):
-    request  {"v": 1, "action": <name>, "args": {...}}
-    response {"v": 1, "ok": true, ...payload}
-             {"v": 1, "ok": false, "error": "..."}
+Protocol (v2):
+    request  {"v": 2, "action": <name>, "args": {...}}
+    response {"v": 2, "ok": true, ...payload}
+             {"v": 2, "ok": false, "error": "..."}
 
 Actions:
     screenshot -> {"screenshot": <base64 PNG>}
@@ -21,6 +21,24 @@ Actions:
     drag       {n, dx, dy}   (relative mouse drag from element n)
     resume     (reserved: ends the pause, consumed by the runner)
     cancel     (reserved: aborts the run, consumed by the runner)
+
+    Manual-session actions (v2; served only by manual runs, where the
+    waiting loop is the session hold):
+    clipboard  {field: username|password|otp}
+               -> {} (the value lands on the daemon display's X11
+               CLIPBOARD; the value itself is never in the response)
+    capture_start -> {"capture": true}
+               (attaches CDP to the session browser and starts trace
+               recording; one-shot per run)
+    status   -> {"downloads": <int>, "capture": <bool>,
+                 "credentials": <bool>}
+                (the session page's live status line; "credentials"
+                reports the session-start vault preflight - when false,
+                the clipboard assist is unavailable for the whole
+                session)
+    After capture_start, the Copilot actions (screenshot, elements,
+    click, fill, press, drag) join the manual session's handler map and
+    act on the capture's newest open page (there is no context action).
 
 The server side (``ControlServer``) is served by the runner's MAIN thread
 while it is in the waiting loop: the waiting loop calls ``poll()`` between
@@ -38,7 +56,7 @@ from .interrupt import RunInterrupted
 
 logger = logging.getLogger(__name__)
 
-PROTOCOL_VERSION = 1
+PROTOCOL_VERSION = 2
 MAX_MESSAGE_BYTES = 4 * 1024 * 1024   # request and response cap
 CLIENT_TIMEOUT = 120                  # seconds; screenshots are big
 _READ_TIMEOUT = 60                    # seconds to receive one full request line

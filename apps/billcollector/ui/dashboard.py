@@ -4,18 +4,26 @@
 The operator's home page (spec: gui-concept-dashboard-spec, "Dashboard
 specification"): a toolbar with the service/status filters, the
 ``[N waiting]`` badge and the **Run (filtered)** button, one table row
-per task (status color-coded, ``waiting`` rows highlighted,
-``running``/``waiting`` sorted first) with a per-row **Run now** /
-**Stop** action column, and a live log pane that follows the selected
-run.
+per task (status color-coded, ``waiting`` rows highlighted, rows keep
+their service/user position) with a per-row icon action column
+- the morphing **Run/Pause** button (play/pause icon, a hover tooltip
+carries the action text), **Stop**, **Edit** and **View run**
+(navigates same-tab to the run's session page, ``/runs/<run_id>``; a
+live run opens the live session view, a finished one its ended view) -
+and a live log pane that follows the selected run.
 
 D3.2 run actions: all calls go through ``orchestrator.start_run`` /
-``stop_run`` (the same callbacks the scheduler uses). Row **Run now**
-works for disabled tasks too (manual one-off; the schedule is
-untouched) and is disabled while the task is active; **Stop** is
-enabled only while running. **Run (filtered)** enqueues all *enabled*
-tasks in the filtered set (the global semaphore serializes; skipped
-tasks are reported in a notify).
+``stop_run`` / ``pause_run`` (the same callbacks the scheduler uses).
+Row **Run now** works for disabled tasks too (manual one-off; the
+schedule is untouched); while the task is running the same button
+morphs into **Pause** (pause at the next step boundary), and while the
+row is waiting it morphs into **Resume** - the paused run's control
+socket gets the protocol ``resume`` (the same path the session page's
+Resume button uses), so a paused run can be resumed or **Stop**ped
+from the row without opening the session page. **Stop** is enabled
+while the run is running or paused (waiting). **Run (filtered)**
+enqueues all *enabled* tasks in the filtered set (the global semaphore
+serializes; skipped tasks are reported in a notify).
 
 D3.3 task management (``ui.tasks``): the toolbar **Add task** button
 opens the create dialog and a row **Edit** button opens the edit
@@ -31,20 +39,26 @@ followed run's step screenshot thumbnails (full image on click); the
 same thumbnails live in the task detail's run expansion (D4.1b).
 """
 
+import asyncio
+from datetime import datetime, timedelta
 from pathlib import Path
 
 from fastapi import Request
 from nicegui import background_tasks
 from nicegui import ui
 
+from ..control import ControlError
 from ..db import Database
 from ..orchestrator import Orchestrator
 from ..scheduler import TaskScheduler, job_id_for
 from .auth import require_auth
+from .format import table_column
 from .layout import build_layout
 from .logpane import LogPane
 from .runfiles import runfile_url
+from .session import control_sock_alive, send_action
 from .tasks import open_task_dialog
+from .theme import kpi_card, set_kpi
 
 # The task statuses a row can carry (Run results are a separate axis).
 STATUSES = ("idle", "running", "waiting")
@@ -55,21 +69,31 @@ DOWNLOAD_NAME_WIDTH = 30
 # The DB poll interval of the dashboard refresh (~2 s per the spec).
 REFRESH_INTERVAL = 2.0
 
+# The column list follows the shared table convention
+# (``format.table_column``; see the note in format.py): numeric columns
+# and Actions right-aligned, the service/user pair labelled "Task",
+# technical cells mono.
 COLUMNS = [
-    {"name": "task", "label": "Service / User", "field": "task"},
-    {"name": "status", "label": "Status", "field": "status"},
-    {"name": "login", "label": "Login", "field": "login"},
-    {"name": "last_run", "label": "Last run", "field": "last_run"},
-    {"name": "next_run", "label": "Next run", "field": "next_run"},
-    {"name": "session", "label": "Session", "field": "session"},
-    {"name": "last_download", "label": "Last download", "field": "last_download"},
-    {"name": "actions", "label": "Actions", "field": "actions"},
+    table_column("task", "Task"),
+    table_column("status", "Status"),
+    table_column("login", "Login"),
+    table_column("last_run", "Last run", mono=True),
+    table_column("next_run", "Next run", mono=True),
+    table_column("session", "Session"),
+    table_column("last_download", "Last download", mono=True),
+    table_column("actions", "Actions", align="right"),
 ]
 
 # Custom row body: plain string cells cannot carry colors (or buttons),
 # so the cells are rendered through the QTable body slot - a color-coded
-# status badge, the highlight of waiting rows (spec), and the D3.2 run
-# action buttons.
+# status badge, the highlight of waiting rows (spec), and the row action
+# icon buttons: the morphing **Run/Pause/Resume** (play_arrow when
+# idle, pause while running, play_arrow again while waiting - the
+# paused run is resumed from the row via its control socket), **Stop**
+# (enabled while running or waiting), **Edit** and **View run** (the
+# row's newest run, live or ended - a live run opens the live session
+# view, a finished run the ended view). Every icon button carries a
+# ``q-tooltip`` with the action text (mouse-over).
 #
 # The template must NOT be wrapped in <template v-slot="props">: NiceGUI
 # compiles the slot string with the Vue *runtime* compiler (nicegui.js),
@@ -87,24 +111,56 @@ COLUMNS = [
 # ``event.detail`` (the args-spec form would filter the event's fields
 # and arrive wrapped as ``{"detail": ...}``). ``.stop`` keeps the click
 # from reaching the row, so an action click never triggers the row's
-# task-detail navigation.
+# task-detail navigation. The morphing button dispatches
+# ``action: 'pause'`` while the row is running, ``'resume'`` while it
+# is waiting (with ``id`` = the row's ``active_run_id`` - the run id,
+# not the task id - because the resume goes to that run's control
+# socket), and ``'run'`` otherwise (with the row's task id); the
+# **View run** button dispatches ``action: 'view-run'`` with
+# ``id: active_run_id || latest_run_id`` (the run id, not the task id)
+# and is enabled whenever the task has any run.
+#
+# Row click: Quasar's q-table only emits its own rowClick event on the
+# default body rendering - with this custom body slot the row never gets
+# the click binding - so the tr dispatches a bubbling DOM ``rowclick``
+# CustomEvent (``detail`` = the row's task id), bound below with the same
+# bare-``detail`` js_handler; the buttons' ``.stop`` keeps their clicks
+# from also triggering it.
 ROW_BODY = """
-<q-tr :props="props" :class="props.row.status === 'waiting' ? 'bg-amber-100' : ''">
+<q-tr :props="props"
+      :class="[props.row.status === 'waiting' ? 'bg-amber-500/10' : '', 'cursor-pointer']"
+      @click="$event.currentTarget.dispatchEvent(new CustomEvent('rowclick', {detail: {id: props.row.id}, bubbles: true}))">
   <q-td v-for="col in props.cols" :key="col.name" :props="{ ...props, col: col }">
-    <q-badge v-if="col.name === 'status'"
-             :color="props.row.status === 'running' ? 'blue' : (props.row.status === 'waiting' ? 'orange' : 'grey')"
-             outline>{{ props.row[col.name] }}</q-badge>
-     <span v-else-if="col.name === 'actions'">
-       <q-btn size="sm" color="primary" label="Run now"
-              :disable="props.row.login_blocked || props.row.status === 'running' || props.row.status === 'waiting'"
-              @click.stop="$event.currentTarget.dispatchEvent(new CustomEvent('rowaction', {detail: {action: 'run', id: props.row.id, task: props.row.task}, bubbles: true}))"/>
-       <q-btn size="sm" color="negative" label="Stop"
-              :disable="props.row.status !== 'running'"
-              @click.stop="$event.currentTarget.dispatchEvent(new CustomEvent('rowaction', {detail: {action: 'stop', id: props.row.id, task: props.row.task}, bubbles: true}))"/>
-       <q-btn size="sm" label="Edit"
-              @click.stop="$event.currentTarget.dispatchEvent(new CustomEvent('rowaction', {detail: {action: 'edit', id: props.row.id, task: props.row.task}, bubbles: true}))"/>
-     </span>
-    <span v-else>{{ props.row[col.name] }}</span>
+     <q-badge v-if="col.name === 'status'"
+              :color="props.row.status === 'running' ? 'blue' : (props.row.status === 'waiting' ? 'orange' : 'grey')"
+              outline>{{ props.row.status_label }}</q-badge>
+      <span v-else-if="col.name === 'task'" class="flex items-center gap-2">
+        {{ props.row[col.name] }}
+        <q-badge v-if="props.row.manual" color="teal" outline>Manual</q-badge>
+      </span>
+      <span v-else-if="col.name === 'actions'">
+         <q-btn size="sm" color="primary"
+                :icon="props.row.status === 'running' ? 'pause' : 'play_arrow'"
+                :disable="props.row.status === 'idle' && props.row.login_blocked"
+                @click.stop="$event.currentTarget.dispatchEvent(new CustomEvent('rowaction', {detail: {action: props.row.status === 'running' ? 'pause' : (props.row.status === 'waiting' ? 'resume' : 'run'), id: props.row.status === 'waiting' ? props.row.active_run_id : props.row.id, task: props.row.task}, bubbles: true}))">
+           <q-tooltip>{{ props.row.status === 'running' ? 'Pause at next step boundary' : (props.row.status === 'waiting' ? 'Resume run' : (props.row.login_blocked ? 'Run now (login blocked)' : 'Run now')) }}</q-tooltip>
+         </q-btn>
+         <q-btn size="sm" color="negative" icon="stop"
+                :disable="props.row.status !== 'running' && props.row.status !== 'waiting'"
+               @click.stop="$event.currentTarget.dispatchEvent(new CustomEvent('rowaction', {detail: {action: 'stop', id: props.row.id, task: props.row.task}, bubbles: true}))">
+          <q-tooltip>Stop run</q-tooltip>
+        </q-btn>
+        <q-btn size="sm" icon="edit"
+               @click.stop="$event.currentTarget.dispatchEvent(new CustomEvent('rowaction', {detail: {action: 'edit', id: props.row.id, task: props.row.task}, bubbles: true}))">
+          <q-tooltip>Edit task (cron, enabled)</q-tooltip>
+        </q-btn>
+        <q-btn size="sm" icon="open_in_browser"
+               :disable="!props.row.active_run_id && !props.row.latest_run_id"
+               @click.stop="$event.currentTarget.dispatchEvent(new CustomEvent('rowaction', {detail: {action: 'view-run', id: props.row.active_run_id || props.row.latest_run_id, task: props.row.task}, bubbles: true}))">
+          <q-tooltip>View run</q-tooltip>
+        </q-btn>
+      </span>
+    <span v-else :class="col.mono ? 'font-mono' : ''">{{ props.row[col.name] }}</span>
   </q-td>
 </q-tr>
 """
@@ -127,6 +183,83 @@ def next_run(scheduler: TaskScheduler, task_id: int) -> str:
     if job is None or job.next_run_time is None:
         return "—"
     return job.next_run_time.strftime("%Y-%m-%d %H:%M:%S")
+
+
+# One-line hover tooltips for the three KPI cards (locked decision: every
+# new chrome element carries mouse-over text).
+KPI_TASKS_TIP = "Enabled/total tasks; running and waiting right now."
+KPI_DOWNLOADS_TIP = "Files collected in the last 30 days (all states)."
+KPI_NEXT_RUN_TIP = "Time to the next scheduled cron fire (enabled tasks)."
+
+
+def next_run_countdown(scheduler: TaskScheduler, db: Database):
+    """The earliest upcoming cron fire as ``(datetime, task)``.
+
+    Mirrors :func:`next_run`'s jobstore pattern (job id ``task-<id>``)
+    but returns the raw datetimes, so the KPI strip can take the min over
+    enabled tasks and render a live countdown. ``(None, None)`` when no
+    enabled task has a scheduled job (or the scheduler is stopped)."""
+    if not scheduler.scheduler.running:
+        return None, None
+    best_dt = None
+    best_task = None
+    for task in db.list_tasks():
+        if not task["enabled"]:
+            continue
+        job = scheduler.scheduler.get_job(job_id_for(task["id"]))
+        if job is None or job.next_run_time is None:
+            continue
+        if best_dt is None or job.next_run_time < best_dt:
+            best_dt = job.next_run_time
+            best_task = task
+    return best_dt, best_task
+
+
+def _countdown(dt) -> str:
+    """Format a future datetime as ``in HH:MM:SS`` (floored at zero)."""
+    total = int((dt - datetime.now(dt.tzinfo)).total_seconds())
+    if total < 0:
+        total = 0
+    h, rem = divmod(total, 3600)
+    m, s = divmod(rem, 60)
+    return f"in {h:02d}:{m:02d}:{s:02d}"
+
+
+def kpi_data(db: Database, scheduler: TaskScheduler) -> dict:
+    """The KPI strip's three ``(value, sub)`` pairs, recomputed per poll.
+
+    Kept separate from the render so it is unit-testable without a
+    browser: task counts by status, the downloads inside the 30-day
+    window (all delivery states), and the next cron fire's countdown +
+    its task's ``service/user``.
+    """
+    tasks = db.list_tasks()
+    total = len(tasks)
+    enabled = sum(1 for t in tasks if t["enabled"])
+    running = sum(1 for t in tasks if t["status"] == "running")
+    waiting = sum(1 for t in tasks if t["status"] == "waiting")
+    task_sub = (f"{running} running · {waiting} waiting"
+                if (running or waiting) else "all idle")
+
+    cutoff = (datetime.now() - timedelta(days=30)).strftime(
+        "%Y-%m-%d %H:%M:%S")
+    window = [d for d in db.list_downloads()
+              if (d["created_at"] or "") >= cutoff]
+    newest = max((d["created_at"] for d in window if d["created_at"]),
+                 default="")
+
+    dt, task = next_run_countdown(scheduler, db)
+    if dt is None:
+        next_value, next_sub = "—", ""
+    else:
+        next_value = _countdown(dt)
+        next_sub = f"{task['service']} / {task['user'] or '—'}"
+
+    return {
+        "tasks": (f"{enabled}/{total}", task_sub),
+        "downloads": (str(len(window)), newest[:10] or "—"),
+        "next_run": (next_value, next_sub),
+    }
 
 
 def _last_run_cell(run) -> str:
@@ -168,9 +301,21 @@ def build_rows(db: Database, scheduler: TaskScheduler,
                service: str = "All", status: str = "All") -> list[dict]:
     """One display row per task, filtered and sorted per the spec.
 
-    ``running``/``waiting`` rows come first, then service/user; the
-    hidden ``id``/``service``/``user`` fields carry the row key (the
-    table's ``row_key``) and the sort order."""
+    Rows are sorted by service/user only - a task keeps its row position
+    while it runs (``running``/``waiting`` rows do not jump to the top);
+    the hidden ``id``/``service``/``user`` fields carry the row key (the
+    table's ``row_key``) and the sort order. ``active_run_id`` carries
+    the task's newest active run (``result IS NULL``; ``None`` when the
+    task has no live run) and ``latest_run_id`` the task's newest Run
+    row at all (``None`` when the task never ran) - together they are
+    the per-row **View run** button's target (``active_run_id ||
+    latest_run_id``: a live run opens the live session view, a finished
+    one the ended view; the body-slot template cannot query the DB, so
+    the ids are resolved here and only the button, not a cell, reads
+    them)."""
+    active_by_task = {}
+    for run in db.list_active_runs():
+        active_by_task[run["task_id"]] = run["id"]
     rows = []
     for task in db.list_tasks():
         if service != "All" and task["service"] != service:
@@ -179,12 +324,19 @@ def build_rows(db: Database, scheduler: TaskScheduler,
             continue
         runs = db.list_runs(task["id"])
         latest = runs[0] if runs else None
+        manual = task["mode"] == "manual"
         rows.append({
             "id": task["id"],
             "service": task["service"],
             "user": task["user"],
             "task": f"{task['service']} / {task['user'] or '—'}",
             "status": task["status"],
+            # A waiting manual run is a live session, not a stuck pause:
+            # the badge reads "Session" (manual task mode).
+            "status_label": ("Session"
+                             if manual and task["status"] == "waiting"
+                             else task["status"]),
+            "manual": manual,
             "login_blocked": bool(task["login_locked"] or task["login_pending_run_id"] is not None),
             "login": ("blocked" if task["login_locked"] else
                       "pending" if task["login_pending_run_id"] is not None else "available"),
@@ -192,9 +344,10 @@ def build_rows(db: Database, scheduler: TaskScheduler,
             "next_run": next_run(scheduler, task["id"]),
             "session": _session_cell(task, latest),
             "last_download": _download_cell(db, task["id"]),
+            "active_run_id": active_by_task.get(task["id"]),
+            "latest_run_id": latest["id"] if latest else None,
         })
-    rows.sort(key=lambda r: (0 if r["status"] in ("running", "waiting") else 1,
-                             r["service"], r["user"] or ""))
+    rows.sort(key=lambda r: (r["service"], r["user"] or ""))
     return rows
 
 
@@ -225,7 +378,28 @@ def register_dashboard(db: Database, orchestrator: Orchestrator,
         redirect = require_auth(request)
         if redirect is not None:
             return redirect
-        build_layout(active="Dashboard")
+        build_layout(active="Dashboard",
+                     daemon_running=scheduler.scheduler.running)
+
+        # ---- KPI strip (above the toolbar) --------------------------------
+        # Three cards: task counts, downloads in the last 30 days, and the
+        # next cron fire's live countdown. The value/sub labels are updated
+        # in place on each poll (set_kpi) rather than rebuilt.
+        data = kpi_data(db, scheduler)
+        with ui.grid(columns=3).classes("w-full gap-3").mark("kpi-strip"):
+            kpi_tasks = kpi_card("Tasks", data["tasks"][0],
+                                 data["tasks"][1],
+                                 tooltip=KPI_TASKS_TIP).mark("kpi-tasks")
+            kpi_downloads = kpi_card(
+                "Downloads (30 days)", data["downloads"][0],
+                data["downloads"][1],
+                tooltip=KPI_DOWNLOADS_TIP).mark("kpi-downloads")
+            kpi_next = kpi_card("Next run", data["next_run"][0],
+                                data["next_run"][1],
+                                tooltip=KPI_NEXT_RUN_TIP).mark("kpi-next")
+        kpi_tasks.kpi_value.mark("kpi-tasks-value")
+        kpi_downloads.kpi_value.mark("kpi-downloads-value")
+        kpi_next.kpi_value.mark("kpi-next-value")
 
         services = sorted({t["service"] for t in db.list_tasks()})
         service_select = ui.select(["All"] + services, value="All",
@@ -236,8 +410,10 @@ def register_dashboard(db: Database, orchestrator: Orchestrator,
         waiting = sum(1 for r in rows if r["status"] == "waiting")
         waiting_badge = ui.badge(f"{waiting} waiting",
                                  color="orange" if waiting else "grey")
-        run_filtered_btn = ui.button("Run (filtered)").mark("run-filtered")
-        add_task_btn = ui.button("Add task").mark("add-task")
+        run_filtered_btn = ui.button("Run (filtered)", icon="play_arrow").mark("run-filtered")
+        add_task_btn = ui.button(icon="add").mark("add-task")
+        with add_task_btn:
+            ui.tooltip("Add task")
         ui.space()
 
         table = ui.table(columns=COLUMNS, rows=rows).classes("w-full")
@@ -305,7 +481,7 @@ def register_dashboard(db: Database, orchestrator: Orchestrator,
                                 .on("click", lambda _e, u=url: open_shot(u))
                             ui.label(
                                 str(step_no if step_no is not None else "—")
-                            ).classes("text-xs text-grey-6")
+                            ).classes("text-xs text-slate-400")
 
         render_steps()
 
@@ -321,6 +497,10 @@ def register_dashboard(db: Database, orchestrator: Orchestrator,
             waiting_badge.set_text(f"{waiting} waiting")
             waiting_badge.props(
                 f"color={'orange' if waiting else 'grey'}")
+            data = kpi_data(db, scheduler)
+            set_kpi(kpi_tasks, *data["tasks"])
+            set_kpi(kpi_downloads, *data["downloads"])
+            set_kpi(kpi_next, *data["next_run"])
             refresh_log()
             render_steps()
 
@@ -329,13 +509,18 @@ def register_dashboard(db: Database, orchestrator: Orchestrator,
         ui.timer(REFRESH_INTERVAL, refresh)
 
         def on_row_click(e) -> None:
-            """Row click -> task detail (the full page lands in D4)."""
-            args = e.args
-            row = args.get("row") if isinstance(args, dict) else args
-            if isinstance(row, dict) and "id" in row:
-                ui.navigate.to(f"/tasks/{row['id']}")
+            """Row click -> task detail (the tr dispatches the bubbling
+            rowclick CustomEvent; see ROW_BODY)."""
+            detail = e.args if isinstance(e.args, dict) else {}
+            task_id = detail.get("id")
+            if task_id is not None:
+                ui.navigate.to(f"/tasks/{task_id}")
 
-        table.on("rowclick", on_row_click)
+        # The js_handler emits the CustomEvent's bare ``detail`` payload
+        # (the rowaction contract; the User simulation's
+        # ``trigger("rowclick", ...)`` delivers the same bare payload).
+        table.on("rowclick", on_row_click,
+                 js_handler="(event) => emit(event.detail)")
 
         def on_run_filtered(_e) -> None:
             """Toolbar Run (filtered): enqueue every *enabled* task in the
@@ -377,14 +562,53 @@ def register_dashboard(db: Database, orchestrator: Orchestrator,
         add_task_btn.on("click", on_add_task)
 
         async def on_row_action(e) -> None:
-            """Row action buttons (D3.2/D3.3): Run now / Stop / Edit,
-            routed from the body-slot buttons through the ``rowaction``
-            CustomEvent (see ROW_BODY). Run now works for disabled tasks
-            too (manual one-off, schedule unchanged); Stop only reaches a
-            live runner. The claim inside start_run stays the
-            authoritative double-start guard. Edit opens the D3.3 task
-            dialog (cron + enabled)."""
+            """Row action buttons (D3.2/D3.3): Run/Pause/Resume / Stop /
+            Edit / View run, routed from the body-slot icon buttons
+            through the ``rowaction`` CustomEvent (see ROW_BODY). Run
+            now works for disabled tasks too (manual one-off, schedule
+            unchanged); Pause sends the runner the manual-pause signal
+            (pause at the next step boundary) and, like Stop, only
+            reaches a live runner; Resume sends the paused run's
+            control socket the protocol ``resume`` (the session page's
+            own path) - its payload ``id`` is the run id, not the task
+            id. The claim inside start_run stays the authoritative
+            double-start guard. Edit opens the D3.3 task dialog (cron +
+            enabled). View run navigates same-tab to the run's session
+            page (``/runs/<run_id>``); its payload ``id`` is the row's
+            newest run id (live first, else the last finished one - the
+            run id, not the task id)."""
             detail = e.args if isinstance(e.args, dict) else {}
+            if detail.get("action") == "view-run":
+                # The navigation leaves the page, so do not refresh. The
+                # None guard covers the edge where the run row was just
+                # finalized; it self-heals on the next ~2 s poll.
+                run_id = detail.get("id")
+                if run_id is None:
+                    ui.notify(f"{detail.get('task')}: no run",
+                              type="warning")
+                    return
+                ui.navigate.to(f"/runs/{run_id}")
+                return
+            if detail.get("action") == "resume":
+                # The payload id is the run id (the row's active run):
+                # the resume goes to that run's control socket, the same
+                # path the session page's Resume button uses. A dead
+                # socket (the pause resolved, the run ended) degrades to
+                # a notify; the ~2 s poll shows the true state.
+                run = (db.get_run(detail.get("id"))
+                       if detail.get("id") is not None else None)
+                if run is None or not control_sock_alive(run):
+                    ui.notify(f"{detail.get('task')}: no active pause to "
+                              "resume", type="warning")
+                else:
+                    try:
+                        await asyncio.to_thread(
+                            send_action, run["control_sock"], "resume")
+                    except ControlError:
+                        ui.notify(f"{detail.get('task')}: the run ended "
+                                  "while resuming", type="warning")
+                refresh()
+                return
             task_id = detail.get("id")
             if task_id is None:
                 return
@@ -393,6 +617,11 @@ def register_dashboard(db: Database, orchestrator: Orchestrator,
                 if not started:
                     ui.notify(f"{detail.get('task', task_id)}: not started "
                               "(already running/waiting?)", type="warning")
+            elif detail.get("action") == "pause":
+                paused = orchestrator.pause_run(task_id)
+                if not paused:
+                    ui.notify(f"{detail.get('task', task_id)}: no live "
+                              "runner to pause", type="warning")
             elif detail.get("action") == "stop":
                 stopped = await orchestrator.stop_run(task_id)
                 if not stopped:
@@ -401,9 +630,9 @@ def register_dashboard(db: Database, orchestrator: Orchestrator,
             elif detail.get("action") == "edit":
                 open_task_dialog(db, scheduler, refresh, task_id=task_id)
                 return
-            # Refresh immediately so the button states (Run now disabled
-            # while active, Stop enabled only while running) follow the
-            # new status without waiting for the ~2 s poll.
+            # Refresh immediately so the button states (the morphing
+            # button per status, Stop enabled while running or waiting)
+            # follow the new status without waiting for the ~2 s poll.
             refresh()
 
         # The js_handler emits the CustomEvent's bare ``detail`` payload:

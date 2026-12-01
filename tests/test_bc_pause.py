@@ -129,6 +129,20 @@ class FakeCtx:
         self.last_pause_deadline = None
 
 
+class FakeCapture:
+    """A stand-in for the manual session's ``_ManualCapture``:
+    ``primary_page`` is the only surface the manual Copilot handlers
+    need (the page is resolved per request, not pre-bound)."""
+
+    def __init__(self, page=None):
+        self.page = page
+        self.lookups = 0
+
+    def primary_page(self):
+        self.lookups += 1
+        return self.page
+
+
 class PauseTestBase(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
@@ -298,6 +312,84 @@ class ActionHandlerTests(PauseTestBase):
         ])
 
 
+class CaptureActionHandlerTests(unittest.TestCase):
+    """5f: make_capture_action_handlers (the manual Copilot map after the
+    one-shot CDP attach) - the same coordinate-based actions as
+    make_action_handlers, but the page is resolved per request from the
+    capture's newest open page (a manual session has no ctx.page), and
+    there is no context action."""
+
+    def setUp(self):
+        self.page = FakePage()
+        self.capture = FakeCapture(self.page)
+        self.handlers = pause.make_capture_action_handlers(self.capture)
+
+    def test_map_carries_the_six_copilot_actions_only(self):
+        self.assertEqual(sorted(self.handlers),
+                         ["click", "drag", "elements", "fill",
+                          "press", "screenshot"])
+
+    def test_screenshot_reads_the_primary_page(self):
+        response = self.handlers["screenshot"]()
+        self.assertEqual(base64.b64decode(response["screenshot"]), FAKE_PNG)
+        self.assertEqual(self.capture.lookups, 1)
+
+    def test_elements_returns_numbered_scan(self):
+        response = self.handlers["elements"]()
+        self.assertEqual([e["n"] for e in response["elements"]], [1, 2, 3, 4])
+        self.assertEqual(response["elements"][0]["name"], "Verify")
+
+    def test_click_acts_on_the_rect_center(self):
+        self.assertEqual(self.handlers["click"](1), {"action": "click", "n": 1})
+        self.assertEqual(self.page.mouse.calls, [("click", 60.0, 35.0)])
+
+    def test_click_rejects_unknown_elements(self):
+        with self.assertRaises(ValueError):
+            self.handlers["click"](99)
+        with self.assertRaises(ValueError):
+            self.handlers["click"](-1)
+        self.assertEqual(self.page.mouse.calls, [])
+
+    def test_fill_clicks_center_then_types(self):
+        self.handlers["fill"](3, "123456")
+        self.assertEqual(self.page.mouse.calls, [("click", 70.0, 72.0)])
+        self.assertEqual(self.page.keyboard.calls, [("type", "123456")])
+
+    def test_press_forwards_to_the_keyboard(self):
+        self.assertEqual(self.handlers["press"]("Enter"),
+                         {"action": "press", "key": "Enter"})
+        self.assertEqual(self.page.keyboard.calls, [("press", "Enter")])
+
+    def test_drag_moves_down_moves_up_from_the_center(self):
+        self.handlers["drag"](1, dx=100, dy=10)
+        self.assertEqual(self.page.mouse.calls, [
+            ("move", 60.0, 35.0, None),
+            ("down",),
+            ("move", 160.0, 45.0, 10),
+            ("up",),
+        ])
+
+    def test_page_is_resolved_per_request(self):
+        first = self.page
+        second = FakePage(url="http://127.0.0.1:8787/other/")
+        self.handlers["click"](1)
+        self.capture.page = second  # the operator's front tab changes
+        self.handlers["click"](1)
+        self.assertEqual(self.capture.lookups, 2)
+        self.assertEqual(first.mouse.calls, [("click", 60.0, 35.0)])
+        self.assertEqual(second.mouse.calls, [("click", 60.0, 35.0)])
+
+    def test_no_open_page_fails_with_a_clean_error(self):
+        self.capture.page = None  # the operator closed every tab
+        for name, args in (("screenshot", ()), ("elements", ()),
+                           ("click", (1,)), ("fill", (1, "x")),
+                           ("press", ("Enter",)), ("drag", (1,))):
+            with self.assertRaises(RuntimeError) as ctx:
+                self.handlers[name](*args)
+            self.assertEqual(str(ctx.exception),
+                             "no browser page is open in the session")
+
+
 class WaitingLoopTests(PauseTestBase):
     def setUp(self):
         super().setUp()
@@ -334,6 +426,7 @@ class WaitingLoopTests(PauseTestBase):
         self.assertEqual(len(client.request("elements")["elements"]), 4)
         self.assertEqual(client.request("context")["context"]["reason"],
                          "step_failed")
+        self.assertEqual(self.db.get_task(1)["status"], "waiting")
         client.request("resume")
         thread.join(timeout=10)
         self.assertFalse(thread.is_alive())
@@ -346,7 +439,10 @@ class WaitingLoopTests(PauseTestBase):
         self.assertEqual(json.loads(run["pause_context"])["step_number"], 3)
         self.assertEqual(run["control_sock"], str(sock_path))
         self.assertFalse(sock_path.exists())
-        self.assertEqual(self.db.get_task(1)["status"], "waiting")
+        # The resume continues the run: the task is back to "running"
+        # (persist_pause flipped it to "waiting"), not left waiting until
+        # the run finishes.
+        self.assertEqual(self.db.get_task(1)["status"], "running")
 
     def test_cancel_aborts_the_pause(self):
         thread, outcome = self._run_pause(

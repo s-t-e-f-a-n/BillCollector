@@ -9,6 +9,110 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+
+- Web UI navigation: the left drawer lists five pages (Dashboard,
+  Tasks, Recipes, Downloads, Settings) as icon + label rows with
+  highlighting on the matching detail pages.
+- New `/tasks` index page: one row per task with a status badge
+  (running / waiting / idle), the enabled flag, the cron, the last run
+  (timestamp + result badge) and the next scheduled fire; a row click
+  opens the task detail. Run actions stay on the dashboard and the task
+  detail.
+- New `/recipes` index page: one row per recipe file with the task
+  count, an overlay badge for user-overlay files, a valid/invalid badge
+  (the tooltip carries the first error line) and a Last evidence badge
+  - the service's newest conclusive run (`success` / `failure` /
+  `needs_attention`) as verified or failing with the run date, linked to
+  the run's session page, or unverified when no conclusive run exists;
+  a service with tasks but no recipe file gets a flagged row.
+- Manual pause: while a run is active, the dashboard row's Run button
+  and the task detail's Run button morph into a Pause button. It signals
+  the runner (SIGUSR1 to the runner process only) to pause at the next
+  step boundary; the run then turns amber `waiting`. While paused, the
+  same button morphs back into **Resume** and **Stop** stays enabled, so
+  a manually paused run can be resumed or stopped directly from the
+  dashboard row or the task detail (the resume uses the run's control
+  socket, the session page's own path) without opening the session page,
+  where a paused run is also resumed or cancelled exactly like a
+  portal-triggered pause (the ntfy deep link is included). A pause
+  requested after the last step completes the run normally.
+- Run review: the dashboard row's Open session action becomes **View
+  run** - it opens the task's newest run, live or ended - and the
+   task-detail run history gains a per-run **View run** link, so the
+   session page's ended view (result, last pause context, Repair recipe
+   link) is reachable from the UI.
+- Dark theme: the Web UI is dark-only ("fintech precision": near-black
+  slate surfaces, 1px borders, no shadows, emerald primary), applied
+  from a single `theme.py` token set on every page. The header gains a
+  BillCollector icon, a mono version chip, and a live "Daemon active /
+  stopped" pill reflecting the scheduler state, and the dashboard gains
+  a KPI strip above the toolbar: enabled/total tasks with the
+  running/waiting breakdown, files collected in the last 30 days (with
+  the newest date), and a live countdown to the next scheduled cron
+  fire (with the task it belongs to).
+
+### Changed
+
+- Web UI icon actions: row and toolbar action buttons are icon buttons
+  with hover tooltips (the dashboard row actions, downloads Retry
+  delivery, the recipe editor's Validate/Save and failure-panel Use,
+  the session page's element actions and Resume/Cancel, the task
+  detail's Run/Pause, Stop, Reset profile and Clear login block); the
+  onboarding wizard keeps icon + label, and "Run (filtered)" keeps its
+  functional label.
+- Settings page restructure: the fields are grouped into cards
+  (Security / Notifications / Runs / Storage & session / Vault / Git)
+  and the per-key Save buttons are replaced by one Save button that
+  validates every field all-or-nothing and writes all daemon settings
+  on success; the UI password keeps its own Change password action.
+- Table convention across all Web UI tables: numeric columns and the
+  Actions column are right-aligned, the service/user pair column is
+  labelled "Task", and technical cells (timestamps, cron, SHA,
+  filenames, run ids) render in a monospace font.
+- Web UI readability pass (dark theme): the page chrome (header,
+  drawer, cards, tables), the recipe editor (CodeMirror `oneDark`), the
+  login page, and the status/error accents are restyled onto the dark
+  token set, so every page renders on the slate surface without
+  light-mode remnants.
+
+### Fixed
+
+- Resuming a paused run (from the session page, the dashboard row, or
+  the task detail) returns the task to `running`: the dashboard row
+  leaves its amber `waiting` highlight as soon as the pause resolves,
+  instead of only when the run finishes.
+
+## [v0.6] - 2026-11-16
+
+### Added
+
+- Per-row "Open session" action on the dashboard task table: it deep-links
+  to the run's session page (the same page the ntfy deep link targets), so a
+  paused or running run can be opened directly from the dashboard.
+
+### Changed
+
+- GHCR release images are now also published under the `latest` tag alongside
+  the pinned release tag on every `v*` tag push.
+- The per-run noVNC live view is no longer exposed on published websockify
+  ports (`6080-6095`). It is now served by the daemon at `/vnc/<port>/` on the
+  UI port, authenticated by the UI session - an unauthenticated client can no
+  longer view or control a live browser through any published path. Existing
+  compose files should drop the old `6080-6095:6080-6095` port lines.
+- The `vnc_password` setting is re-scoped: it is now the optional second layer
+  (RFB auth) for non-standard deployments that deliberately publish the
+  websockify ports; the supported path is the UI session.
+
+### Fixed
+
+- Concurrent access to the shared sqlite connection is now serialized; the
+  noVNC tab no longer hangs in "waiting to connect" on live runs while the
+  UI polls the run state.
+- x11vnc is now started with `-forever` so the display stack survives the
+  last noVNC viewer disconnecting; a second connect to the noVNC tab (e.g.
+  leaving the session page and returning) works without restarting the run.
+
 ## [v0.5] - 2026-11-11
 
 ### Added

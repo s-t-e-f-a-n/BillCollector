@@ -10,7 +10,16 @@ session temp dir, see ``tests/conftest.py``), so the step screenshots
 and the pause screenshot get their ``/runfiles`` URLs from a real
 directory. The run actions route through the stubbed orchestrator
 (D3.2 pattern), the profile reset through the confirmation dialog
-(D3.4).
+(D3.4). The morphed Run button's waiting state (a manual pause) is
+covered too: the click sends the paused run's control socket the
+protocol ``resume`` through the session module's ``control_client``
+factory (stubbed, the D3.2 shared-module pattern), with no
+orchestrator start/stop/pause in between.
+
+Manual task mode (5c): the header shows the teal **Manual** badge only
+for ``mode='manual'`` tasks, and the pause card reads **Session** for
+a manual hold (``pause_reason='manual'``), **Paused** for every other
+pause.
 """
 
 import asyncio
@@ -30,6 +39,7 @@ from billcollector import config  # noqa: E402
 from billcollector.db import Database  # noqa: E402
 from billcollector.orchestrator import Orchestrator  # noqa: E402
 from billcollector.ui import auth  # noqa: E402
+from billcollector.ui import session as ui_session  # noqa: E402
 from billcollector.ui.downloads import build_download_rows  # noqa: E402
 
 GOOD_PASSWORD = "ui-test-pass-1"
@@ -52,12 +62,17 @@ async def _login(user, testdb) -> None:
     assert response.headers["location"] == "/"
 
 
-def _stub_orchestrator(monkeypatch, started: list, stopped: list) -> None:
+def _stub_orchestrator(monkeypatch, started: list, stopped: list,
+                       paused: list = None) -> None:
     """Replace the orchestrator's run actions with recording stubs.
 
     The patch targets the class methods so it reaches the production
     orchestrator the main file wired in (the test and the runpy'd main
-    file share the ``billcollector.orchestrator`` module)."""
+    file share the ``billcollector.orchestrator`` module). ``pause_run``
+    is the sync manual-pause signal (the morphing Run/Pause button, N5)."""
+    if paused is None:
+        paused = []
+
     async def fake_start(self, task_id):
         started.append(task_id)
         return True
@@ -66,8 +81,13 @@ def _stub_orchestrator(monkeypatch, started: list, stopped: list) -> None:
         stopped.append(task_id)
         return True
 
+    def fake_pause(self, task_id):
+        paused.append(task_id)
+        return True
+
     monkeypatch.setattr(Orchestrator, "start_run", fake_start)
     monkeypatch.setattr(Orchestrator, "stop_run", fake_stop)
+    monkeypatch.setattr(Orchestrator, "pause_run", fake_pause)
 
 
 async def _wait(predicate, message: str, timeout: float = 2.0) -> None:
@@ -175,8 +195,9 @@ async def test_run_history_header_appends_the_collection_outcome(
 
 
 async def test_action_buttons_follow_the_task_status(user, testdb, tmp_path):
-    """While the task is running: Run now and Reset profile are
-    disabled, Stop is enabled (D4.1/D4.4)."""
+    """While the task is running: the Run button morphs into the Pause
+    button and stays enabled (N5: it only disables while login-blocked),
+    Stop is enabled, Reset profile is disabled."""
     task = testdb.create_task("svc-r", "user1", enabled=True)
     testdb.create_run(task)
     testdb.set_task_status(task, "running")
@@ -188,7 +209,8 @@ async def test_action_buttons_follow_the_task_status(user, testdb, tmp_path):
     (run_btn,) = user.find(marker="detail-run").elements
     (stop_btn,) = user.find(marker="detail-stop").elements
     (reset_btn,) = user.find(marker="detail-reset").elements
-    assert run_btn.enabled is False
+    assert run_btn.enabled is True
+    assert run_btn.icon == "pause"
     assert stop_btn.enabled is True
     assert reset_btn.enabled is False
 
@@ -209,6 +231,150 @@ async def test_detail_run_now_routes_to_start_run(user, testdb, tmp_path,
                 "detail Run now did not call start_run")
     assert started == [seed["task"]]
     assert stopped == []
+
+
+async def test_detail_run_while_running_routes_to_pause_run(user, testdb,
+                                                            tmp_path,
+                                                            monkeypatch):
+    """The morphed Run/Pause button: while the task is running the click
+    sends the manual-pause signal (sync ``orchestrator.pause_run``) and
+    never starts a run (N5)."""
+    task = testdb.create_task("svc-pa", "user1", enabled=True)
+    testdb.create_run(task)
+    testdb.set_task_status(task, "running")
+    started, stopped, paused = [], [], []
+    _stub_orchestrator(monkeypatch, started, stopped, paused)
+    await _login(user, testdb)
+    await user.open(f"/tasks/{task}")
+
+    (run_btn,) = user.find(marker="detail-run").elements
+    assert run_btn.enabled is True
+    user.find(marker="detail-run").click()
+    await _wait(lambda: task in paused,
+                "detail Run (running) did not call pause_run")
+    assert paused == [task]
+    assert started == []
+    assert stopped == []
+
+
+class _StubControlClient:
+    """A recording stand-in for ``ControlClient``: the session module's
+    ``control_client`` factory is patched to return this instance, so
+    the morphed Resume hits it instead of a real socket (the D3.2
+    shared-module pattern; ``send_action`` resolves ``control_client``
+    in the session module at call time)."""
+
+    def __init__(self, calls: list):
+        self.calls = calls
+
+    def request(self, action, **args):
+        self.calls.append((action, args))
+        return {}
+
+
+async def test_action_buttons_follow_the_waiting_status(user, testdb,
+                                                        tmp_path):
+    """While the task is waiting (a manual pause): the Run button shows
+    the play icon and stays enabled (the morphed Resume), Stop is
+    enabled (the runner is still alive), Reset profile is disabled."""
+    task = testdb.create_task("svc-ws", "user1", enabled=True)
+    run = testdb.create_run(task)
+    sock_path = tmp_path / f"run-{run}.sock"
+    sock_path.touch()  # presence is what control_sock_alive checks
+    testdb.update_run(run, pause_reason="manual",
+                      control_sock=str(sock_path))
+    testdb.set_task_status(task, "waiting")
+    await _login(user, testdb)
+    await user.open(f"/tasks/{task}")
+
+    (badge,) = user.find(marker="detail-status").elements
+    assert badge.text == "waiting"
+    (run_btn,) = user.find(marker="detail-run").elements
+    (stop_btn,) = user.find(marker="detail-stop").elements
+    (reset_btn,) = user.find(marker="detail-reset").elements
+    assert run_btn.enabled is True
+    assert run_btn.icon == "play_arrow"
+    assert stop_btn.enabled is True
+    assert reset_btn.enabled is False
+
+
+async def test_detail_run_while_waiting_routes_to_resume(user, testdb,
+                                                         tmp_path,
+                                                         monkeypatch):
+    """The morphed Run/Pause/Resume button: while the task is waiting
+    (a manual pause) the click sends the paused run's control socket
+    the protocol ``resume`` (the session page's own path) and never
+    starts, pauses, or stops a run (N5)."""
+    task = testdb.create_task("svc-wr", "user1", enabled=True)
+    run = testdb.create_run(task)
+    sock_path = tmp_path / f"run-{run}.sock"
+    sock_path.touch()
+    testdb.update_run(run, pause_reason="manual",
+                      control_sock=str(sock_path))
+    testdb.set_task_status(task, "waiting")
+    started, stopped, paused = [], [], []
+    _stub_orchestrator(monkeypatch, started, stopped, paused)
+    calls: list = []
+    monkeypatch.setattr(ui_session, "control_client",
+                        lambda path: _StubControlClient(calls))
+    await _login(user, testdb)
+    await user.open(f"/tasks/{task}")
+
+    (run_btn,) = user.find(marker="detail-run").elements
+    assert run_btn.enabled is True
+    user.find(marker="detail-run").click()
+    await _wait(lambda: ("resume", {}) in calls,
+                "detail Run (waiting) did not reach the control socket")
+    assert started == []
+    assert stopped == []
+    assert paused == []
+
+
+async def test_resume_clears_the_pause_section(user, testdb, tmp_path,
+                                               monkeypatch):
+    """The pause section is keyed on the task status, not the run's
+    pause columns: while the task is waiting (a manual pause) the
+    section renders; after the resume flips the task back to running
+    the ~2 s poll clears it even though the run's pause columns survive
+    (the ended view still needs them, so the columns alone would keep
+    the section on screen while the resumed run executes)."""
+    task = testdb.create_task("svc-pu", "user1", enabled=True)
+    run = testdb.create_run(task)
+    sock_path = tmp_path / f"run-{run}.sock"
+    sock_path.touch()
+    testdb.update_run(run, pause_reason="manual",
+                      control_sock=str(sock_path))
+    testdb.set_task_status(task, "waiting")
+    _stub_orchestrator(monkeypatch, [], [], [])
+    await _login(user, testdb)
+    await user.open(f"/tasks/{task}")
+
+    await user.should_see(marker="detail-pause")
+    # The resume flips the task back to running (pause_loop's job,
+    # stubbed out here) while the run's pause columns survive; the
+    # ~2 s poll re-reads the status and clears the section.
+    testdb.set_task_status(task, "running")
+    await user.should_not_see(marker="detail-pause", retries=100)
+
+
+async def test_run_history_renders_a_view_run_link_per_run(user, testdb,
+                                                           tmp_path):
+    """Every history run expansion carries its View run link to the
+    session page (``/runs/<run_id>``, the run-review target, N5); a task
+    without runs has no such link (the Recipe link stays)."""
+    seed = _seed_detail(testdb, tmp_path)
+    bare = testdb.create_task("svc-vr", "user1", enabled=True)
+    await _login(user, testdb)
+    await user.open(f"/tasks/{seed['task']}")
+
+    (link,) = user.find(marker=f"detail-view-run-{seed['run']}").elements
+    assert link.props["href"] == f"/runs/{seed['run']}"
+    assert "View run" in link.text
+
+    await user.open(f"/tasks/{bare}")
+    run_links = [e for e in user.find(kind=ui.link).elements
+                 if str(e.props.get("href", "")).startswith("/runs/")]
+    assert run_links == []
 
 
 async def test_detail_stop_routes_to_stop_run(user, testdb, tmp_path,
@@ -474,3 +640,59 @@ async def test_downloads_page_retry_confirms_and_routes(user, testdb,
     rows = table.rows
     assert next(r for r in rows
                 if r["id"] == seed["dl1"])["delivery"] == "delivered"
+
+
+async def test_detail_manual_badge_shows_only_for_manual_tasks(user, testdb, tmp_path):
+    """Manual task mode (5c): the header's teal **Manual** badge (next
+    to the status badge) is rendered only for ``mode='manual'``
+    tasks."""
+    manual = testdb.create_task("svc-m", "user1", enabled=True,
+                                cron="0 0 1 * *", mode="manual")
+    auto = testdb.create_task("svc-ma", "user1", enabled=True,
+                              cron="0 0 1 * *")
+    await _login(user, testdb)
+    await user.open(f"/tasks/{manual}")
+
+    (badge,) = user.find(marker="detail-manual").elements
+    assert badge.text == "Manual"
+
+    await user.open(f"/tasks/{auto}")
+    await user.should_not_see(marker="detail-manual")
+
+
+async def test_detail_pause_card_reads_session_for_a_manual_hold(
+        user, testdb, tmp_path):
+    """Manual task mode (5c): the pause card's title reads **Session**
+    for a manual hold (``pause_reason='manual'``) - a live session the
+    user is working in, not a stuck pause."""
+    task = testdb.create_task("svc-ms", "user1", enabled=False,
+                              mode="manual")
+    run = testdb.create_run(task)
+    testdb.update_run(run, pause_reason="manual",
+                      pause_prompt="manual session live - work in noVNC, "
+                                   "then finish")
+    testdb.set_task_status(task, "waiting")
+    await _login(user, testdb)
+    await user.open(f"/tasks/{task}")
+
+    await user.should_see(marker="detail-pause")
+    await user.should_see("Session")
+    await user.should_not_see("Paused")
+
+
+async def test_detail_pause_card_reads_paused_for_a_non_manual_pause(
+        user, testdb, tmp_path):
+    """Manual task mode (5c): every non-manual pause keeps the
+    **Paused** title (the **Session** title is reserved for
+    ``pause_reason='manual'``)."""
+    task = testdb.create_task("svc-mp", "user1", enabled=False)
+    run = testdb.create_run(task)
+    testdb.update_run(run, pause_reason="captcha expected",
+                      pause_prompt="Solve the captcha")
+    testdb.set_task_status(task, "waiting")
+    await _login(user, testdb)
+    await user.open(f"/tasks/{task}")
+
+    await user.should_see(marker="detail-pause")
+    await user.should_see("Paused")
+    await user.should_not_see("Session")

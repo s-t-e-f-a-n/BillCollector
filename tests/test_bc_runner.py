@@ -37,6 +37,37 @@ from billcollector.runner import (  # noqa: E402
 )
 
 
+class StaleSingletonTests(unittest.TestCase):
+    """Pre-launch cleanup of stale Chromium profile singletons - the
+    post-redeploy "in use by another computer" launch blocker."""
+
+    def _profile_with_singletons(self, base, names):
+        profile = base / "buhl"
+        profile.mkdir(parents=True)
+        for name in names:
+            # A real SingletonLock/Cookie/Socket is a broken symlink (to a
+            # hostname-pid or a /tmp socket that no longer exists).
+            target = "stalehost-42" if name == "SingletonLock" else "1234567890"
+            (profile / name).symlink_to(target)
+        return profile
+
+    def test_removes_stale_singletons(self):
+        with tempfile.TemporaryDirectory() as td:
+            profile = self._profile_with_singletons(
+                Path(td), ("SingletonLock", "SingletonCookie", "SingletonSocket"))
+            runner._clear_stale_singleton(profile)
+            for name in ("SingletonLock", "SingletonCookie", "SingletonSocket"):
+                self.assertFalse((profile / name).exists())
+                self.assertFalse((profile / name).is_symlink())
+
+    def test_no_op_when_absent(self):
+        with tempfile.TemporaryDirectory() as td:
+            profile = Path(td) / "empty"
+            profile.mkdir()
+            runner._clear_stale_singleton(profile)  # must not raise
+            self.assertEqual(list(profile.iterdir()), [])
+
+
 class RetryDecisionTests(unittest.TestCase):
     def test_graceful_steps_are_single_attempt(self):
         self.assertEqual(step_attempts(True), 1)
@@ -770,7 +801,13 @@ class DisplayLifecycleTests(unittest.TestCase):
         with mock.patch.object(display, "start_display_stack",
                                return_value=[]):
             self._run_task(manager=manager)
-        self.assertEqual(manager.display_at_launch, ":99")
+        # The display reference depends on the live transport (the unix
+        # socket on a normal host, the loopback TCP listener on WSL2/WSLg);
+        # either form must point at the allocated display number.
+        self.assertIn(
+            manager.display_at_launch,
+            (display.x_display_ref(99, "unix"),
+             display.x_display_ref(99, "tcp")))
 
     def test_run_task_starts_and_reaps_the_display_stack(self):
         child = self._sleep_child()
@@ -793,7 +830,11 @@ class DisplayLifecycleTests(unittest.TestCase):
         self.assertEqual(run["display"], 130)
         self.assertEqual(run["novnc_port"], 6080)
         start.assert_called_once_with(130, rfb_auth_file=None)
-        self.assertEqual(manager.display_at_launch, ":130")
+        # Transport-agnostic display reference (see the lifecycle test above).
+        self.assertIn(
+            manager.display_at_launch,
+            (display.x_display_ref(130, "unix"),
+             display.x_display_ref(130, "tcp")))
 
     def test_run_task_fails_without_creating_a_run_when_no_display_is_free(self):
         self.db.set_setting("display_count", "0")

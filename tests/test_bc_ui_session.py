@@ -19,9 +19,9 @@ percentages, the ``n · role · name`` element select, the badge-tap
 selection, the per-action protocol arguments (``click n``, ``fill n +
 text``, ``press key``, ``drag n + dx + dy``), the ``resume`` and
 ``cancel`` dispatch (the cancel requires the confirmation), the
-ControlError degrade (a notify, never a crash), the empty-elements
-noVNC hint (decision 1), and the noVNC iframe carrying the run's
-websockify port (decision 6). The ``running`` view is tested against a
+ ControlError degrade (a notify, never a crash), the empty-elements
+ noVNC hint (decision 1), and the noVNC iframe's same-origin
+ ``/vnc/<port>/`` src (decision 6, C6). The ``running`` view is tested against a
 real runfiles tree (the PageStatus step strip), the ``ended`` view with
 a seeded ``pause_context``.
 
@@ -34,12 +34,32 @@ M3 chunk S2.4 (the committed S2.3 tests): the **Repair recipe** link
 pause - in the waiting view's pause banner and in the ended view (the
 pause columns survive the resume) - and never for the other pause
 reasons (``wait_user`` ...).
+
+Manual task mode (5d): a waiting run whose ``pause_reason`` is
+``manual`` renders the noVNC-first **session view** instead of the
+Copilot-first pause view - the "Session" banner, the noVNC-active tabs,
+the disabled Copilot tab + the enable hint, and the session assist card
+(the live ``status`` line, the vault clipboard buttons enabled/disabled
+per the ``credentials`` flag + the unavailable hint, **Start capture**,
+**Finish session** = the protocol ``resume``, **Cancel** = the shared
+confirmation dialog). The tests drive the ``status`` payload (the line +
+the clipboard state), the ``capture_start`` dispatch (success disables the
+button "Capturing" and a capture-on payload enables the Copilot tab +
+renders the Copilot view; failure re-enables the button), the ``resume`` /
+ ``cancel`` dispatch, and the ``status`` ControlError degrade (a notify,
+never a crash). Plus the ``proposal_url`` unit cases (manual + the
+proposal file -> the editor link; no file / non-manual / missing task ->
+None). The ended view offers the **Review generated recipe** link (the
+editor with the proposal preloaded) only for an ended ``manual`` run
+whose run dir holds the proposal file - never for a non-manual pause
+(even with the file present) and never without the file.
 """
 
 import asyncio
 import base64
 import json
 import os
+import shutil
 import socket
 import sys
 import time
@@ -153,16 +173,6 @@ def test_pause_context_summary_degrades_on_missing_or_corrupt():
         {"pause_context": "[1, 2]"}) is None  # not a dict
 
 
-# ---- NOVNC_SRC_SCRIPT (the iframe src patcher, M3 decision 6) ------------
-
-def test_novnc_src_script_builds_an_absolute_url():
-    """The noVNC iframe ``src`` must be an absolute URL: the patcher
-    prefixes the ``http://`` scheme to ``window.location.hostname`` (websockify
-    serves the noVNC client on plain HTTP). A relative URL (the M3 Wave 1
-    pass regression) is resolved against the session page and 404s."""
-    assert "'http://' + window.location.hostname" in session.NOVNC_SRC_SCRIPT
-
-
 # ---- fixtures and seeds --------------------------------------------------
 
 @pytest.fixture
@@ -228,6 +238,35 @@ def _seed_ended_with_pause(db, tmp_path, result="cancelled",
     return task, run
 
 
+def _isolate_run_dir(tmp_path, monkeypatch) -> Path:
+    """Point the page's ``config.RUN_DIR`` at a per-test dir: every UI
+    test gets a fresh DB (run ids restart at 1), so the session-shared
+    ``RUN_DIR`` would leak a sibling test's runfiles into a
+    missing-file assertion."""
+    run_dir_root = tmp_path / "runs"
+    monkeypatch.setattr(config, "RUN_DIR", run_dir_root)
+    return run_dir_root
+
+
+def _seed_ended_manual(db, tmp_path, monkeypatch, with_proposal: bool):
+    """An ended **manual** run (the ``pause_reason='manual'`` column
+    survives the finish): the task in ``mode='manual'``, the run result
+    set; the trainer's proposal file lands in the isolated run's data
+    dir only when ``with_proposal`` (a capture trace without a download
+    event trains none)."""
+    run_dir_root = _isolate_run_dir(tmp_path, monkeypatch)
+    task = db.create_task("svc-g", "user1", enabled=False, mode="manual")
+    run = db.create_run(task)
+    if with_proposal:
+        run_dir = run_dir_root / str(run)
+        run_dir.mkdir(parents=True, exist_ok=True)
+        (run_dir / session.MANUAL_PROPOSAL_FILENAME).write_text(
+            "steps: []\n", encoding="utf-8")
+    db.update_run(run, result="success", ended_at="2026-10-11 08:00:00",
+                  pause_reason="manual")
+    return task, run
+
+
 def _seed_running(db, novnc_port=None):
     task = db.create_task("svc-r", "user1", enabled=False)
     run = db.create_run(task, novnc_port=novnc_port)
@@ -251,6 +290,25 @@ def _seed_waiting(db, tmp_path, novnc_port=None,
     return task, run, sock_path
 
 
+def _seed_manual_waiting(db, tmp_path, novnc_port=None):
+    """A waiting **manual** session (``pause_reason='manual'`` with the
+    bound control socket alive, the task in ``mode='manual'``): the
+    session page renders the noVNC-first session view instead of the
+    Copilot-first pause view."""
+    task = db.create_task("svc-m", "user1", enabled=False, mode="manual")
+    run = db.create_run(task, novnc_port=novnc_port)
+    deadline = (datetime.now() + timedelta(seconds=600)).strftime(
+        "%Y-%m-%d %H:%M:%S")
+    sock_path = tmp_path / f"run-{run}.sock"
+    _bind_socket(sock_path)
+    db.update_run(run, pause_reason="manual",
+                  pause_prompt="Manual session: work in noVNC, then Finish",
+                  pause_deadline_at=deadline,
+                  control_sock=str(sock_path))
+    db.set_task_status(task, "waiting")
+    return task, run, sock_path
+
+
 # ---- the stubbed control client (D3.2 shared-module pattern) ------------
 
 class StubControlClient:
@@ -258,13 +316,21 @@ class StubControlClient:
     client factory is patched to always return this instance, so every
     fetch/action in the page hits it instead of a real socket.
     ``fail_actions`` raise ``ControlError`` (the run-ended-mid-request
-    degrade path, decision 4)."""
+    degrade path, decision 4). ``status_payload`` is the manual-session
+    ``status`` response (the assist line, the clipboard state, the capture
+    flag); a ``capture_start`` flips its ``capture`` flag on (the server
+    now records, so the next status reports capture-on)."""
 
-    def __init__(self, sock_path, elements, shot_b64, fail_actions=()):
+    def __init__(self, sock_path, elements, shot_b64, fail_actions=(),
+                 status_payload=None):
         self.sock_path = sock_path
         self.elements = elements
         self.shot_b64 = shot_b64
         self.fail_actions = set(fail_actions)
+        self.status_payload = (dict(status_payload)
+                               if status_payload is not None
+                               else {"downloads": 0, "capture": False,
+                                     "credentials": False})
         self.calls: list[tuple[str, dict]] = []
 
     def request(self, action, **args):
@@ -275,13 +341,20 @@ class StubControlClient:
             return {"screenshot": self.shot_b64}
         if action == "elements":
             return {"elements": self.elements}
+        if action == "status":
+            return dict(self.status_payload)
+        if action == "capture_start":
+            self.status_payload["capture"] = True
+            return {"capture": True}
         return {}
 
 
-def _stub_control(monkeypatch, elements, shot_b64, fail_actions=()):
+def _stub_control(monkeypatch, elements, shot_b64, fail_actions=(),
+                  status_payload=None):
     """Patch the session module's client factory to one shared stub and
     return it (the call record survives the per-request factory)."""
-    client = StubControlClient("", elements, shot_b64, fail_actions)
+    client = StubControlClient("", elements, shot_b64, fail_actions,
+                               status_payload=status_payload)
     monkeypatch.setattr(session, "control_client", lambda path: client)
     return client
 
@@ -435,7 +508,10 @@ async def test_waiting_view_renders_the_overlay_and_novnc(user, testdb,
         3: "3 · button · Verify",
     }
     (html,) = user.find(marker="session-novnc").elements
-    assert 'data-novnc-port="6081"' in html.content
+    # C6: the iframe src is a same-origin URL on the UI port (the daemon
+    # serves the client and tunnels the WebSocket under the UI session).
+    assert ("src='/vnc/6081/vnc.html?autoconnect=true"
+            "&path=vnc/6081/websockify'") in html.content
     # The initial fetch hit the stub (screenshot + elements).
     assert ("screenshot", {}) in client.calls
     assert ("elements", {}) in client.calls
@@ -630,6 +706,252 @@ async def test_empty_elements_shows_the_novnc_hint(user, testdb, tmp_path,
     await user.should_not_see(marker="session-badge-1")
 
 
+# ---- the manual session waiting view (manual task mode 5d) ---------------
+
+def test_proposal_url_points_at_the_run_proposal():
+    """A ``manual`` run whose run dir holds the proposal file links the
+    recipe editor with the proposal preloaded (``?proposal=<run_id>``)."""
+    run = {"id": 4242, "pause_reason": "manual"}
+    task = {"service": "svc-m"}
+    run_dir = config.RUN_DIR / "4242"
+    run_dir.mkdir(parents=True, exist_ok=True)
+    proposal = run_dir / session.MANUAL_PROPOSAL_FILENAME
+    proposal.write_text("steps: []\n")
+    try:
+        assert (session.proposal_url(run, task)
+                == "/recipes/svc-m?proposal=4242")
+    finally:
+        shutil.rmtree(run_dir, ignore_errors=True)
+
+
+def test_proposal_url_is_none_without_the_file():
+    """No proposal file in the run dir (the trainer wrote none - the
+    trace held no download) -> no link."""
+    run = {"id": 4243, "pause_reason": "manual"}
+    task = {"service": "svc-m"}
+    assert session.proposal_url(run, task) is None
+
+
+def test_proposal_url_is_none_for_a_non_manual_pause():
+    """A non-manual pause (``step_failed``) never offers the proposal
+    link, even if a file were present."""
+    run = {"id": 4244, "pause_reason": "step_failed"}
+    task = {"service": "svc-m"}
+    assert session.proposal_url(run, task) is None
+
+
+def test_proposal_url_is_none_for_a_missing_task():
+    """A manual run whose task row is gone -> no link."""
+    run = {"id": 4245, "pause_reason": "manual"}
+    assert session.proposal_url(run, None) is None
+
+
+async def test_manual_waiting_shows_the_session_view(user, testdb, tmp_path,
+                                                     monkeypatch):
+    """A ``manual`` pause renders the session view, not the pause view:
+    the "Session" banner, the noVNC-first tabs (the noVNC panel active by
+    default, carrying the run's port), the disabled Copilot tab + the
+    enable hint, and the assist card. The initial load fetches
+    ``status``; the Copilot view is not rendered yet."""
+    client = _stub_control(
+        monkeypatch, ELEMENTS, SHOT_B64,
+        status_payload={"downloads": 0, "capture": False,
+                        "credentials": True})
+    task, run, _sock = _seed_manual_waiting(testdb, tmp_path, novnc_port=6081)
+    await _login(user, testdb)
+    await user.open(f"/runs/{run}")
+
+    (badge,) = user.find(marker="session-state").elements
+    assert badge.text == "waiting"
+    (title,) = user.find(marker="session-manual-title").elements
+    assert title.text == "Session"
+    await user.should_not_see("Paused")
+    # noVNC-first: the noVNC panel is active and carries the run's port.
+    (html,) = user.find(marker="session-novnc").elements
+    assert ("src='/vnc/6081/vnc.html?autoconnect=true"
+            "&path=vnc/6081/websockify'") in html.content
+    # The Copilot tab is disabled until capture starts.
+    (tab,) = user.find(marker="session-copilot-tab").elements
+    assert not tab.enabled
+    await user.should_see(marker="session-copilot-hint")
+    # The assist card is present; the Copilot view is not rendered yet.
+    await user.should_see(marker="session-assist")
+    await user.should_see(marker="session-capture-start")
+    await user.should_see(marker="session-finish")
+    await user.should_see(marker="session-manual-cancel")
+    await user.should_not_see(marker="session-elem-select")
+    # The initial load fetched the status payload.
+    assert ("status", {}) in client.calls
+
+
+async def test_manual_status_line_reflects_the_payload(user, testdb, tmp_path,
+                                                       monkeypatch):
+    """The assist status line and the clipboard assist follow the
+    ``status`` payload: with ``credentials`` false the clipboard buttons
+    are disabled for the whole session and the unavailable hint shows."""
+    _stub_control(
+        monkeypatch, ELEMENTS, SHOT_B64,
+        status_payload={"downloads": 3, "capture": False,
+                        "credentials": False})
+    task, run, _sock = _seed_manual_waiting(testdb, tmp_path)
+    await _login(user, testdb)
+    await user.open(f"/runs/{run}")
+
+    (line,) = user.find(marker="session-assist-status").elements
+    assert line.text == ("Downloads: 3 · Capture: off · "
+                         "Credentials: unavailable")
+    for marker in ("session-clipboard-username", "session-clipboard-password",
+                   "session-clipboard-otp"):
+        (btn,) = user.find(marker=marker).elements
+        assert not btn.enabled
+    await user.should_see(marker="session-assist-cred-hint")
+
+
+async def test_manual_clipboard_enabled_when_credentials_available(
+        user, testdb, tmp_path, monkeypatch):
+    """With ``credentials`` true (the preflight found the vault item) the
+    clipboard buttons are enabled and the unavailable hint is hidden."""
+    _stub_control(
+        monkeypatch, ELEMENTS, SHOT_B64,
+        status_payload={"downloads": 1, "capture": False,
+                        "credentials": True})
+    task, run, _sock = _seed_manual_waiting(testdb, tmp_path)
+    await _login(user, testdb)
+    await user.open(f"/runs/{run}")
+
+    (line,) = user.find(marker="session-assist-status").elements
+    assert line.text == ("Downloads: 1 · Capture: off · "
+                         "Credentials: available")
+    for marker in ("session-clipboard-username", "session-clipboard-password",
+                   "session-clipboard-otp"):
+        (btn,) = user.find(marker=marker).elements
+        assert btn.enabled
+    await user.should_not_see(marker="session-assist-cred-hint")
+
+
+async def test_manual_capture_start_enables_the_copilot(user, testdb,
+                                                        tmp_path,
+                                                        monkeypatch):
+    """Start capture records the ``capture_start`` action; on success the
+    button is disabled ("Capturing") and the capture-on status payload
+    enables the Copilot tab + renders the Copilot view (the initial fetch
+    lands immediately, not on the first ~5 s tick)."""
+    client = _stub_control(
+        monkeypatch, ELEMENTS, SHOT_B64,
+        status_payload={"downloads": 0, "capture": False,
+                        "credentials": True})
+    task, run, _sock = _seed_manual_waiting(testdb, tmp_path, novnc_port=6081)
+    await _login(user, testdb)
+    await user.open(f"/runs/{run}")
+
+    (capture,) = user.find(marker="session-capture-start").elements
+    assert capture.text == "Start capture"
+    (tab,) = user.find(marker="session-copilot-tab").elements
+    assert not tab.enabled
+    await user.should_not_see(marker="session-elem-select")
+
+    user.find(marker="session-capture-start").click()
+    await _wait(lambda: any(a == "capture_start" for a, _ in client.calls),
+                "capture_start was not dispatched")
+    assert ("capture_start", {}) in client.calls
+    # The capture-on status payload enabled the Copilot view.
+    await user.should_see(marker="session-screenshot", retries=20)
+    (capture,) = user.find(marker="session-capture-start").elements
+    assert not capture.enabled
+    assert capture.text == "Capturing"
+    (tab,) = user.find(marker="session-copilot-tab").elements
+    assert tab.enabled
+    await user.should_see(marker="session-elem-select")
+    await user.should_not_see(marker="session-copilot-hint")
+
+
+async def test_manual_capture_start_failure_reenables_the_button(
+        user, testdb, tmp_path, monkeypatch):
+    """A ``capture_start`` that fails (ControlError - the run ended
+    mid-request) re-enables the button ("Start capture") and leaves the
+    Copilot tab disabled - the page never crashes."""
+    _stub_control(
+        monkeypatch, ELEMENTS, SHOT_B64, fail_actions=("capture_start",),
+        status_payload={"downloads": 0, "capture": False,
+                        "credentials": True})
+    task, run, _sock = _seed_manual_waiting(testdb, tmp_path)
+    await _login(user, testdb)
+    await user.open(f"/runs/{run}")
+
+    user.find(marker="session-capture-start").click()
+    await _wait(lambda: user.notify.contains("capture_start failed"),
+                "the failed capture_start was not reported")
+    (capture,) = user.find(marker="session-capture-start").elements
+    assert capture.enabled
+    assert capture.text == "Start capture"
+    (tab,) = user.find(marker="session-copilot-tab").elements
+    assert not tab.enabled
+    await user.should_not_see(marker="session-elem-select")
+    # The page is alive after the failed action.
+    await user.should_see(marker="session-manual-title")
+
+
+async def test_manual_finish_session_sends_resume(user, testdb, tmp_path,
+                                                  monkeypatch):
+    """Finish session sends the protocol ``resume`` (the manual session's
+    Finish path)."""
+    client = _stub_control(
+        monkeypatch, ELEMENTS, SHOT_B64,
+        status_payload={"downloads": 2, "capture": False,
+                        "credentials": True})
+    task, run, _sock = _seed_manual_waiting(testdb, tmp_path)
+    await _login(user, testdb)
+    await user.open(f"/runs/{run}")
+
+    user.find(marker="session-finish").click()
+    await _wait(lambda: any(a == "resume" for a, _ in client.calls),
+                "the resume action was not dispatched")
+    assert ("resume", {}) in client.calls
+
+
+async def test_manual_cancel_uses_the_shared_dialog_and_dispatches(
+        user, testdb, tmp_path, monkeypatch):
+    """Cancel opens the shared confirmation dialog (the same one the pause
+    view's **Cancel run** uses); confirming it sends the protocol
+    ``cancel``."""
+    client = _stub_control(
+        monkeypatch, ELEMENTS, SHOT_B64,
+        status_payload={"downloads": 0, "capture": False,
+                        "credentials": True})
+    task, run, _sock = _seed_manual_waiting(testdb, tmp_path)
+    await _login(user, testdb)
+    await user.open(f"/runs/{run}")
+
+    user.find(marker="session-manual-cancel").click()
+    await user.should_see("Cancel the run?")
+    # Nothing is sent before the confirmation.
+    assert not any(a == "cancel" for a, _ in client.calls)
+    user.find(marker="session-cancel-confirm").click()
+    await _wait(lambda: any(a == "cancel" for a, _ in client.calls),
+                "the cancel action was not dispatched")
+    assert ("cancel", {}) in client.calls
+
+
+async def test_manual_status_control_error_degrades_to_a_notify(user, testdb,
+                                                                tmp_path,
+                                                                monkeypatch):
+    """A ControlError on the ``status`` poll (the run ended mid-request)
+    degrades to a warning notify - the page never crashes and the assist
+    card stays (the session view is intact)."""
+    _stub_control(
+        monkeypatch, ELEMENTS, SHOT_B64, fail_actions=("status",),
+        status_payload={"downloads": 0, "capture": False,
+                        "credentials": True})
+    task, run, _sock = _seed_manual_waiting(testdb, tmp_path)
+    await _login(user, testdb)
+    await user.open(f"/runs/{run}")
+
+    assert user.notify.contains("Session status refresh failed")
+    # The page is alive: the session view and the assist card are intact.
+    await user.should_see(marker="session-manual-title")
+    await user.should_see(marker="session-assist")
+
+
 # ---- the running view (M3 decision 3, the PageStatus DB pattern) ---------
 
 async def test_running_view_shows_step_screenshots_and_no_action_bar(
@@ -656,7 +978,8 @@ async def test_running_view_shows_step_screenshots_and_no_action_bar(
     await user.should_not_see(marker="session-actionbar")
     await user.should_not_see(marker="session-elem-select")
     (html,) = user.find(marker="session-novnc").elements
-    assert 'data-novnc-port="6082"' in html.content
+    assert ("src='/vnc/6082/vnc.html?autoconnect=true"
+            "&path=vnc/6082/websockify'") in html.content
 
 
 # ---- the ended view (M3 decision 3, the last pause context) ---------------
@@ -701,7 +1024,7 @@ async def test_ended_step_failed_run_offers_the_repair_recipe_link(
 
 
 async def test_ended_wait_user_run_has_no_repair_recipe_link(user, testdb,
-                                                             tmp_path):
+                                                              tmp_path):
     """A ``wait_user`` pause is not a step failure: the ended view offers
     no **Repair recipe** link (the YAML path)."""
     task, run = _seed_ended_with_pause(testdb, tmp_path,
@@ -712,6 +1035,62 @@ async def test_ended_wait_user_run_has_no_repair_recipe_link(user, testdb,
     (badge,) = user.find(marker="session-state").elements
     assert badge.text == "ended"
     await user.should_not_see(marker="session-repair")
+
+
+# ---- the ended view: the Review generated recipe link (manual 5e) --------
+
+async def test_ended_manual_run_offers_the_review_generated_recipe_link(
+        user, testdb, tmp_path, monkeypatch):
+    """The pause columns survive the finish: an ended ``manual`` run whose
+    run dir holds the trainer's proposal offers the **Review generated
+    recipe** link (the editor with the proposal preloaded)."""
+    task, run = _seed_ended_manual(testdb, tmp_path, monkeypatch,
+                                   with_proposal=True)
+    await _login(user, testdb)
+    await user.open(f"/runs/{run}")
+
+    (badge,) = user.find(marker="session-state").elements
+    assert badge.text == "ended"
+    (link,) = user.find(marker="session-proposal").elements
+    assert link.text == "Review generated recipe"
+    assert link._props["href"] == f"/recipes/svc-g?proposal={run}"
+
+
+async def test_ended_manual_run_without_the_proposal_has_no_review_link(
+        user, testdb, tmp_path, monkeypatch):
+    """An ended manual run whose capture trace held no download event (the
+    trainer wrote no proposal file) offers no **Review generated recipe**
+    link."""
+    task, run = _seed_ended_manual(testdb, tmp_path, monkeypatch,
+                                   with_proposal=False)
+    await _login(user, testdb)
+    await user.open(f"/runs/{run}")
+
+    (badge,) = user.find(marker="session-state").elements
+    assert badge.text == "ended"
+    await user.should_not_see(marker="session-proposal")
+
+
+async def test_ended_non_manual_run_has_no_review_link(user, testdb,
+                                                       tmp_path,
+                                                       monkeypatch):
+    """A non-manual ended run (``step_failed``) never offers the proposal
+    link, even with a proposal file present in its run dir; its pause
+    offers the **Repair recipe** link instead."""
+    task, run = _seed_ended_with_pause(testdb, tmp_path)
+    run_dir_root = _isolate_run_dir(tmp_path, monkeypatch)
+    run_dir = run_dir_root / str(run)
+    run_dir.mkdir(parents=True, exist_ok=True)
+    (run_dir / session.MANUAL_PROPOSAL_FILENAME).write_text(
+        "steps: []\n", encoding="utf-8")
+    await _login(user, testdb)
+    await user.open(f"/runs/{run}")
+
+    (badge,) = user.find(marker="session-state").elements
+    assert badge.text == "ended"
+    await user.should_not_see(marker="session-proposal")
+    (link,) = user.find(marker="session-repair").elements
+    assert link._props["href"] == f"/recipes/svc-p?run={run}"
 
 
 if __name__ == "__main__":

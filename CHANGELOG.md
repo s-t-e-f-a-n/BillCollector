@@ -51,6 +51,28 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   running/waiting breakdown, files collected in the last 30 days (with
   the newest date), and a live countdown to the next scheduled cron
   fire (with the task it belongs to).
+- Protected-login training: the codegen helper's `-g` is a headed
+  value-safe recorder (element metadata only - never a typed or pasted
+  value), with a vault clipboard assist (the terminal's `u` / `p` / `o`
+  commands put the task's vault value on the display clipboard for
+  `Ctrl+V`) and a post-login success-marker prompt; it assembles the
+  phased `login` block through the deterministic trainer and writes the
+  recipe only after the validation gate. The raw `playwright codegen`
+  subprocess, which wrote every fill value to disk, is retired for this
+  path. The helper's `-t` translation gains a residual-credential scan
+  (a surviving literal aborts the translation), the login split (a found
+  credential-fill section plus a success marker becomes the phased
+  `login` block, with global step renumbering), and the recipe
+  validation gate before the YAML is written.
+- Protected-login review panel: on the recipe editor's proposal view
+  (`/recipes/<service>?proposal=<run_id>`), when the run's capture trace
+  holds a credential login section (the manual session started capture
+  before logging in), a panel takes the post-login success marker (a CSS
+  selector or `role:<role>:<name>`) and an optional `max_failures`, and
+  **Train protected login** re-runs the session-end trainer on the run's
+  trace, loads the validated `login`-block proposal into the editor, and
+  writes it back to the run's proposal file. Saving still goes through
+  the existing Validate -> Save gate.
 
 ### Changed
 

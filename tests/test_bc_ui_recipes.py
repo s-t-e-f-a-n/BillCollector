@@ -44,7 +44,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "apps"))
 from billcollector import config, gitcommit  # noqa: E402
 from billcollector.db import Database  # noqa: E402
 from billcollector.orchestrator import Orchestrator  # noqa: E402
-from billcollector.runner import MANUAL_PROPOSAL_FILENAME  # noqa: E402
+from billcollector.runner import MANUAL_PROPOSAL_FILENAME, MANUAL_TRACE_FILENAME  # noqa: E402
 from billcollector.trainer import train_recipe  # noqa: E402
 from billcollector.ui import auth  # noqa: E402
 
@@ -608,31 +608,76 @@ def _proposal_trace(run_id: int) -> dict:
     }
 
 
+def _login_trace(run_id: int) -> dict:
+    """A synthetic capture trace that holds a credential-fill login
+    section (the trainer's shared detection rule): the start navigation,
+    the two credential change events (the labels match the variable
+    keyword map), the submit click + its navigation, the post-login
+    invoice click + navigation, and the download event (the trainer's
+    login-block + ``expect_download`` output)."""
+    return {
+        "run_id": run_id, "captured": True, "started_at": None,
+        "ended_at": None,
+        "events": [
+            {"type": "navigation", "url": PROPOSAL_START, "title": None,
+             "ts": 1.0, "elements": []},
+            {"type": "change", "ts": 2.0,
+             "el": {"tag": "input", "role": "textbox",
+                    "name": "Benutzername", "label": "Benutzername",
+                    "text": None, "url": PROPOSAL_START, "rect": None}},
+            {"type": "change", "ts": 3.0,
+             "el": {"tag": "input", "role": "textbox", "name": "Passwort",
+                    "label": "Passwort", "text": None,
+                    "url": PROPOSAL_START, "rect": None}},
+            {"type": "click", "ts": 4.0,
+             "el": {"tag": "button", "role": "button", "name": "Anmelden",
+                    "label": None, "text": "Anmelden",
+                    "url": PROPOSAL_START, "rect": None}},
+            {"type": "navigation", "url": PROPOSAL_PAGE, "title": None,
+             "ts": 5.0, "elements": []},
+            {"type": "click", "ts": 6.0,
+             "el": {"tag": "a", "role": "link", "name": "Rechnungen",
+                    "label": None, "text": "Rechnungen",
+                    "url": PROPOSAL_PAGE, "rect": None}},
+            {"type": "navigation", "url": PROPOSAL_LISTING, "title": None,
+             "ts": 7.0, "elements": []},
+            {"type": "download", "url": PROPOSAL_LISTING,
+             "suggested_filename": "rechnung_2026.pdf", "ts": 8.0},
+        ],
+    }
+
+
 def _seed_proposal_run(tmp_path, monkeypatch, testdb, service: str,
-                       with_proposal: bool) -> dict:
+                       with_proposal: bool, trace: dict = None) -> dict:
     """The current recipe + an ended manual run (the session page's
     **Review generated recipe** link target); the trainer's proposal
     (``train_recipe`` on the synthetic trace) is written to the run's
     data dir only when ``with_proposal`` (a trace without a download
-    event trains none). The run's data dir is isolated under ``tmp_path``
-    (every UI test gets a fresh DB, so run ids restart at 1 - the
-    session-shared ``RUN_DIR`` would leak a sibling test's proposal into
-    a missing-file assertion)."""
+    event trains none), and the capture trace file only when ``trace``
+    is given (the protected-login panel's predicate + retrain source).
+    The run's data dir is isolated under ``tmp_path`` (every UI test
+    gets a fresh DB, so run ids restart at 1 - the session-shared
+    ``RUN_DIR`` would leak a sibling test's proposal into a missing-file
+    assertion)."""
     seed = _seed_recipe(tmp_path, monkeypatch, testdb, service)
     run_dir_root = tmp_path / "runs"
     monkeypatch.setattr(config, "RUN_DIR", run_dir_root)
     run = testdb.create_run(seed["task"])
     testdb.update_run(run, result="success", ended_at="2026-10-15 08:00:00",
                       pause_reason="manual")
+    if with_proposal or trace is not None:
+        run_dir = run_dir_root / str(run)
+        run_dir.mkdir(parents=True, exist_ok=True)
     if with_proposal:
         ok, error, text = train_recipe(_proposal_trace(run), service,
                                        start_url=PROPOSAL_START)
         assert ok, error
-        run_dir = run_dir_root / str(run)
-        run_dir.mkdir(parents=True, exist_ok=True)
         (run_dir / MANUAL_PROPOSAL_FILENAME).write_text(text,
                                                         encoding="utf-8")
         seed["proposal_text"] = text
+    if trace is not None:
+        (run_dir / MANUAL_TRACE_FILENAME).write_text(
+            json.dumps(trace, ensure_ascii=False), encoding="utf-8")
     seed["run"] = run
     return seed
 
@@ -739,6 +784,180 @@ async def test_saving_a_broken_preloaded_proposal_writes_nothing(
     assert "invalid YAML" in result.text
     assert seed["path"].read_text(encoding="utf-8") == _recipe(service)
     await user.should_not_see(marker="recipe-run-now")
+
+
+# ---- C7 proposal review: the protected-login panel (?proposal=) ---------
+
+async def test_login_panel_shown_when_the_trace_has_a_login_section(
+        user, testdb, tmp_path, monkeypatch):
+    """Opened with ``?proposal=<run_id>`` whose capture trace holds a
+    credential-fill login section: the protected-login panel renders
+    above the proposal (the title, the marker input, the optional
+    max-failures input, the Train action) - the preloaded proposal
+    still keeps the wait_user login."""
+    service = "svc-loga"
+    seed = _seed_proposal_run(tmp_path, monkeypatch, testdb, service,
+                              with_proposal=True, trace=_login_trace(1))
+    await _login(user, testdb)
+    await user.open(f"/recipes/{service}?proposal={seed['run']}")
+
+    (title,) = user.find(marker="recipe-login-panel-title").elements
+    assert title.text == f"Protected login (run {seed['run']})"
+    await user.should_see(marker="recipe-login-marker")
+    await user.should_see(marker="recipe-login-failures")
+    await user.should_see(marker="recipe-login-train")
+    # The preloaded proposal is the wait_user one (no marker given yet).
+    (editor,) = user.find(marker="recipe-editor").elements
+    await user.should_see(content="Manual login (pass any challenge).")
+
+
+async def test_login_panel_hidden_without_a_login_section(user, testdb,
+                                                          tmp_path,
+                                                          monkeypatch):
+    """A run whose capture trace holds no credential fill (the plain
+    proposal trace): the protected-login panel is absent (the wait_user
+    proposal is the only outcome for that trace)."""
+    service = "svc-logb"
+    seed = _seed_proposal_run(tmp_path, monkeypatch, testdb, service,
+                              with_proposal=True,
+                              trace=_proposal_trace(1))
+    await _login(user, testdb)
+    await user.open(f"/recipes/{service}?proposal={seed['run']}")
+
+    await user.should_not_see(marker="recipe-login-panel")
+    (editor,) = user.find(marker="recipe-editor").elements
+    assert editor.value == seed["proposal_text"]
+
+
+async def test_login_panel_absent_without_a_trace_file(user, testdb,
+                                                       tmp_path,
+                                                       monkeypatch):
+    """A run with a proposal but no capture trace file on disk (a
+    corrupt/missing trace): the panel is absent, the proposal still
+    preloads."""
+    service = "svc-logc"
+    seed = _seed_proposal_run(tmp_path, monkeypatch, testdb, service,
+                              with_proposal=True)
+    await _login(user, testdb)
+    await user.open(f"/recipes/{service}?proposal={seed['run']}")
+
+    await user.should_not_see(marker="recipe-login-panel")
+    (editor,) = user.find(marker="recipe-editor").elements
+    assert editor.value == seed["proposal_text"]
+
+
+async def test_train_action_produces_the_login_block_proposal(
+        user, testdb, tmp_path, monkeypatch):
+    """The panel's **Train protected login** with a selector marker: the
+    trainer re-runs on the run's trace, the editor reloads with the
+    login-block proposal (the phased ``login`` step with the success
+    locator, the credential preparations, the submit), and the run's
+    proposal file is updated (the review link stays current)."""
+    service = "svc-logd"
+    seed = _seed_proposal_run(tmp_path, monkeypatch, testdb, service,
+                              with_proposal=True, trace=_login_trace(1))
+    await _login(user, testdb)
+    await user.open(f"/recipes/{service}?proposal={seed['run']}")
+
+    (marker,) = user.find(marker="recipe-login-marker").elements
+    marker.value = "#account-menu"
+    user.find(marker="recipe-login-train").click()
+
+    (editor,) = user.find(marker="recipe-editor").elements
+    steps = yaml.safe_load(editor.value)["services"][0]["steps"]
+    login = next(s for s in steps if s["methods"][0]["method"] == "login")
+    assert login["methods"][0]["arguments"][0] == \
+        {"success": {"selector": "#account-menu"}}
+    assert [p["methods"][-1]["arguments"][0]["value"]
+            for p in login["steps"]] == ["{{USERNAME}}", "{{PASSWORD}}"]
+    assert login["submit"]["methods"][-1]["method"] == "click"
+    (result,) = user.find(marker="recipe-result").elements
+    assert "protected-login proposal is loaded" in result.text
+    # The step tree re-rendered with the login block.
+    await user.should_see(content="Log in with the vault credentials.")
+    # The run's proposal file carries the login block now.
+    proposal_file = config.RUN_DIR / str(seed["run"]) \
+        / MANUAL_PROPOSAL_FILENAME
+    reloaded = yaml.safe_load(proposal_file.read_text(encoding="utf-8"))
+    assert any(s["methods"][0]["method"] == "login"
+               for s in reloaded["services"][0]["steps"])
+
+
+async def test_train_action_with_a_role_marker_and_max_failures(
+        user, testdb, tmp_path, monkeypatch):
+    """The ``role:<role>:<name>`` marker spelling plus an explicit
+    max_failures: the login block carries both (the budget option is an
+    argument of the login method)."""
+    service = "svc-loge"
+    seed = _seed_proposal_run(tmp_path, monkeypatch, testdb, service,
+                              with_proposal=True, trace=_login_trace(1))
+    await _login(user, testdb)
+    await user.open(f"/recipes/{service}?proposal={seed['run']}")
+
+    (marker,) = user.find(marker="recipe-login-marker").elements
+    marker.value = "role:link:Mein Account"
+    (failures,) = user.find(marker="recipe-login-failures").elements
+    failures.value = 5
+    user.find(marker="recipe-login-train").click()
+
+    (editor,) = user.find(marker="recipe-editor").elements
+    steps = yaml.safe_load(editor.value)["services"][0]["steps"]
+    login = next(s for s in steps if s["methods"][0]["method"] == "login")
+    args = login["methods"][0]["arguments"]
+    assert args[0] == {"success": {"role": "link", "name": "Mein Account"}}
+    assert {"max_failures": 5} in args
+
+
+async def test_train_action_rejects_an_invalid_marker(user, testdb, tmp_path,
+                                                      monkeypatch):
+    """An empty or malformed marker: the error is shown inline, the
+    editor keeps the preloaded wait_user proposal, and the run's
+    proposal file is untouched."""
+    service = "svc-logf"
+    seed = _seed_proposal_run(tmp_path, monkeypatch, testdb, service,
+                              with_proposal=True, trace=_login_trace(1))
+    await _login(user, testdb)
+    await user.open(f"/recipes/{service}?proposal={seed['run']}")
+
+    user.find(marker="recipe-login-train").click()
+    (result,) = user.find(marker="recipe-result").elements
+    assert "invalid success marker" in result.text
+
+    (marker,) = user.find(marker="recipe-login-marker").elements
+    marker.value = "role:onlyrole"
+    user.find(marker="recipe-login-train").click()
+    (result,) = user.find(marker="recipe-result").elements
+    assert "role:<role>:<name>" in result.text
+
+    (editor,) = user.find(marker="recipe-editor").elements
+    assert editor.value == seed["proposal_text"]
+    proposal_file = config.RUN_DIR / str(seed["run"]) \
+        / MANUAL_PROPOSAL_FILENAME
+    assert proposal_file.read_text(encoding="utf-8") == seed["proposal_text"]
+
+
+async def test_train_then_save_goes_through_the_existing_gate(
+        user, testdb, tmp_path, monkeypatch):
+    """After a successful retrain, the existing Validate -> Save flow
+    activates the login-block proposal (the file is written, the Run now
+    section is built)."""
+    service = "svc-logg"
+    testdb.set_setting("git_commit_enabled", "false")
+    seed = _seed_proposal_run(tmp_path, monkeypatch, testdb, service,
+                              with_proposal=True, trace=_login_trace(1))
+    await _login(user, testdb)
+    await user.open(f"/recipes/{service}?proposal={seed['run']}")
+
+    (marker,) = user.find(marker="recipe-login-marker").elements
+    marker.value = "#account-menu"
+    user.find(marker="recipe-login-train").click()
+    user.find(marker="recipe-save").click()
+
+    (editor,) = user.find(marker="recipe-editor").elements
+    assert seed["path"].read_text(encoding="utf-8") == editor.value
+    (result,) = user.find(marker="recipe-result").elements
+    assert "Saved" in result.text
+    assert len(user.find(marker="recipe-run-now").elements) == 1
 
 
 if __name__ == "__main__":

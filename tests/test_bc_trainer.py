@@ -256,5 +256,162 @@ class TrainerTests(unittest.TestCase):
                                        "manually, then resume"}])])
 
 
+MARKER = {"success": {"role": "link", "name": "Mein Konto", "exact": True},
+          "max_failures": 2}
+
+
+def login_events():
+    """A vodafone-style login capture: consent, credentials, a submit click
+    that triggers the post-login navigation, then the download."""
+    return [nav(START),
+            click(role="button", name="Zustimmen", text="Zustimmen",
+                  url=START),
+            change(tag="input", label="E-Mail-Adresse", url=START),
+            change(tag="input", label="Passwort", url=START),
+            click(role="button", name="Anmelden", text="Anmelden",
+                  url=START),
+            nav(LIST),
+            click(tag="a", text="Rechnung 2026", url=LIST),
+            download()]
+
+
+def terminal_fill_events():
+    """An input-triggered login: credentials then a navigation, no submit
+    click (the last fill submits)."""
+    return [nav(START),
+            change(tag="input", label="E-Mail-Adresse", url=START),
+            change(tag="input", label="Passwort", url=START),
+            nav(LIST),
+            click(tag="a", text="Rechnung 2026", url=LIST),
+            download()]
+
+
+def login_step_of(doc):
+    for step in doc["services"][0]["steps"]:
+        if any(m.get("method") == "login" for m in step.get("methods", [])):
+            return step
+    return None
+
+
+class TrainerLoginTests(unittest.TestCase):
+    def test_login_block_replaces_wait_user(self):
+        ok, error, text = train_recipe(payload(login_events()),
+                                       "kabeldeutschland", START,
+                                       login=MARKER)
+        self.assertTrue(ok, error)
+        doc = yaml.safe_load(text)
+        steps = doc["services"][0]["steps"]
+        # No wait_user anywhere: the login block replaced the skeleton step.
+        self.assertFalse(any("wait_user" in [m["method"] for m in s["methods"]]
+                             for s in steps))
+        login = login_step_of(doc)
+        self.assertIsNotNone(login)
+        # The pre-section consent click stays before the login block.
+        self.assertEqual(steps[1]["methods"][-1]["method"], "click")
+        self.assertEqual(steps[1]["description"], "Click Zustimmen")
+        self.assertEqual(steps[2], login)
+        # The login block carries the success locator and the budget option.
+        arguments = login["methods"][0]["arguments"]
+        self.assertEqual(arguments[0], {"success": MARKER["success"]})
+        self.assertEqual(arguments[1], {"max_failures": 2})
+        # Two credential preparations, then the submit click.
+        self.assertEqual(len(login["steps"]), 2)
+        self.assertEqual(login["steps"][0]["methods"][-1]["arguments"],
+                         [{"value": "{{USERNAME}}"}])
+        self.assertEqual(login["steps"][1]["methods"][-1]["arguments"],
+                         [{"value": "{{PASSWORD}}"}])
+        self.assertEqual(login["submit"]["methods"][-1]["method"], "click")
+        self.assertIn("Anmelden", str(login["submit"]))
+        # The download trigger after the login is still wrapped.
+        wrapped = [s for s in steps
+                   if any(m["method"] == "expect_download"
+                          for m in s["methods"])]
+        self.assertEqual(len(wrapped), 1)
+        # The closing step is the close.
+        self.assertEqual(steps[-1]["methods"], [{"method": "close"}])
+
+    def test_submit_click_that_navigates_is_a_click_submit(self):
+        # The submit click triggered the post-login navigation: it is kept as
+        # a click submit (via the navigation's origin_click), not misread as a
+        # terminal-fill submit, and no separate goto for that navigation is
+        # emitted (the submit performs it).
+        ok, error, text = train_recipe(payload(login_events()), "svc", START,
+                                       login=MARKER)
+        self.assertTrue(ok, error)
+        login = login_step_of(yaml.safe_load(text))
+        self.assertEqual(login["submit"]["methods"][-1]["method"], "click")
+        doc = yaml.safe_load(text)
+        self.assertFalse(any(s.get("description", "").startswith("Navigate")
+                             and LIST in str(s.get("methods", []))
+                             for s in doc["services"][0]["steps"]))
+
+    def test_no_marker_keeps_wait_user(self):
+        ok, error, text = train_recipe(payload(login_events()), "svc", START)
+        self.assertTrue(ok, error)
+        doc = yaml.safe_load(text)
+        self.assertIsNone(login_step_of(doc))
+        self.assertTrue(any("wait_user" in [m["method"] for m in s["methods"]]
+                            for s in doc["services"][0]["steps"]))
+
+    def test_marker_without_credential_fill_keeps_wait_user(self):
+        events = [nav(START),
+                  click(tag="a", text="Rechnung 2026", url=LIST),
+                  download()]
+        ok, error, text = train_recipe(payload(events), "svc", START,
+                                       login=MARKER)
+        self.assertTrue(ok, error)
+        doc = yaml.safe_load(text)
+        self.assertIsNone(login_step_of(doc))
+        self.assertTrue(any("wait_user" in [m["method"] for m in s["methods"]]
+                            for s in doc["services"][0]["steps"]))
+        self.assertIn("no credential fill", doc["services"][0]["description"])
+
+    def test_invalid_marker_rejected_before_proposal(self):
+        for marker in ({}, {"success": "nope"},
+                       {"success": {"role": "link", "bogus": "x"}},
+                       {"success": {"selector": "#a"}, "max_failures": 0}):
+            ok, error, text = train_recipe(payload(login_events()), "svc",
+                                           START, login=marker)
+            self.assertFalse(ok)
+            self.assertTrue(error)
+            self.assertIsNone(text)
+
+    def test_terminal_fill_submit(self):
+        ok, error, text = train_recipe(payload(terminal_fill_events()), "svc",
+                                       START, login={"success": {
+                                           "selector": "#account"}})
+        self.assertTrue(ok, error)
+        login = login_step_of(yaml.safe_load(text))
+        self.assertIsNotNone(login)
+        # One preparation (the username), the password fill is the submit.
+        self.assertEqual(len(login["steps"]), 1)
+        self.assertEqual(login["steps"][0]["methods"][-1]["arguments"],
+                         [{"value": "{{USERNAME}}"}])
+        self.assertEqual(login["submit"]["methods"][-1]["method"], "fill")
+        self.assertEqual(login["submit"]["methods"][-1]["arguments"],
+                         [{"value": "{{PASSWORD}}"}])
+        vok, verror, _ = validate_recipe(text)
+        self.assertTrue(vok, verror)
+
+    def test_challenge_events_skipped_with_login(self):
+        events = [nav(START),
+                  click(tag="button", text="Verify",
+                        url="https://challenges.cloudflare.com/"
+                            "cdn-cgi/challenge-platform/turn"),
+                  change(tag="input", label="E-Mail-Adresse", url=START),
+                  change(tag="input", label="Passwort", url=START),
+                  click(role="button", name="Anmelden", text="Anmelden",
+                        url=START),
+                  nav(LIST),
+                  click(tag="a", text="Rechnung 2026", url=LIST),
+                  download()]
+        ok, error, text = train_recipe(payload(events), "svc", START,
+                                       login=MARKER)
+        self.assertTrue(ok, error)
+        doc = yaml.safe_load(text)
+        self.assertNotIn("Verify", str(doc))
+        self.assertIsNotNone(login_step_of(doc))
+
+
 if __name__ == "__main__":
     unittest.main()

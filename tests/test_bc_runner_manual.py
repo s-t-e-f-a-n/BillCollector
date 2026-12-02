@@ -1901,7 +1901,7 @@ class TrainerHookTests(unittest.TestCase):
         self.assertEqual(exit_code, 0)
         self.assertEqual(self.db.get_run(1)["result"], "success")
         # The trace was written with the injected click + download.
-        trace_path = config.RUN_DIR / "1" / runner._MANUAL_TRACE_FILENAME
+        trace_path = config.RUN_DIR / "1" / runner.MANUAL_TRACE_FILENAME
         payload = json.loads(trace_path.read_text(encoding="utf-8"))
         self.assertTrue(payload["captured"])
         self.assertEqual([e["type"] for e in payload["events"]
@@ -1955,7 +1955,7 @@ class TrainerHookTests(unittest.TestCase):
             thread.join(timeout=40)
             self.assertFalse(thread.is_alive())
         self.assertEqual(exit_code, 0)
-        trace_path = config.RUN_DIR / "1" / runner._MANUAL_TRACE_FILENAME
+        trace_path = config.RUN_DIR / "1" / runner.MANUAL_TRACE_FILENAME
         payload = json.loads(trace_path.read_text(encoding="utf-8"))
         self.assertTrue(payload["captured"])
         self.assertFalse(any(e.get("type") == "download"
@@ -1984,7 +1984,7 @@ class TrainerHookTests(unittest.TestCase):
         run = self.db.get_run(1)
         self.assertEqual(run["result"], "needs_attention")
         self.assertEqual(run["pause_reason"], "manual")
-        trace_path = config.RUN_DIR / "1" / runner._MANUAL_TRACE_FILENAME
+        trace_path = config.RUN_DIR / "1" / runner.MANUAL_TRACE_FILENAME
         payload = json.loads(trace_path.read_text(encoding="utf-8"))
         self.assertTrue(payload["captured"])
         self.assertTrue(any(e.get("type") == "download"
@@ -2027,7 +2027,7 @@ class TrainerHookTests(unittest.TestCase):
         self.assertEqual(fake_pw.stop_calls, 1)
         # The trace was still written (the attach had landed before the
         # death); no download event, so no proposal.
-        trace_path = config.RUN_DIR / "1" / runner._MANUAL_TRACE_FILENAME
+        trace_path = config.RUN_DIR / "1" / runner.MANUAL_TRACE_FILENAME
         payload = json.loads(trace_path.read_text(encoding="utf-8"))
         self.assertTrue(payload["captured"])
         proposal_path = (config.RUN_DIR / "1"
@@ -2039,7 +2039,7 @@ class TrainerHookTests(unittest.TestCase):
     # -- the hook itself ---------------------------------------------------
 
     def _write_trace(self, run_id, payload):
-        path = config.RUN_DIR / str(run_id) / runner._MANUAL_TRACE_FILENAME
+        path = config.RUN_DIR / str(run_id) / runner.MANUAL_TRACE_FILENAME
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(payload), encoding="utf-8")
         return path

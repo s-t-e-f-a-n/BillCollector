@@ -36,6 +36,18 @@ trace held a download event) with a banner - the editor stays fully
 editable (the operator fine-tunes), and the existing Validate -> Save
 -> git commit flow activates it. A missing run or a run without a
 proposal file shows a hint and the current recipe instead.
+
+C7 proposal review: on the same ``?proposal=<run_id>``, when the run's
+capture trace holds a credential-fill login section (the trainer's
+shared detection rule), a **protected-login panel** renders above the
+proposal: the post-login success marker input (a CSS selector, or
+``role:<role>:<name>``) plus an optional ``max_failures``, and a
+**Train protected login** action that re-runs the session-end trainer
+on the run's trace with the marker (the trace stays in the run's data
+dir), writes the validated login-block proposal back to the run's
+proposal file, and reloads it into the editor. Without the panel, the
+preloaded proposal keeps the manual ``wait_user`` login; saving always
+goes through the existing ``save_recipe`` gate.
 """
 
 import json
@@ -46,10 +58,12 @@ from nicegui import ui
 
 from .. import config, gitcommit
 from ..db import Database
+from ..login import validate_success
 from ..orchestrator import Orchestrator
-from ..runner import MANUAL_PROPOSAL_FILENAME
 from ..recipes import (apply_candidate_to_step, load_recipe, parse_steps,
-                       repair_target, save_recipe, validate_recipe)
+                        repair_target, save_recipe, validate_recipe)
+from ..runner import MANUAL_PROPOSAL_FILENAME, MANUAL_TRACE_FILENAME
+from ..trainer import train_recipe, trace_has_login_section
 from .auth import require_auth
 from .layout import build_layout
 from .runfiles import runfile_url
@@ -127,6 +141,54 @@ def failure_panel_data(run) -> dict:
         "shot_url": runfile_url(shot_path),
         "candidates": candidates,
     }
+
+
+def protected_login_panel_data(run, service) -> dict:
+    """The protected-login panel's visibility data (C7 proposal
+    review), read from the run's capture trace.
+
+    The panel is offered only when the run's ``capture_trace.json``
+    maps to items holding a credential-fill login section (the
+    trainer's shared detection rule, ``trace_has_login_section``):
+    that is the case where the preloaded ``wait_user`` proposal can be
+    upgraded to the phased ``login`` block. A missing or unparsable
+    trace - or a trace without a login section - yields no panel
+    (``{"has_login_section": False}``), never an error."""
+    if run is None:
+        return {"has_login_section": False}
+    trace_path = config.RUN_DIR / str(run["id"]) / MANUAL_TRACE_FILENAME
+    try:
+        trace = json.loads(trace_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {"has_login_section": False}
+    return {"has_login_section": trace_has_login_section(trace, service)}
+
+
+def parse_marker_input(raw):
+    """The panel's success-marker input into a login marker.
+
+    ``raw`` is the terminal-free equivalent of the helper's prompt: a
+    ``role:<role>:<name>`` value yields a role + name marker, anything
+    else a CSS selector. Returns ``(login, error)``: ``login`` is the
+    marker dict (``{"success": {...}}``) or None, ``error`` a string
+    (the empty input is an error - the Train action requires a
+    marker). The parsed marker is validated with
+    ``login.validate_success`` before it is returned."""
+    raw = (raw or "").strip()
+    if not raw:
+        return None, "enter a success marker"
+    if raw.lower().startswith("role:"):
+        parts = raw.split(":", 2)
+        if len(parts) != 3 or not parts[1].strip() or not parts[2].strip():
+            return None, "the role marker needs the form role:<role>:<name>"
+        success = {"role": parts[1].strip(), "name": parts[2].strip()}
+    else:
+        success = {"selector": raw}
+    try:
+        validate_success(success)
+    except ValueError as error:
+        return None, str(error)
+    return {"success": success}, None
 
 
 def _locator_text(entry) -> str:
@@ -227,6 +289,95 @@ def register_recipe_editor(db: Database, orchestrator: Orchestrator) -> None:
         elif proposal_hint is not None:
             ui.label(proposal_hint).classes("text-slate-400") \
                 .mark("recipe-proposal-hint")
+
+        # ---- Protected-login panel (?proposal=, C7 review) ---------------
+        login_panel = (protected_login_panel_data(proposal_run, service)
+                       if proposal_run is not None else None)
+        if login_panel is not None and login_panel["has_login_section"]:
+            with ui.card().classes(
+                    "w-full border border-slate-800 bg-sky-500/10") \
+                    .mark("recipe-login-panel"):
+                ui.label(
+                    f"Protected login (run {proposal_run_id})").classes(
+                        "text-sky-300 text-h6") \
+                    .mark("recipe-login-panel-title")
+                ui.label(
+                    "The session trace holds a credential login. Give a "
+                    "post-login success marker - an element visible ONLY "
+                    "when logged in (absent on the logged-out login "
+                    "page) - to assemble the phased login block; without "
+                    "it the proposal keeps the manual wait_user login."
+                ).classes("text-slate-400")
+                with ui.row().classes("w-full items-center gap-2"):
+                    marker_input = ui.input(
+                        "Success marker",
+                        placeholder="#account-menu or role:link:Mein "
+                                    "Account").classes(
+                            "flex-grow font-mono").mark(
+                                "recipe-login-marker")
+                    failures_input = ui.number(
+                        "Max failures (optional)", value=None, min=1) \
+                        .classes("w-40").mark("recipe-login-failures")
+                    train_btn = ui.button("Train protected login") \
+                        .props("no-caps dense color=primary") \
+                        .mark("recipe-login-train")
+
+            def on_train(_e=None) -> None:
+                """The panel's Train action (C7 review): re-run the
+                session-end trainer on the run's trace with the given
+                success marker (and optional max_failures); the
+                validated login-block proposal replaces the editor
+                content and is written back to the run's proposal file
+                (the review link stays current). Saving still goes
+                through the existing Validate -> Save gate."""
+                login, error = parse_marker_input(marker_input.value)
+                if error is not None:
+                    set_result(f"invalid success marker: {error}", False)
+                    return
+                raw_failures = failures_input.value
+                if raw_failures not in (None, ""):
+                    try:
+                        max_failures = int(raw_failures)
+                    except (TypeError, ValueError):
+                        set_result("max failures must be a positive "
+                                   "integer", False)
+                        return
+                    if max_failures < 1:
+                        set_result("max failures must be a positive "
+                                   "integer", False)
+                        return
+                    login["max_failures"] = max_failures
+                trace_path = (config.RUN_DIR / str(proposal_run_id)
+                              / MANUAL_TRACE_FILENAME)
+                try:
+                    trace = json.loads(
+                        trace_path.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    set_result(
+                        "the run's capture trace is missing or "
+                        "unreadable; the protected-login panel needs it",
+                        False)
+                    return
+                task = db.get_task(proposal_run["task_id"])
+                start_url = task["start_url"] if task is not None else None
+                ok, error, text = train_recipe(trace, service, start_url,
+                                               login=login)
+                if not ok:
+                    set_result(f"training failed: {error}", False)
+                    return
+                try:
+                    (config.RUN_DIR / str(proposal_run_id)
+                     / MANUAL_PROPOSAL_FILENAME).write_text(
+                         text, encoding="utf-8")
+                except OSError:
+                    pass  # the editor still carries the new proposal
+                editor.value = text
+                render_tree()
+                set_result(
+                    "The protected-login proposal is loaded - review, "
+                    "then Validate and Save.", True)
+
+            train_btn.on("click", on_train)
 
         # ---- Failure panel (?run=<run_id>, M3 S2.3, decision 7) ----------
         run_param = request.query_params.get("run")

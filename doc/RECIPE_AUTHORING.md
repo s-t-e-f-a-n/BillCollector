@@ -117,6 +117,62 @@ standalone step with a clear prompt. When you add `until`, prefer a tested
 normalization is part of the pending validation correction. A manual checkpoint
 does not grant automatic retries or count manual submissions in the login budget.
 
+## Training a protected-login recipe
+
+A trained recipe can carry the phased [protected login](SAFE_LOGIN.md)
+instead of a manual checkpoint. Two paths produce the proposal; both record
+element metadata only, never a field value.
+
+- **Helper recorder (offline/dev).**
+  `apps/helpers/BillCollectorCreateRecipe_pw.py -g --url <login URL> --service
+  <name>` opens a headed recorder on the login URL. Record the full flow:
+  pass any challenge, log in, navigate to the document, and trigger the
+  download. The credentials are offered to the display clipboard like the
+  manual session's assist: the terminal prompt takes `u` (username), `p`
+  (password), `o` (TOTP) - `Ctrl+V` pastes, `c` clears, `q` finishes. The raw
+  `playwright codegen` subprocess is retired for this path because it writes
+  every fill value to disk. After `q`, give the success marker (below); the
+  recorder assembles the phased `login` block, validates the recipe, and
+  writes `recipe-pw__<service>.yaml`.
+- **Manual session (in-service).** Run the task in manual mode and press
+  **Start capture** *before* you log in - right after passing the challenge:
+  the capture trace then holds the credential fills, and the session-end
+  trainer proposes the phased `login` block instead of the `wait_user`
+  checkpoint. The proposal's review page
+  (`/recipes/<service>?proposal=<run_id>`) shows a protected-login panel with
+  the success-marker input and a **Train protected login** action that re-runs
+  the trainer on the run's trace with your marker. A capture started after the
+  login - or no marker given - keeps the manual `wait_user` login.
+
+**Finding the success marker.** The marker is an element visible only in the
+authenticated state - typically the account menu or profile link. Verify it is
+absent on the logged-out login page (a marker visible there defeats the whole
+protection: an unauthenticated run would skip the block), and stable across
+runs (prefer a semantic selector such as `#account-menu` or
+`role:link:Mein Account` over generated class names).
+
+**Budget and timeouts.** `max_failures` (default 2) is how many consecutive
+failed login transactions the persistent budget allows before the task
+blocks. `timeout_ms` (default 10000) bounds how long the runner waits for the
+success marker after a submission. `session_timeout_ms` (default 1000) is the
+grace window that checks for an already-authenticated session before the
+transaction starts: a visible marker skips the whole block and resets the
+budget.
+
+**Single phase vs. `phases`.** Both paths assemble the single-phase block: one
+preparation chain ending in `fill` plus one submit (`click`,
+`press(key=Enter)`, or the terminal fill for a portal that submits when the
+credential field is filled). A portal that takes password and TOTP in separate
+forms needs ordered `phases` with intermediate success markers - hand-write
+that structure per the [phased-login contract](SAFE_LOGIN.md); the trainers
+do not generate multi-phase blocks.
+
+**Bot-challenge caveat.** The protected login protects the credential
+submission; it does not pass a per-run bot challenge. A portal that re-presents
+a challenge on every visit cannot be automated through the recipe - keep the
+task in manual mode (the freenet pattern); the manual session's profile still
+carries the login across runs.
+
 ## Pagination, empty lists and downloads
 
 | Need | Action and proof |

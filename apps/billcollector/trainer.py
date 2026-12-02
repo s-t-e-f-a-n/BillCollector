@@ -29,6 +29,8 @@ from urllib.parse import urlsplit
 
 from helpers import VARIABLE_LABELS
 
+from .login import validate_success
+from .login_assembly import build_login_step
 from .recipes import validate_recipe
 from .redaction import sanitize_url
 
@@ -49,7 +51,7 @@ _CLICK_ROLES = frozenset({
 _GOTO_SCHEMES = frozenset({"http", "https"})
 
 
-def train_recipe(trace, service, start_url=None):
+def train_recipe(trace, service, start_url=None, login=None):
     """Deterministic capture trace -> recipe YAML proposal.
 
     ``trace`` is the parsed ``capture_trace.json`` payload (the runner's
@@ -59,6 +61,16 @@ def train_recipe(trace, service, start_url=None):
     trace never raises: an untrainable trace is a result. The trace must
     hold at least one download event (a trace without downloads has no
     collection flow to train) and at least one mappable event.
+
+    ``login`` (optional) is a protected-login marker: a dict with a
+    ``success`` locator (one of ``login.SUCCESS_KEYS``) and optional positive
+    ``max_failures`` / ``timeout_ms`` / ``session_timeout_ms``. When the
+    trace holds a login section **and** a marker is supplied, the
+    ``wait_user`` login skeleton step is replaced by the assembled phased
+    ``login`` block (the shared detection rule); without a marker - or with
+    no login section in the trace - the proposal keeps today's ``wait_user``
+    step, so the existing flow is a no-change regression. An invalid marker
+    is rejected before the proposal is built.
     """
     if not isinstance(trace, dict):
         return False, "trace is not a capture payload", None
@@ -67,15 +79,49 @@ def train_recipe(trace, service, start_url=None):
         return False, "trace has no events list", None
     if not any(isinstance(e, dict) and e.get("type") == "download" for e in events):
         return False, "trace has no download events", None
+    return assemble_events(events, service, start_url, login=login,
+                           description_base=(
+                               f"Generated from manual capture "
+                               f"(run {trace.get('run_id')})"))
+
+
+def assemble_events(events, service, start_url=None, login=None,
+                    description_base="Generated from a capture"):
+    """The shared capture-events -> validated-recipe-YAML assembly core.
+
+    Used by the manual-capture trainer (:func:`train_recipe`) and the offline
+    codegen helper's value-safe recorder (the same event shape, one trainer
+    maps both). Maps the events to items, detects the login section (when a
+    ``login`` marker is supplied), builds the step list (with the assembled
+    protected-login block when a section is found), and gates the result
+    through :func:`billcollector.recipes.validate_recipe`. Returns
+    ``(ok, error, text)``: on success ``text`` is the validated proposal
+    YAML; on failure ``error`` is a structured message and ``text`` is
+    None. A malformed stream never raises: an untrainable stream is a
+    result. ``description_base`` is the provenance prefix of the proposal's
+    service description (the caller decides: manual capture vs. the
+    recorder); the "review, then save to activate" suffix and the skip
+    notes are appended here.
+    """
     key = _service_key(service)
     if not key:
         return False, "no service name for the recipe", None
     items, notes = _map_events(events, key)
     if not items:
         return False, "trace has no mappable events (all skipped)", None
-    steps = _build_steps(items, key, start_url)
-    description = (f"Generated from manual capture (run {trace.get('run_id')}) "
-                   "- review, then save to activate")
+    login_section = None
+    if login is not None:
+        ok, error = _validate_login_marker(login)
+        if not ok:
+            return False, error, None
+        login_section = _find_login_section(items)
+        if login_section is None:
+            notes.append("login marker supplied but the trace has no "
+                         "credential fill; keeping the wait_user login step")
+    steps = _build_steps(items, key, start_url,
+                         login=login if login_section is not None else None,
+                         login_section=login_section)
+    description = f"{description_base} - review, then save to activate"
     if notes:
         description += "; " + "; ".join(notes[:5])
         if len(notes) > 5:
@@ -91,6 +137,23 @@ def train_recipe(trace, service, start_url=None):
     if not ok:
         return False, f"generated recipe does not validate: {error}", None
     return True, None, text
+
+
+def trace_has_login_section(trace, service):
+    """Whether the trace maps to items holding a credential-fill login
+    section (the shared detection rule of :func:`assemble_events`).
+
+    ``trace`` is the parsed capture-trace payload (the runner's
+    ``capture_trace.json`` or the recorder's sidecar - anything with an
+    ``events`` list); ``service`` feeds the mapping's prompts. The
+    proposal review panel's visibility predicate and the value-safe
+    recorder's marker-prompt gate. A malformed trace is False, never an
+    error."""
+    events = trace.get("events") if isinstance(trace, dict) else None
+    if not isinstance(events, list):
+        return False
+    items, _notes = _map_events(events, _service_key(service) or service)
+    return _find_login_section(items) is not None
 
 
 def _service_key(service):
@@ -241,7 +304,12 @@ def _map_navigation(i, event, events, produced, items, notes):
             if item["kind"] == "click":
                 if item["wrapped"]:
                     return None  # download trigger: the navigation is its side effect
-                items[index] = {"kind": "goto", "url": url, "wrapped": False}
+                # The navigation is the click's side effect: replay it as a
+                # goto, but keep the originating click (``origin_click``) so
+                # the login-section rule can recognise a submit click that
+                # triggered the navigation (the click, not the fill, submits).
+                items[index] = {"kind": "goto", "url": url, "wrapped": False,
+                                "origin_click": item}
                 return index
     items.append({"kind": "goto", "url": url, "wrapped": False})
     return len(items) - 1
@@ -314,27 +382,111 @@ def _mark_download_trigger(items, service):
                   "prompt": f"{service}: trigger the download manually, then resume"})
 
 
-def _build_steps(items, service, start_url):
-    """The step list: the ``goto`` + ``wait_user`` skeleton, the mapped
-    items, and the closing ``close`` (step numbers continue through the
-    ``expect_download`` nesting, as in the shipped recipes)."""
-    steps = []
-    counter = {"n": 0}
+# Fill values that mark a credential field (the codegen helper's variable map
+# produces these); a run of them plus the submit is the login section.
+_CREDENTIAL_VALUES = frozenset({"{{USERNAME}}", "{{PASSWORD}}", "{{OTP}}"})
 
-    def step_number():
-        counter["n"] += 1
-        return counter["n"]
 
-    url = sanitize_url(start_url) if isinstance(start_url, str) and start_url.strip() else None
-    if url:
-        steps.append({"step": step_number(), "description": f"Open {url}",
-                      "methods": [{"method": "goto",
-                                   "arguments": [{"url": url}]}]})
-    steps.append({"step": step_number(),
-                  "description": "Manual login (pass any challenge).",
-                  "methods": [{"method": "wait_user", "arguments": [{
-                      "prompt": (f"{service}: log in manually (pass any "
-                                 "challenge), then resume")}]}]})
+def _is_credential_fill(item):
+    return item["kind"] == "fill" and item.get("value") in _CREDENTIAL_VALUES
+
+
+def _find_login_section(items):
+    """The login section of a mapped item stream, per the shared rule.
+
+    Returns ``(start, end, preparations, submit)`` where the section covers
+    ``items[start:end]`` (the submit included): it starts at the first
+    credential fill and ends at the first click after the credential fills
+    (that click is the submit). A ``goto`` that replaced such a click (it
+    carries the ``origin_click``) counts as that click - the submit triggered
+    the navigation. When no click follows (the last credential fill is
+    followed by a plain navigation), the last credential fill is the
+    terminal-fill submit (input-triggered submission). None when the stream
+    holds no credential fill."""
+    start = next((i for i, item in enumerate(items)
+                  if _is_credential_fill(item)), None)
+    if start is None:
+        return None
+    end = start
+    while end < len(items) and _is_credential_fill(items[end]):
+        end += 1
+    if end < len(items):
+        item = items[end]
+        if item["kind"] == "click":
+            return start, end + 1, items[start:end], item
+        if item["kind"] == "goto" and item.get("origin_click") is not None:
+            return start, end + 1, items[start:end], item["origin_click"]
+    return start, end, items[start:end - 1], items[end - 1]
+
+
+def _validate_login_marker(login):
+    """Check the caller-supplied login marker before building the proposal.
+
+    ``login`` must be a dict with a ``success`` locator that passes
+    ``login.validate_success``; the optional ``max_failures`` /
+    ``timeout_ms`` / ``session_timeout_ms`` entries must be positive
+    integers. Returns ``(ok, error)`` - an invalid marker is a reported
+    error before the proposal is built (the builder re-checks on assembly).
+    """
+    if not isinstance(login, dict) or not isinstance(login.get("success"), dict):
+        return False, ("the login marker must be a dict with a 'success' "
+                       "locator (selector, or role + name)")
+    try:
+        validate_success(login["success"])
+    except ValueError as error:
+        return False, f"invalid login success marker: {error}"
+    for key in ("max_failures", "timeout_ms", "session_timeout_ms"):
+        if key in login:
+            value = login[key]
+            if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+                return False, f"login {key} must be a positive integer"
+    return True, None
+
+
+def _login_block(preparations, submit, login, step_number):
+    """The assembled protected-login step for a detected login section.
+
+    ``preparations`` are the credential-fill items, ``submit`` the submit
+    item (a click, or the terminal fill for input-triggered submission),
+    and ``login`` the validated marker dict (``success`` + optional budget
+    options). The items are converted to step dicts and handed to the shared
+    builder, which numbers them (from the caller's shared counter) and
+    self-validates the block."""
+    prep_steps = []
+    for item in preparations:
+        label = item["label"] or "the field"
+        prep_steps.append({
+            "description": f"Fill {label} for the login.",
+            "methods": item["methods"] + [{
+                "method": "fill",
+                "arguments": [{"value": item["value"]}]}]})
+    if submit["kind"] == "click":
+        submit_step = {"description": "Submit the login form.",
+                       "methods": submit["methods"] + [{"method": "click"}]}
+    else:  # terminal fill (input-triggered submission)
+        label = submit["label"] or "the field"
+        submit_step = {
+            "description": f"Fill {label} to submit the login.",
+            "methods": submit["methods"] + [{
+                "method": "fill",
+                "arguments": [{"value": submit["value"]}]}]}
+    return build_login_step(
+        step_number,
+        success=login["success"],
+        preparations=prep_steps,
+        submit=submit_step,
+        max_failures=login.get("max_failures"),
+        timeout_ms=login.get("timeout_ms"),
+        session_timeout_ms=login.get("session_timeout_ms"))
+
+
+def _append_item_steps(steps, items, step_number):
+    """Append the mapped items as steps (the trainer's step mapping core).
+
+    ``goto``/``click`` items become plain steps (a ``wrapped`` item is the
+    download trigger, wrapped in ``expect_download``); ``fill`` and
+    ``waituser`` items become their own steps. Step numbers come from the
+    caller's shared counter."""
     for item in items:
         if item["kind"] == "goto":
             methods = [{"method": "goto", "arguments": [{"url": item["url"]}]}]
@@ -346,9 +498,9 @@ def _build_steps(items, service, start_url):
             label = item["label"] or "the field"
             steps.append({"step": step_number(),
                           "description": f"Fill {label}: {item['value']}",
-                          "methods": item["methods"] + [{
-                              "method": "fill",
-                              "arguments": [{"value": item["value"]}]}]})
+                           "methods": item["methods"] + [{
+                               "method": "fill",
+                               "arguments": [{"value": item["value"]}]}]})
             continue
         else:  # waituser
             steps.append({"step": step_number(), "description": item["prompt"],
@@ -366,6 +518,42 @@ def _build_steps(items, service, start_url):
         else:
             steps.append({"step": step_number(),
                           "description": description, "methods": methods})
+
+
+def _build_steps(items, service, start_url, login=None, login_section=None):
+    """The step list: the ``goto`` skeleton, the mapped items, and the
+    closing ``close`` (step numbers continue through the ``expect_download``
+    nesting, as in the shipped recipes).
+
+    Without a ``login_section`` the ``wait_user`` login skeleton step is
+    emitted (today's behavior). With a ``login_section`` (a detected login
+    section plus a validated ``login`` marker), the ``wait_user`` is replaced
+    by the assembled protected-login block: the pre-section items stay before
+    it, the post-section items after it."""
+    steps = []
+    counter = {"n": 0}
+
+    def step_number():
+        counter["n"] += 1
+        return counter["n"]
+
+    url = sanitize_url(start_url) if isinstance(start_url, str) and start_url.strip() else None
+    if url:
+        steps.append({"step": step_number(), "description": f"Open {url}",
+                      "methods": [{"method": "goto",
+                                   "arguments": [{"url": url}]}]})
+    if login_section is not None:
+        start, end, preparations, submit = login_section
+        _append_item_steps(steps, items[:start], step_number)
+        steps.append(_login_block(preparations, submit, login, step_number))
+        _append_item_steps(steps, items[end:], step_number)
+    else:
+        steps.append({"step": step_number(),
+                      "description": "Manual login (pass any challenge).",
+                      "methods": [{"method": "wait_user", "arguments": [{
+                          "prompt": (f"{service}: log in manually (pass any "
+                                     "challenge), then resume")}]}]})
+        _append_item_steps(steps, items, step_number)
     steps.append({"step": step_number(), "description": "Close the page.",
                   "methods": [{"method": "close"}]})
     return steps

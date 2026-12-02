@@ -1,6 +1,5 @@
 import sys
 import os
-import subprocess
 import re
 import logging
 import yaml
@@ -9,6 +8,27 @@ import argparse
 from BillCollectorHelpers import *
 
 logger = logging.getLogger(__name__)
+
+# The -t path's login split reuses the shared phased-login builder and the
+# recipe gate. The value-safe recorder (wired via -g) imports the daemon's
+# deterministic trainer itself. The daemon package lives in the app directory
+# (APP_DIR); make it importable. When it is not importable the helper degrades
+# gracefully: the legacy -t translation still works (with a residual-
+# credential scan) but without the login split or the daemon validation gate
+# (a jsonschema fallback is used instead, with a warning).
+if APP_DIR not in sys.path:
+    sys.path.insert(0, APP_DIR)
+try:
+    from billcollector.login_assembly import build_login_step
+    from billcollector.recipes import validate_recipe
+    _HAVE_DAEMON = True
+except Exception:  # the daemon package is not importable in this environment
+    _HAVE_DAEMON = False
+
+# Credential fill values (the variable map's output): a run of these plus the
+# submit is the login section (the shared login-split rule, step level for the
+# -t path).
+_CREDENTIAL_VALUES = frozenset({"{{USERNAME}}", "{{PASSWORD}}", "{{OTP}}"})
 
 # --- YAML helper classes for double-quoted strings ---
 class DoubleQuoted(str):
@@ -253,18 +273,23 @@ def get_user_choice(argument, suggested_replacement):
             return argument
 
 def process_fill_methods(filename: str):
-    """Process `.fill(...)` lines, suggest full-line based replacements, and update the file content."""
+    """Process `.fill(...)` lines, suggest full-line based replacements, and update the file content.
+
+    Returns True when the residual-credential scan is clean (no fill keeps a
+    literal, non-variable value), False otherwise (including a read/write
+    failure). A surviving literal aborts the translation: the code file is
+    gitignored, but a credential must not survive the mapping."""
     if not os.path.exists(filename):
         logger.error(f"Error: File '{filename}' does not exist.")
-        return
-    
+        return False
+
     try:
         with open(filename, "r", encoding="utf-8") as file:
             lines = file.readlines()
     except Exception as e:
         logger.error(f"Error while reading the file: {e}")
-        return
-    
+        return False
+
     modified_lines = []
 
     # Define regex pattern inside the function
@@ -276,13 +301,18 @@ def process_fill_methods(filename: str):
 
         if match:
             argument = match.group(2)  # First argument inside `.fill(...)`
-            suggested_replacement = find_best_replacement(line)
+            if argument in VARIABLE_LABELS:
+                # Already mapped (a previous run replaced the value): leave it
+                # untouched so the translation stays idempotent on re-runs.
+                pass
+            else:
+                suggested_replacement = find_best_replacement(line)
 
-            print(f"\nFound security critical line: {line.strip()}")  # Display full line once
-            replacement = get_user_choice(argument, suggested_replacement)
+                print(f"\nFound security critical line: {line.strip()}")  # Display full line once
+                replacement = get_user_choice(argument, suggested_replacement)
 
-            # Replace only the `.fill(...)` argument in the line
-            modified_line = modified_line.replace(f'"{argument}"', f'"{replacement}"').replace(f"'{argument}'", f"'{replacement}'")
+                # Replace only the `.fill(...)` argument in the line
+                modified_line = modified_line.replace(f'"{argument}"', f'"{replacement}"').replace(f"'{argument}'", f"'{replacement}'")
 
         modified_lines.append(modified_line)
 
@@ -293,22 +323,213 @@ def process_fill_methods(filename: str):
         logger.info(f"Updated file '{filename}' successfully.")
     except Exception as e:
         logger.error(f"Error while saving the file: {e}")
+        return False
+
+    # Residual-credential scan: no fill may keep a literal (non-variable)
+    # value after the mapping. Line numbers only - a surviving literal is a
+    # credential and is never echoed back.
+    try:
+        with open(filename, "r", encoding="utf-8") as file:
+            content = file.read()
+    except Exception as e:
+        logger.error(f"Error while re-reading the file: {e}")
+        return False
+    surviving = []
+    for line_number, line in enumerate(content.splitlines(), start=1):
+        match = fill_pattern.search(line)
+        if match and match.group(2) not in VARIABLE_LABELS:
+            surviving.append(line_number)
+    if surviving:
+        logger.error(
+            "Residual-credential scan: %d fill line(s) still hold a literal "
+            "value (line %s). The code file is gitignored, but a credential "
+            "must not survive the mapping - fix or delete those lines and "
+            "re-run the translation.",
+            len(surviving), ", ".join(map(str, surviving[:10])))
+        return False
+    return True
+
+def _step_terminal_method(step):
+    """The method of a parsed step's terminal action, or None."""
+    methods = step.get("methods") if isinstance(step, dict) else None
+    if not isinstance(methods, list) or not methods:
+        return None
+    last = methods[-1]
+    return last.get("method") if isinstance(last, dict) else None
+
+
+def _step_fill_value(step):
+    """The value argument of a terminal fill step, or None."""
+    if _step_terminal_method(step) != "fill":
+        return None
+    for arg in step["methods"][-1].get("arguments", []):
+        if isinstance(arg, dict) and "value" in arg:
+            return arg["value"]
+    return None
+
+
+def _step_is_credential_fill(step):
+    """A fill whose value is a mapped credential variable (the shared rule)."""
+    return _step_fill_value(step) in _CREDENTIAL_VALUES
+
+
+def _step_is_submit(step):
+    """A step whose terminal action is a click or a key press."""
+    return _step_terminal_method(step) in ("click", "press")
+
+
+def _find_login_section_steps(steps):
+    """The login section of a parsed step list, per the shared rule.
+
+    The step-level mirror of the trainer's item rule: the section starts at
+    the first credential fill and ends at the first click/press after the run
+    of credential fills (that step is the submit). When no click/press
+    follows, the last credential fill is the submit (terminal fill, input-
+    triggered submission). Returns ``(start, end, preparations, submit)``
+    (the section covers ``steps[start:end]``, the submit included) or None
+    when the list holds no credential fill."""
+    start = next((i for i, step in enumerate(steps)
+                  if _step_is_credential_fill(step)), None)
+    if start is None:
+        return None
+    end = start
+    while end < len(steps) and _step_is_credential_fill(steps[end]):
+        end += 1
+    if end < len(steps) and _step_is_submit(steps[end]):
+        return start, end + 1, steps[start:end], steps[end]
+    return start, end, steps[start:end - 1], steps[end - 1]
+
+
+def _renumber_steps(steps):
+    """A copy of the step list with fresh sequential step numbers.
+
+    The numbering is global and follows document order: each top-level step
+    and each nested step (an ``expect_download`` block's inner steps, a login
+    block's ``submit``) consumes one number, like the parser and the shipped
+    recipes number them."""
+    counter = {"n": 0}
+
+    def next_number():
+        counter["n"] += 1
+        return counter["n"]
+
+    def numbered(step):
+        # The outer step consumes its number first (like the parser and the
+        # trainer's wrapped steps); the nested steps and the submit follow in
+        # document order.
+        ordered = {"step": next_number()}
+        for key, value in step.items():
+            if key != "step":
+                ordered[key] = value
+        if "steps" in ordered:
+            ordered["steps"] = [numbered(inner) for inner in ordered["steps"]]
+        if "submit" in ordered:
+            ordered["submit"] = numbered(ordered["submit"])
+        return ordered
+
+    return [numbered(step) for step in steps]
+
+
+def _prompt_login_marker():
+    """The post-login success marker for the -t login split (terminal).
+
+    Returns the marker dict (``{"success": {...}}``) or None when the user
+    skips it (Enter, Ctrl-C, EOF - the recipe keeps the flat legacy login
+    steps). An invalid marker is re-prompted until valid or skipped."""
+    from BillCollectorRecordRecipe_pw import parse_success_marker
+
+    print("\nA credential login was found in the code file. To make this a "
+          "protected (C7) recipe, give a post-login success marker: an "
+          "element that is visible ONLY when logged in (e.g. the account "
+          "menu / profile link). It must be absent on the logged-out login "
+          "page.")
+    print("  a CSS selector (recommended), e.g.  #account-menu")
+    print("  or role + name, e.g.                role:link:Mein Account")
+    print("  or press Enter to skip (the recipe keeps the flat legacy login steps)")
+    while True:
+        try:
+            raw = input("success marker> ")
+        except (EOFError, KeyboardInterrupt):
+            print()
+            return None
+        login, error = parse_success_marker(raw)
+        if error is None:
+            return login
+        print(f"invalid marker: {error} - try again")
+
+
+def _split_login_steps(steps, section, login):
+    """Splice the assembled protected-login block into the parsed step list.
+
+    ``section`` is ``(start, end, preparations, submit)``; the section's
+    steps are replaced by the shared builder's login block and the whole list
+    is renumbered (the block consumes step numbers like any other step). The
+    builder self-validates the block: an unbuildable block is a reported
+    error, never a written recipe (returns None)."""
+    start, end, preparations, submit = section
+    counter = {"n": 0}
+
+    def step_number():
+        counter["n"] += 1
+        return counter["n"]
+
+    try:
+        login_step = build_login_step(
+            step_number,
+            success=login["success"],
+            preparations=preparations,
+            submit=submit,
+            max_failures=login.get("max_failures"),
+            timeout_ms=login.get("timeout_ms"),
+            session_timeout_ms=login.get("session_timeout_ms"))
+    except ValueError as error:
+        logger.error("the login block does not validate: %s", error)
+        return None
+    merged = steps[:start] + [login_step] + steps[end:]
+    return _renumber_steps(merged)
+
 
 def playwright_python_to_yaml(service_name: str):
-    """ Translates Playwright Python codegen code to a BillCollector recipe yaml."""
+    """ Translates Playwright Python codegen code to a BillCollector recipe yaml.
+
+    The translation runs the interactive fill mapping (credential values
+    become the mapped variables) with the residual-credential scan, applies
+    the shared login split when the file holds a credential login section and
+    a success marker is given, and gates the result through the recipe
+    validation before the YAML is written (a jsonschema fallback when the
+    daemon package is not importable)."""
 
     code_file = os.path.join(RECIPES_PLAYWRIGHT_CODE_DIR, f"{service_name}.py")
     if not os.path.exists(code_file):
         logger.error(f"Error: Code file '{code_file}' does not exist.")
         sys.exit(1)
 
-    output_file = f"{RECIPES_PLAYWRIGHT_PREFIX}{service_name}.yaml" 
+    if not process_fill_methods(code_file):
+        sys.exit(1)
+
+    output_file = f"{RECIPES_PLAYWRIGHT_PREFIX}{service_name}.yaml"
     output_file = os.path.join(RECIPES_PLAYWRIGHT_DIR, output_file)
 
     with open(code_file, "r", encoding="utf-8") as f:
         content = f.read()
 
     steps = parse_playwright_script(content)
+
+    if _HAVE_DAEMON:
+        section = _find_login_section_steps(steps)
+        if section is not None:
+            login = _prompt_login_marker()
+            if login is not None:
+                steps = _split_login_steps(steps, section, login)
+                if steps is None:
+                    sys.exit(1)
+            else:
+                logger.info("no success marker given - the recipe keeps the "
+                            "flat (legacy) login steps")
+    else:
+        logger.warning("the daemon package is not importable here - the login "
+                       "split and the daemon recipe gate are off (the "
+                       "jsonschema fallback is used)")
 
     output_data = {
         "$schema": os.path.relpath(RECIPES_PLAYWRIGHT_SCHEMA_FILE, RECIPES_PLAYWRIGHT_DIR),
@@ -321,27 +542,29 @@ def playwright_python_to_yaml(service_name: str):
         ]
     }
 
-    with open(output_file, "w", encoding="utf-8") as f:
-        yaml.dump(output_data, f, sort_keys=False, allow_unicode=True, Dumper=CustomDumper)
-    logger.info(f"Recipe has been saved in '{output_file}'.")
+    text = yaml.dump(output_data, sort_keys=False, allow_unicode=True, Dumper=CustomDumper)
 
-def playwright_codegen(url: str, service_name: str):
-    """ Generates Playwright Python code for the given URL and saves it to the specified output file."""
-
-    if not os.path.exists(RECIPES_PLAYWRIGHT_CODE_DIR):
-        os.makedirs(RECIPES_PLAYWRIGHT_CODE_DIR)
-    code_file = os.path.join(RECIPES_PLAYWRIGHT_CODE_DIR, f"{service_name}.py")
-
-    # Run Playwright Codegen with -o flag to directly save output
-    subprocess.run(["playwright", 
-                    "codegen", url, 
-                    "--target=python", 
-                    "-o", code_file,
-                    ])
-    
-    # Suggest replacements for potential security discolosures in fill() methods
-    process_fill_methods(code_file)
-    return True
+    if _HAVE_DAEMON:
+        ok, error, _data = validate_recipe(text)
+        if not ok:
+            logger.error(f"Error: the generated recipe does not validate: {error}")
+            sys.exit(1)
+        with open(output_file, "w", encoding="utf-8") as f:
+            f.write(text)
+        logger.info(f"Recipe has been saved in '{output_file}'.")
+    else:
+        # CheckRecipe validates the written file against the schema; an
+        # invalid result is removed again (a bad recipe must not stay in the
+        # recipes directory).
+        with open(output_file, "w", encoding="utf-8") as f:
+            f.write(text)
+        from BillCollectorCheckRecipe import CheckRecipe
+        if CheckRecipe(output_file, RECIPES_PLAYWRIGHT_SCHEMA_FILE) is None:
+            logger.error("Error: the generated recipe did not pass the "
+                         "jsonschema check; the file was removed.")
+            os.remove(output_file)
+            sys.exit(1)
+        logger.info(f"Recipe has been saved in '{output_file}'.")
 
 if __name__ == "__main__":
     sys.stdout = sys.__stdout__
@@ -350,9 +573,7 @@ if __name__ == "__main__":
     if sys.gettrace():
         # Debugging
         logger.info("Executed in debugger. Debug mode enabled.")
-        #url = "https://www.freenet-mobilfunk.de/login/"
         service = "kabeldeutschland"
-        #playwright_codegen(url, service)
         playwright_python_to_yaml(service)
 
     else:
@@ -375,6 +596,12 @@ if __name__ == "__main__":
             logger.error("Error: -t requires --service argument.")
             sys.exit(1)
         if args.g and (args.url and args.service):
-            playwright_codegen(args.url, args.service.lower())
+            # The value-safe headed recorder replaces the retired raw
+            # ``playwright codegen`` subprocess (which wrote every fill value
+            # to disk). The import is lazy so the legacy -t path stays
+            # lightweight; the recorder degrades itself when the daemon
+            # package (or Playwright) is not importable here.
+            from BillCollectorRecordRecipe_pw import record_recipe
+            record_recipe(args.url, args.service.lower())
         if args.t and (args.service):
             playwright_python_to_yaml(args.service.lower())

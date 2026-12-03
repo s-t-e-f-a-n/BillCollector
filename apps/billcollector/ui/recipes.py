@@ -48,6 +48,17 @@ dir), writes the validated login-block proposal back to the run's
 proposal file, and reloads it into the editor. Without the panel, the
 preloaded proposal keeps the manual ``wait_user`` login; saving always
 goes through the existing ``save_recipe`` gate.
+
+Goto-first contract (sparring-window Step 8): the gate rejects a
+service block whose first step is not a ``goto`` (the auto run opens a
+blank page; the recipe is the only navigation source). When
+Validate/Save fails with that contract error, the result area offers a
+repair: a URL input (prefilled once with the vault item's login URI,
+fetched live - the manual session's start-page source - and empty when
+the vault cannot be reached) and a **Prepend goto** action that
+inserts the goto step at the top of the edited document, renumbers all
+steps (outer + nested, the trainer's convention), re-serializes the
+editor, and re-runs the gate.
 """
 
 import json
@@ -60,10 +71,12 @@ from .. import config, gitcommit
 from ..db import Database
 from ..login import validate_success
 from ..orchestrator import Orchestrator
-from ..recipes import (apply_candidate_to_step, load_recipe, parse_steps,
+from ..recipes import (apply_candidate_to_step, is_goto_contract_error,
+                        load_recipe, parse_steps, prepend_goto_step,
                         repair_target, save_recipe, validate_recipe)
 from ..runner import MANUAL_PROPOSAL_FILENAME, MANUAL_TRACE_FILENAME
 from ..trainer import train_recipe, trace_has_login_section
+from ..vault import fetch_credentials
 from .auth import require_auth
 from .layout import build_layout
 from .runfiles import runfile_url
@@ -203,6 +216,26 @@ def _locator_text(entry) -> str:
     if isinstance(args, dict) and args:
         return f"{name}({', '.join(f'{k}={v}' for k, v in args.items())})"
     return name
+
+
+def _vault_login_url(db: Database, service: str, tasks: list) -> str:
+    """The vault item's login URI of the service's first task with a
+    user (the manual session's start-page source,
+    ``vault.fetch_credentials`` live), or ``""`` when it cannot be
+    resolved (no such task, no vault API URL, or a vault failure - the
+    repair input degrades to an empty manual entry, never an error)."""
+    task = next((t for t in tasks if t["user"]), None)
+    if task is None:
+        return ""
+    api_url, _ = config.vault_settings(db)
+    if not api_url:
+        return ""
+    try:
+        credentials = fetch_credentials(api_url, service, task["user"])
+    except Exception:
+        return ""
+    url = credentials.get("url") if isinstance(credentials, dict) else None
+    return str(url).strip() if url else ""
 
 
 def _render_step(container, entry) -> None:
@@ -504,6 +537,31 @@ def register_recipe_editor(db: Database, orchestrator: Orchestrator) -> None:
                 ).classes("w-full h-[480px]").mark("recipe-editor")
                 editor.set_theme("oneDark")
                 result_label = ui.label().mark("recipe-result")
+                # The goto-first repair offer (Step 8): shown only while
+                # the gate fails with the goto contract error.
+                goto_card = ui.card().classes(
+                    "w-full border border-slate-800 bg-amber-500/10") \
+                    .mark("recipe-goto-repair")
+                with goto_card:
+                    ui.label("Missing goto").classes(
+                        "text-amber-300 text-h6") \
+                        .mark("recipe-goto-repair-title")
+                    ui.label(
+                        "The first step of a service block must be a "
+                        "goto (the run opens a blank page). Enter the "
+                        "service page URL - the vault item's login URI "
+                        "is prefilled - to prepend it as step 1."
+                    ).classes("text-slate-400")
+                    with ui.row().classes("w-full items-center gap-2"):
+                        goto_url_input = ui.input(
+                            "Goto URL",
+                            placeholder="https://portal.example/login") \
+                            .classes("flex-grow font-mono") \
+                            .mark("recipe-goto-url")
+                        goto_btn = ui.button("Prepend goto") \
+                            .props("no-caps dense color=primary") \
+                            .mark("recipe-goto-prepend")
+                goto_card.visible = False
                 # Icon actions (hover tooltips carry the action text).
                 with ui.row().classes("gap-2"):
                     validate_btn = ui.button(icon="check_circle") \
@@ -539,9 +597,57 @@ def register_recipe_editor(db: Database, orchestrator: Orchestrator) -> None:
             result_label.classes(
                 replace="text-emerald-400" if ok else "text-rose-400")
 
+        def show_goto_repair(show: bool) -> None:
+            """The goto-first repair offer's visibility (Step 8): shown
+            only while the gate fails with the goto contract error. When
+            it appears, the URL input is prefilled once with the vault
+            item's login URI (fetched live; an unreachable vault leaves
+            the input empty for a manual entry) - a cleared or edited
+            input is never overwritten."""
+            if not show:
+                goto_card.visible = False
+                return
+            if not (goto_url_input.value or "").strip():
+                url = _vault_login_url(db, service, tasks)
+                if url:
+                    goto_url_input.value = url
+            goto_card.visible = True
+
         def on_validate(_e=None) -> None:
             ok, error, _data = validate_recipe(editor.value)
             set_result("Valid." if ok else error, ok)
+            show_goto_repair(not ok and is_goto_contract_error(error))
+
+        def on_prepend_goto(_e=None) -> None:
+            """The **Prepend goto** repair action (Step 8): the edited
+            document is parsed, each service block that does not begin
+            with a goto gets the goto step at the top (all steps
+            renumbered, outer + nested, the trainer's convention), the
+            editor reloads with the rewritten YAML, and the gate is
+            re-run. The input is never mutated; a URL-less or
+            non-recipe document is an inline error."""
+            url = (goto_url_input.value or "").strip()
+            if not url:
+                set_result("enter the service page URL to prepend the "
+                           "goto", False)
+                return
+            try:
+                doc = yaml.safe_load(editor.value)
+            except yaml.YAMLError as e:
+                set_result(f"invalid YAML in the editor: {str(e).strip()}",
+                           False)
+                return
+            new_doc = prepend_goto_step(doc, url)
+            if new_doc is None:
+                set_result("the edited document is not a recipe with "
+                           "service steps; edit the YAML directly.", False)
+                return
+            editor.value = yaml.safe_dump(new_doc, sort_keys=False,
+                                          width=4096, allow_unicode=True)
+            render_tree()
+            ok, error, _data = validate_recipe(editor.value)
+            set_result("Valid." if ok else error, ok)
+            show_goto_repair(not ok and is_goto_contract_error(error))
 
         def build_run_section() -> None:
             """After a successful save: one run button per task of the
@@ -574,9 +680,11 @@ def register_recipe_editor(db: Database, orchestrator: Orchestrator) -> None:
             ok, error, new_data = validate_recipe(editor.value)
             if not ok:
                 set_result(error, False)
+                show_goto_repair(is_goto_contract_error(error))
                 ui.notify("Recipe does not validate; nothing saved",
                           type="negative")
                 return
+            show_goto_repair(False)
             ok, error = save_recipe(save_path, editor.value)
             if not ok:
                 set_result(error, False)
@@ -601,4 +709,5 @@ def register_recipe_editor(db: Database, orchestrator: Orchestrator) -> None:
         editor.on_value_change(render_tree)
         validate_btn.on("click", on_validate)
         save_btn.on("click", on_save)
+        goto_btn.on("click", on_prepend_goto)
         render_tree()

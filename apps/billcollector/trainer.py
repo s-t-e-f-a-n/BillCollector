@@ -9,10 +9,15 @@ the same trace always trains the same proposal, and the output is gated by
 reported error; the raw trace stays in the runfiles).
 
 The generated recipe is the semi-automatic intervention shape:
-``goto <start URL>`` (when the session had one), then a single
-``wait_user`` that covers everything before capture (the challenge, the
-login), then the mapped capture events, with the download-triggering step
-wrapped in ``expect_download``. Captured navigations are replayed as
+``goto <start URL>``, then a single ``wait_user`` that covers everything
+before capture (the challenge, the login), then the mapped capture events,
+with the download-triggering step wrapped in ``expect_download``. The start
+URL is the session's start URL (the vault item's login URI or the task's
+start URL) when the caller supplies one - or records it in the trace
+payload - and otherwise falls back to the capture start page (the first
+navigation record: the page the user was on when capture started), so the
+recipe is self-contained even when the session opened a blank tab.
+Captured navigations are replayed as
 ``goto`` steps: the trace URLs are already sanitized (host + path, no
 query tokens) and are stable while the session cookie is valid. Clicks
 inside challenge frames belong to the pre-capture phase and are skipped.
@@ -50,6 +55,12 @@ _CLICK_ROLES = frozenset({
 # sanitized to host + path; about:/chrome-error:/blob: are not pages).
 _GOTO_SCHEMES = frozenset({"http", "https"})
 
+# The capture listener truncates a clicked element's text excerpt to this many
+# characters (``billcollector.capture._CAPTURE_INSTALLER_JS``). A click whose
+# captured text reached the cap targeted a large container, not a real
+# control: it is a misclick, dropped as interaction noise.
+_CAPTURE_TEXT_CAP = 80
+
 
 def train_recipe(trace, service, start_url=None, login=None):
     """Deterministic capture trace -> recipe YAML proposal.
@@ -71,6 +82,11 @@ def train_recipe(trace, service, start_url=None, login=None):
     no login section in the trace - the proposal keeps today's ``wait_user``
     step, so the existing flow is a no-change regression. An invalid marker
     is rejected before the proposal is built.
+
+    ``start_url`` resolution: an explicit non-empty ``start_url`` wins;
+    otherwise the trace's own ``start_url`` record (the session's start page,
+    written by the runner) is used; otherwise the capture start page (the
+    first navigation event) is the fallback - see :func:`assemble_events`.
     """
     if not isinstance(trace, dict):
         return False, "trace is not a capture payload", None
@@ -79,6 +95,10 @@ def train_recipe(trace, service, start_url=None, login=None):
         return False, "trace has no events list", None
     if not any(isinstance(e, dict) and e.get("type") == "download" for e in events):
         return False, "trace has no download events", None
+    if not (isinstance(start_url, str) and start_url.strip()):
+        trace_start = trace.get("start_url")
+        if isinstance(trace_start, str) and trace_start.strip():
+            start_url = trace_start
     return assemble_events(events, service, start_url, login=login,
                            description_base=(
                                f"Generated from manual capture "
@@ -102,11 +122,32 @@ def assemble_events(events, service, start_url=None, login=None,
     service description (the caller decides: manual capture vs. the
     recorder); the "review, then save to activate" suffix and the skip
     notes are appended here.
+
+    The ``goto`` skeleton uses ``start_url`` when it is non-empty and
+    otherwise falls back to the capture start page (the first replayable
+    navigation record, via :func:`_attach_url`), so a recipe trained from
+    a session that opened a blank tab still navigates to the page the
+    capture began on; a fallback in use is noted in the service
+    description. A leading mapped ``goto`` that only arrives at that
+    fallback start page is dropped - the skeleton ``goto`` replays it, so
+    the recipe navigates there exactly once.
     """
     key = _service_key(service)
     if not key:
         return False, "no service name for the recipe", None
     items, notes = _map_events(events, key)
+    if not items:
+        return False, "trace has no mappable events (all skipped)", None
+    effective_start = start_url
+    if not (isinstance(effective_start, str) and effective_start.strip()):
+        effective_start = _attach_url(events)
+        if effective_start is not None:
+            notes.append("start URL from the capture start page (no "
+                         "session start URL)")
+            while (items and items[0]["kind"] == "goto"
+                   and items[0].get("origin_click") is None
+                   and items[0].get("url") == effective_start):
+                items.pop(0)  # the skeleton goto replays this navigation
     if not items:
         return False, "trace has no mappable events (all skipped)", None
     login_section = None
@@ -118,7 +159,7 @@ def assemble_events(events, service, start_url=None, login=None,
         if login_section is None:
             notes.append("login marker supplied but the trace has no "
                          "credential fill; keeping the wait_user login step")
-    steps = _build_steps(items, key, start_url,
+    steps = _build_steps(items, key, effective_start,
                          login=login if login_section is not None else None,
                          login_section=login_section)
     description = f"{description_base} - review, then save to activate"
@@ -249,6 +290,29 @@ def _goto_url(url):
     return url
 
 
+def _attach_url(events):
+    """The capture start page: the first replayable, non-challenge
+    navigation URL in the stream, or None.
+
+    A capture session can attach on a blank tab, or land on the service
+    page as its first action; either way the first real navigation is the
+    page the flow began on (the index-0 record :func:`_map_navigation`
+    skips as the attach-time page). Non-replayable URLs (about:blank,
+    unparseable) and challenge pages are not usable start pages, so the
+    scan continues past them.
+    """
+    for event in events:
+        if not isinstance(event, dict) or event.get("type") != "navigation":
+            continue
+        url = event.get("url")
+        if isinstance(url, str) and _CHALLENGE_MARKER in url:
+            continue
+        target = _goto_url(url)
+        if target is not None:
+            return target
+    return None
+
+
 def _map_events(events, service):
     """Map the trace events (chronological) to recipe items.
 
@@ -317,7 +381,14 @@ def _map_navigation(i, event, events, produced, items, notes):
 
 def _map_click(event, items, notes):
     """One click event: a click step from the element metadata, skipped
-    inside challenge frames, deduplicated when repeated (double-click)."""
+    inside challenge frames, deduplicated when repeated (double-click).
+
+    Interaction noise is dropped silently (it is never a standalone step and
+    the full trail stays in the sidecar/runfiles): a field-focus click
+    (clicking into an ``input``/``textarea`` only focuses it - the value
+    interaction is the subsequent ``change``) and a container misclick (a click
+    whose captured text hit the truncation cap, i.e. a large container, not a
+    real control)."""
     el = event.get("el")
     if not isinstance(el, dict):
         notes.append("click skipped (malformed element)")
@@ -325,10 +396,15 @@ def _map_click(event, items, notes):
     if _CHALLENGE_MARKER in (el.get("url") or ""):
         notes.append("challenge-frame click skipped")
         return None
+    if _clean_text(el.get("tag")).lower() in ("input", "textarea"):
+        return None  # field-focus click: the following change is the step
     methods = _click_methods(el)
     if methods is None:
         notes.append(f"click on <{el.get('tag') or '?'}> skipped (no locator candidate)")
         return None
+    if methods[0]["method"] == "get_by_text" and \
+            len(_clean_text(el.get("text"))) >= _CAPTURE_TEXT_CAP:
+        return None  # container misclick: truncated text, not a real control
     if items and items[-1]["kind"] == "click" and items[-1]["methods"] == methods:
         return len(items) - 1  # double-click: the first identical step stays
     items.append({"kind": "click", "methods": methods, "wrapped": False,
@@ -395,28 +471,30 @@ def _find_login_section(items):
     """The login section of a mapped item stream, per the shared rule.
 
     Returns ``(start, end, preparations, submit)`` where the section covers
-    ``items[start:end]`` (the submit included): it starts at the first
-    credential fill and ends at the first click after the credential fills
-    (that click is the submit). A ``goto`` that replaced such a click (it
-    carries the ``origin_click``) counts as that click - the submit triggered
-    the navigation. When no click follows (the last credential fill is
-    followed by a plain navigation), the last credential fill is the
-    terminal-fill submit (input-triggered submission). None when the stream
-    holds no credential fill."""
-    start = next((i for i, item in enumerate(items)
-                  if _is_credential_fill(item)), None)
-    if start is None:
+    ``items[start:end]`` (the submit included): it spans the credential fills
+    (which may be interleaved with other items) and ends at the first click
+    after the last credential fill (that click is the submit). A ``goto`` that
+    replaced such a click (it carries the ``origin_click``) counts as that
+    click - the submit triggered the navigation. When nothing follows the last
+    fill that is a click or an origin navigation (a plain navigation, or a
+    user action), the last credential fill is the terminal-fill submit
+    (input-triggered submission) and the other fills are the preparations.
+    None when the stream holds no credential fill."""
+    fill_indices = [i for i, item in enumerate(items)
+                    if _is_credential_fill(item)]
+    if not fill_indices:
         return None
-    end = start
-    while end < len(items) and _is_credential_fill(items[end]):
-        end += 1
-    if end < len(items):
-        item = items[end]
+    start = fill_indices[0]
+    last_fill = fill_indices[-1]
+    preparations = [items[i] for i in fill_indices]
+    for j in range(last_fill + 1, len(items)):
+        item = items[j]
         if item["kind"] == "click":
-            return start, end + 1, items[start:end], item
+            return start, j + 1, preparations, item
         if item["kind"] == "goto" and item.get("origin_click") is not None:
-            return start, end + 1, items[start:end], item["origin_click"]
-    return start, end, items[start:end - 1], items[end - 1]
+            return start, j + 1, preparations, item["origin_click"]
+        break
+    return start, last_fill + 1, preparations[:-1], items[last_fill]
 
 
 def _validate_login_marker(login):

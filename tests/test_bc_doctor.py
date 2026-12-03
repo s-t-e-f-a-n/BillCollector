@@ -5,7 +5,11 @@ Prompt building (text-only), LLM reply parsing (fence/prose
 tolerance), the surgical step replacement in raw recipe text
 (minimal diff, nested/absent step rejection), pause-context loading
 (file, directory, DB), and the full dry-run/apply path with a
-canned LLM reply against a copy of the real buhl recipe.
+canned LLM reply against an embedded legacy buhl recipe.
+
+The baseline is embedded (hermetic): the live buhl recipe has moved
+on (C7 phased-login conversion), so the doctor tests pin the legacy
+document they were written against.
 """
 
 import json
@@ -19,13 +23,99 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "apps"))
 from billcollector import config, doctor, recipes  # noqa: E402
 from billcollector.db import Database  # noqa: E402
 
-REPO = Path(__file__).resolve().parents[1]
-BUHL = REPO / "apps" / "recipes_playwright" / "recipe-pw__buhl.yaml"
-# The live recipe already carries the doctor's step-5 fix (key, not
-# value); the tests run against the pre-fix baseline so the canned
-# fix still produces a diff, regardless of the recipe's state.
-BUHL_TEXT = BUHL.read_text(encoding="utf-8").replace(
-    '      - key: "Tab"', '      - value: "Tab"')
+# The legacy buhl recipe as it carried the doctor's step-5 fix (key,
+# not value); the tests run against the pre-fix baseline so the
+# canned fix still produces a diff.
+BUHL_FIXED = """\
+$schema: recipe-pw-schema.yaml
+services:
+- serviceName: buhl
+  description: ''
+  steps:
+  - step: 1
+    description: ''
+    methods:
+    - method: goto
+      arguments:
+      - url: "https://www.buhl.de/mein-buhlkonto/?buhlparam=1010101"
+  - step: 2
+    description: ''
+    graceful: true
+    methods:
+    - method: get_by_label
+      arguments:
+      - text: "Nur technisch notwendige"
+    - method: click
+  - step: 3
+    description: ''
+    methods:
+    - method: get_by_role
+      arguments:
+      - role: "textbox"
+      - name: "E-Mail-Adresse"
+    - method: click
+  - step: 4
+    description: ''
+    methods:
+    - method: get_by_role
+      arguments:
+      - role: "textbox"
+      - name: "E-Mail-Adresse"
+    - method: fill
+      arguments:
+      - value: "{{USERNAME}}"
+  - step: 5
+    description: ''
+    methods:
+    - method: get_by_role
+      arguments:
+      - role: "textbox"
+      - name: "E-Mail-Adresse"
+    - method: press
+      arguments:
+      - key: "Tab"
+  - step: 6
+    description: ''
+    methods:
+    - method: get_by_role
+      arguments:
+      - role: "textbox"
+      - name: "Passwort"
+    - method: fill
+      arguments:
+      - value: "{{PASSWORD}}"
+  - step: 7
+    description: ''
+    methods:
+    - method: get_by_role
+      arguments:
+      - role: "button"
+      - name: "Anmelden"
+    - method: click
+  - step: 8
+    description: ''
+    methods:
+    - method: goto
+      arguments:
+      - url: "https://www.buhl.de/kundencenter/dokumente"
+  - step: 9
+    description: ''
+    methods:
+    - method: expect_download
+    steps:
+    - step: 10
+      description: ''
+      methods:
+      - method: get_by_label
+        arguments:
+        - text: "WISO Steuer 2025 herunterladen"
+      - method: click
+  - step: 11
+    description: ''
+    methods:
+    - method: close
+"""
+BUHL_TEXT = BUHL_FIXED.replace('      - key: "Tab"', '      - value: "Tab"')
 
 BUHL_FIX = {
     "explanation": "press() takes key, not value.",
@@ -116,7 +206,7 @@ def test_replace_step_graceful_roundtrip():
             {"method": "click"},
         ],
     }
-    new_text = doctor.replace_step_in_text(BUHL.read_text(encoding="utf-8"), 2, step)
+    new_text = doctor.replace_step_in_text(BUHL_FIXED, 2, step)
     assert new_text is not None
     lines = new_text.splitlines()
     idx = lines.index("  - step: 2")
@@ -137,9 +227,9 @@ def test_replace_step_force_argument_roundtrip():
             {"method": "click", "arguments": [{"force": True}]},
         ],
     }
-    new_text = doctor.replace_step_in_text(BUHL.read_text(encoding="utf-8"), 2, step)
+    new_text = doctor.replace_step_in_text(BUHL_FIXED, 2, step)
     assert new_text is not None
-    old = BUHL.read_text(encoding="utf-8").splitlines()
+    old = BUHL_FIXED.splitlines()
     new = new_text.splitlines()
     idx = new.index("  - step: 2")
     assert new[idx + 7] == "    - method: click"

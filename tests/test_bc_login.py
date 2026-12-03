@@ -13,6 +13,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from types import SimpleNamespace
 from urllib.parse import urlsplit
 from unittest import mock
@@ -25,7 +26,7 @@ from billcollector import config, runner
 from billcollector.db import Database, SCHEMA
 from billcollector.interrupt import RunInterrupted
 from billcollector.login import (
-    login_options, recipe_uses_login, settle_attempt, validate_login_recipe)
+    is_login, login_options, recipe_uses_login, settle_attempt, validate_login_recipe)
 from billcollector.orchestrator import Orchestrator
 from billcollector.recipes import validate_recipe
 
@@ -354,6 +355,145 @@ def test_real_browser_existing_session_skips_and_resets(browser_ctx, portal):
     runner._execute_login(browser_ctx, login_step())
     assert portal.submissions == 0
     assert browser_ctx.db.get_task(browser_ctx.task["id"])["login_failures"] == 0
+
+
+# --- Shipped buhl recipe: C7 conversion (no-resubmit, persistent budget) ---
+
+BUHL_RECIPE = (Path(__file__).resolve().parents[1] / "apps"
+               / "recipes_playwright" / "recipe-pw__buhl.yaml")
+
+
+def test_buhl_shipped_recipe_is_single_phase_protected():
+    # The shipped buhl recipe (C7 conversion) opts into the phased login
+    # method: one phase, the live-verified logout-link marker, the two
+    # credential fills as preparations and the Anmelden click as submit.
+    ok, error, data = validate_recipe(BUHL_RECIPE.read_text(encoding="utf-8"))
+    assert ok, error
+    validate_login_recipe(data)
+    logins = [step for step in data["services"][0]["steps"] if is_login(step)]
+    assert len(logins) == 1
+    options = login_options(copy.deepcopy(logins[0]))
+    assert options["success"] == {"role": "link", "name": "Abmelden"}
+    assert len(options["phases"]) == 1
+    phase = options["phases"][0]
+    fills = [preparation["methods"][-1]["arguments"][0]["value"]
+             for preparation in phase["steps"]]
+    assert fills == ["{{USERNAME}}", "{{PASSWORD}}"]
+    assert phase["submit"]["methods"][-1] == {"method": "click"}
+    assert phase["submit"]["methods"][0]["arguments"] == [
+        {"role": "button"}, {"name": "Anmelden"}]
+
+
+def buhl_login_step():
+    """The shipped buhl login block (the document's own locators) with
+    short test timeouts so the suite stays fast."""
+    ok, error, data = validate_recipe(BUHL_RECIPE.read_text(encoding="utf-8"))
+    assert ok, error
+    step = next(s for s in data["services"][0]["steps"] if is_login(s))
+    step = copy.deepcopy(step)
+    step["methods"][0]["arguments"].extend(
+        [{"timeout_ms": 500}, {"session_timeout_ms": 1000}])
+    return step
+
+
+@pytest.fixture
+def buhl_portal():
+    """A buhl-shaped portal: labeled E-Mail-Adresse/Passwort textboxes,
+    the Anmelden submit, and the logout link only after success."""
+    state = SimpleNamespace(submissions=0, success=False, accept_submissions=False)
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *_):
+            pass
+
+        def do_GET(self):
+            body = ("<a id='logout' href='#'>Abmelden</a>" if state.success else
+                    "<form method='post'>"
+                    "<input id='email' name='email' type='text' "
+                    "aria-label='E-Mail-Adresse'>"
+                    "<input id='password' name='password' type='password' "
+                    "aria-label='Passwort'>"
+                    "<button id='submit' type='submit'>Anmelden</button></form>")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            self.end_headers()
+            self.wfile.write(body.encode())
+
+        def do_POST(self):
+            state.submissions += 1
+            if state.accept_submissions:
+                state.success = True
+            self.rfile.read(int(self.headers.get("Content-Length", "0")))
+            self.send_response(303)
+            self.send_header("Location", "/")
+            self.end_headers()
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    state.url = f"http://127.0.0.1:{server.server_port}"
+    yield state
+    server.shutdown()
+    server.server_close()
+    thread.join()
+
+
+@pytest.fixture
+def buhl_ctx(db, buhl_portal):
+    task = db.create_task("buhl", "synthetic", enabled=True, cron="0 0 * * *")
+    db.update_task(task, login_failure_limit=2)
+    run = db.create_run(task)
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch(headless=True)
+        page = browser.new_page()
+        page.route("**/*", lambda route: route.continue_()
+                   if urlsplit(route.request.url).hostname == "127.0.0.1"
+                   else route.abort())
+        page.goto(buhl_portal.url)
+        context = SimpleNamespace(db=db, task=db.get_task(task), run_id=run,
+                                  page=page, debug=False,
+                                  bcs=SimpleNamespace(page=page, service="buhl",
+                                                      usr="synthetic-user",
+                                                      pwd="synthetic-password"))
+        yield context
+        browser.close()
+
+
+def test_buhl_failure_pause_resume_never_resubmits(buhl_ctx, buhl_portal):
+    ctx = buhl_ctx
+    pauses = []
+
+    def pause(*_):
+        pauses.append(buhl_portal.submissions)
+        if len(pauses) == 2:
+            buhl_portal.success = True  # simulate operator completing authentication
+            ctx.page.goto(buhl_portal.url)
+        return "resume"
+
+    with mock.patch.object(runner, "pause_loop", side_effect=pause):
+        runner._execute_login(ctx, buhl_login_step())
+    assert pauses == [1, 1]
+    assert buhl_portal.submissions == 1
+    assert ctx.db.get_task(ctx.task["id"])["login_failures"] == 0
+
+
+def test_buhl_threshold_blocks_and_clear_grants_one_attempt(buhl_ctx, buhl_portal):
+    ctx = buhl_ctx
+    with mock.patch.object(runner, "pause_loop", return_value="timeout"):
+        with pytest.raises(runner.PauseOutcomeAbort):
+            runner._execute_login(ctx, buhl_login_step())
+    assert buhl_portal.submissions == 1
+    with mock.patch("billcollector.notify.notify_login_locked") as notify:
+        with pytest.raises(runner.StepAbortError):
+            runner._execute_login(ctx, buhl_login_step())
+        notify.assert_called_once()
+    assert buhl_portal.submissions == 2
+    assert ctx.db.get_task(ctx.task["id"])["login_locked"] == 1
+    assert ctx.db.clear_login_lock(ctx.task["id"])
+    with pytest.raises(runner.StepAbortError):
+        runner._execute_login(ctx, buhl_login_step())
+    assert buhl_portal.submissions == 3
+    assert ctx.db.get_task(ctx.task["id"])["login_locked"] == 1
 
 
 def test_interruption_after_reservation_remains_durable(browser_ctx):

@@ -985,12 +985,16 @@ class _ManualCapture:
 
     The trace is written as JSON to the run's data dir on :meth:`close`
     (an empty trace when capture never started is the record that phase B
-    was unused). :meth:`close` runs before the Chrome child is killed so
-    the CDP connection tears down against a live browser.
+    was unused). The payload also records the session's ``start_url`` (the
+    page the session opened on), so the session-end trainer can train a
+    self-contained recipe even when the session opened a blank tab.
+    :meth:`close` runs before the Chrome child is killed so the CDP
+    connection tears down against a live browser.
     """
 
-    def __init__(self, run_id):
+    def __init__(self, run_id, start_url=None):
         self._run_id = run_id
+        self._start_url = start_url  # the session's start page (trace record)
         self._lock = threading.Lock()
         self._events = []       # flat chronological trace
         self._downloads = []    # download records (watcher URL matching)
@@ -1251,6 +1255,7 @@ class _ManualCapture:
             "captured": started,
             "started_at": started_at,
             "ended_at": now(),
+            "start_url": self._start_url,
             "events": events,
         }
         try:
@@ -1388,7 +1393,7 @@ def _run_manual_session(task, db, run_id, display_number, debug, api_url):
     # for the CDP download URL of each tracked file. start() runs inside
     # the try: if thread creation fails, the finally still kills the
     # Chrome child (stop() is a no-op for a never-started watcher).
-    capture = _ManualCapture(run_id)
+    capture = _ManualCapture(run_id, start_url)
     watcher = _ManualDownloadWatcher(
         staging_dir, run_id, task, db, url_source=capture.download_url_for)
 

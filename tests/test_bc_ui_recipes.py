@@ -47,6 +47,7 @@ from billcollector.orchestrator import Orchestrator  # noqa: E402
 from billcollector.runner import MANUAL_PROPOSAL_FILENAME, MANUAL_TRACE_FILENAME  # noqa: E402
 from billcollector.trainer import train_recipe  # noqa: E402
 from billcollector.ui import auth  # noqa: E402
+from billcollector.ui import recipes as ui_recipes  # noqa: E402
 
 GOOD_PASSWORD = "ui-test-pass-1"
 
@@ -101,6 +102,27 @@ services:
       - name: "Login"
     - method: "click"
   - step: 3
+    description: "Fill the password field."
+    methods:
+    - method: "get_by_label"
+      arguments:
+      - text: "Password"
+    - method: "fill"
+      arguments:
+      - value: "{{PASSWORD}}"
+"""
+
+
+# A goto-less recipe (sparring-window Step 8): a service block whose
+# first step is not a goto - the gate's goto-first contract rejects it
+# and the editor offers the **Prepend goto** repair.
+GOTOLESS_RECIPE = """\
+$schema: "recipe-pw-schema.yaml"
+services:
+- serviceName: "SERVICE"
+  description: "A block without a first goto."
+  steps:
+  - step: 1
     description: "Fill the password field."
     methods:
     - method: "get_by_label"
@@ -958,6 +980,112 @@ async def test_train_then_save_goes_through_the_existing_gate(
     (result,) = user.find(marker="recipe-result").elements
     assert "Saved" in result.text
     assert len(user.find(marker="recipe-run-now").elements) == 1
+
+
+# ---- Goto-first contract repair (sparring-window Step 8) --------------
+
+async def test_goto_contract_failure_shows_the_repair_offer(
+        user, testdb, tmp_path, monkeypatch):
+    """Validate (or Save) on a goto-less recipe: the gate's goto
+    contract error is shown and the repair offer appears - the vault
+    cannot be reached in the test DB, so the URL input stays empty for
+    a manual entry. Nothing is written."""
+    service = "svc-gota"
+    seed = _seed_recipe(tmp_path, monkeypatch, testdb, service,
+                        template=GOTOLESS_RECIPE)
+    await _login(user, testdb)
+    await user.open(f"/recipes/{service}")
+
+    # The offer is hidden until the gate fails with the contract error.
+    await user.should_not_see(marker="recipe-goto-repair")
+    user.find(marker="recipe-validate").click()
+    (result,) = user.find(marker="recipe-result").elements
+    assert "first step is not a goto" in result.text
+    await user.should_see(marker="recipe-goto-repair")
+    (url_input,) = user.find(marker="recipe-goto-url").elements
+    assert url_input.value in (None, "")
+    # The Save path shows the offer too (and writes nothing).
+    user.find(marker="recipe-save").click()
+    await user.should_see(marker="recipe-goto-repair")
+    assert seed["path"].read_text(encoding="utf-8") == \
+        _recipe(service, GOTOLESS_RECIPE)
+
+
+async def test_goto_repair_prefills_the_vault_login_uri(
+        user, testdb, tmp_path, monkeypatch):
+    """When the vault item's login URI can be resolved, the repair
+    input is prefilled with it (fetched once when the offer appears)."""
+    service = "svc-gotb"
+    _seed_recipe(tmp_path, monkeypatch, testdb, service,
+                 template=GOTOLESS_RECIPE)
+    monkeypatch.setattr(
+        ui_recipes, "_vault_login_url",
+        lambda db, svc, tasks: "https://portal.example/login")
+    await _login(user, testdb)
+    await user.open(f"/recipes/{service}")
+
+    user.find(marker="recipe-validate").click()
+    (url_input,) = user.find(marker="recipe-goto-url").elements
+    assert url_input.value == "https://portal.example/login"
+
+
+async def test_goto_repair_prepends_the_goto_and_revalidates(
+        user, testdb, tmp_path, monkeypatch):
+    """**Prepend goto**: the editor is rewritten with the goto step at
+    the top (renumbered), the gate is re-run and passes, and the offer
+    disappears. An empty URL is an inline error, the editor is
+    untouched."""
+    service = "svc-gotc"
+    _seed_recipe(tmp_path, monkeypatch, testdb, service,
+                 template=GOTOLESS_RECIPE)
+    await _login(user, testdb)
+    await user.open(f"/recipes/{service}")
+    user.find(marker="recipe-validate").click()
+
+    # No URL yet: the action is an inline error, the editor unchanged.
+    user.find(marker="recipe-goto-prepend").click()
+    (result,) = user.find(marker="recipe-result").elements
+    assert "enter the service page URL" in result.text
+    (editor,) = user.find(marker="recipe-editor").elements
+    assert editor.value == _recipe(service, GOTOLESS_RECIPE)
+    await user.should_see(marker="recipe-goto-repair")
+
+    (url_input,) = user.find(marker="recipe-goto-url").elements
+    url_input.value = "http://127.0.0.1:8787/happy/login"
+    user.find(marker="recipe-goto-prepend").click()
+    (result,) = user.find(marker="recipe-result").elements
+    assert result.text == "Valid."
+    await user.should_not_see(marker="recipe-goto-repair")
+    doc = yaml.safe_load(editor.value)
+    steps = doc["services"][0]["steps"]
+    assert steps[0]["methods"] == [
+        {"method": "goto",
+         "arguments": [{"url": "http://127.0.0.1:8787/happy/login"}]}]
+    assert steps[0]["step"] == 1
+    assert steps[1]["step"] == 2
+
+
+async def test_goto_repair_save_writes_the_repaired_recipe(
+        user, testdb, tmp_path, monkeypatch):
+    """The repaired editor content goes through the existing Save gate
+    (the file is written with the goto step at the top)."""
+    service = "svc-gotd"
+    testdb.set_setting("git_commit_enabled", "false")
+    seed = _seed_recipe(tmp_path, monkeypatch, testdb, service,
+                        template=GOTOLESS_RECIPE)
+    await _login(user, testdb)
+    await user.open(f"/recipes/{service}")
+    user.find(marker="recipe-validate").click()
+    (url_input,) = user.find(marker="recipe-goto-url").elements
+    url_input.value = "http://127.0.0.1:8787/happy/login"
+    user.find(marker="recipe-goto-prepend").click()
+    user.find(marker="recipe-save").click()
+
+    (editor,) = user.find(marker="recipe-editor").elements
+    assert seed["path"].read_text(encoding="utf-8") == editor.value
+    (result,) = user.find(marker="recipe-result").elements
+    assert "Saved" in result.text
+    await user.should_see(marker="recipe-run-now")
 
 
 if __name__ == "__main__":

@@ -18,6 +18,7 @@ import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "apps"))
 
+from billcollector.recipes import GOTO_CONTRACT_ERROR  # noqa: E402
 from billcollector.recipes import validate_recipe  # noqa: E402
 from billcollector.trainer import train_recipe  # noqa: E402
 
@@ -265,16 +266,18 @@ class TrainerTests(unittest.TestCase):
         self.assertIn("start URL from the capture start page",
                       service["description"])
 
-    def test_trace_without_navigation_keeps_no_goto(self):
-        doc = doc_of([click(tag="a", text="Rechnung 2026", url=LIST),
-                      download()], start_url=None)
-        steps = doc["services"][0]["steps"]
-        # No navigation record: there is no capture start page to fall back
-        # to, so the proposal keeps no goto skeleton (and no fallback note).
-        self.assertEqual(step_methods(steps[0]),
-                         [("wait_user", [{"prompt": LOGIN_PROMPT}])])
-        self.assertNotIn("capture start page",
-                         doc["services"][0]["description"])
+    def test_trace_without_navigation_fails_the_goto_contract(self):
+        # No navigation record and no start URL: there is no capture start
+        # page to fall back to, so the proposal would have no goto skeleton -
+        # the goto-first contract rejects it at the gate (the recipe editor
+        # offers the prepend repair instead of a goto-less proposal).
+        ok, error, text = train_recipe(
+            payload([click(tag="a", text="Rechnung 2026", url=LIST),
+                     download()]), "testmanual", None)
+        self.assertFalse(ok)
+        self.assertIsNone(text)
+        self.assertIn(GOTO_CONTRACT_ERROR, error)
+        self.assertIn("first step is not a goto", error)
 
     def test_service_key_is_normalized(self):
         ok, error, text = train_recipe(

@@ -18,70 +18,62 @@ services:
       - text: "Nur technisch notwendige"
     - method: click
   - step: 3
-    description: ''
+    description: Log in with the vault credentials.
     methods:
-    - method: get_by_role
+    - method: login
       arguments:
-      - role: "textbox"
-      - name: "E-Mail-Adresse"
-    - method: click
-  - step: 4
-    description: ''
-    methods:
-    - method: get_by_role
-      arguments:
-      - role: "textbox"
-      - name: "E-Mail-Adresse"
-    - method: fill
-      arguments:
-      - value: "{{USERNAME}}"
-  - step: 5
-    description: ''
-    methods:
-    - method: get_by_role
-      arguments:
-      - role: "textbox"
-      - name: "E-Mail-Adresse"
-    - method: press
-      arguments:
-      - key: "Tab"
-  - step: 6
-    description: ''
-    methods:
-    - method: get_by_role
-      arguments:
-      - role: "textbox"
-      - name: "Passwort"
-    - method: fill
-      arguments:
-      - value: "{{PASSWORD}}"
+      - success:
+          role: "link"
+          name: "Abmelden"
+    steps:
+    - step: 4
+      description: Fill E-Mail-Adresse for the login.
+      methods:
+      - method: get_by_role
+        arguments:
+        - role: "textbox"
+        - name: "E-Mail-Adresse"
+      - method: fill
+        arguments:
+        - value: "{{USERNAME}}"
+    - step: 5
+      description: Fill Passwort for the login.
+      methods:
+      - method: get_by_role
+        arguments:
+        - role: "textbox"
+        - name: "Passwort"
+      - method: fill
+        arguments:
+        - value: "{{PASSWORD}}"
+    submit:
+      step: 6
+      description: Submit the login form.
+      methods:
+      - method: get_by_role
+        arguments:
+        - role: "button"
+        - name: "Anmelden"
+      - method: click
   - step: 7
-    description: ''
-    methods:
-    - method: get_by_role
-      arguments:
-      - role: "button"
-      - name: "Anmelden"
-    - method: click
-  - step: 8
     description: ''
     methods:
     - method: goto
       arguments:
       - url: "https://www.buhl.de/kundencenter/dokumente"
-  - step: 9
+  - step: 8
     description: ''
     methods:
     - method: expect_download
     steps:
-    - step: 10
+    - step: 9
       description: ''
       methods:
       - method: get_by_label
         arguments:
         - text: "WISO Steuer 2025 herunterladen"
       - method: click
-  - step: 11
+  - step: 10
     description: ''
     methods:
     - method: close

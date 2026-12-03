@@ -359,7 +359,17 @@ def register_recipe_editor(db: Database, orchestrator: Orchestrator) -> None:
                         False)
                     return
                 task = db.get_task(proposal_run["task_id"])
-                start_url = task["start_url"] if task is not None else None
+                # The session's own start page (recorded in the trace by
+                # the runner, vault login URI or task start URL) wins over
+                # the task row's value, so the retrained proposal matches
+                # the session-end trainer; the task value covers legacy
+                # traces without a start_url record.
+                trace_start = trace.get("start_url")
+                if isinstance(trace_start, str) and trace_start.strip():
+                    start_url = trace_start
+                else:
+                    start_url = (task["start_url"]
+                                 if task is not None else None)
                 ok, error, text = train_recipe(trace, service, start_url,
                                                login=login)
                 if not ok:

@@ -20,7 +20,7 @@
   capture events. The C7 login block is currently hand-written — the gap this
   plan closes (the 2026-11-30 session was stuck exactly there: which values
   belong in the block and where each comes from).
-- Drive plan `1795983629978-close-open-plans-remainder.md` Phase 4.2 pins the
+- Drive plan `completed/1795983629978-close-open-plans-remainder.md` Phase 4.2 pins the
   kabeldeutschland path (Option D) and the C7 conversion; Phase 4.0 (doctor
   re-verification, dashboard protected/legacy label) is done. The sparring
   below executes 4.2; on completion its progress line + the issue-27 plan's

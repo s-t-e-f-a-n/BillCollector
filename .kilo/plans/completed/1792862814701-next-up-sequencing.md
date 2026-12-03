@@ -35,7 +35,7 @@ next-up, interleaved with the remaining Stage 1b work.
 ## Order
 
 0. **Housekeeping first:** commit the pending plan work (untracked
-   `1792861675256-issue27-maintainer-commitments.md` + the README line for it)
+   `completed/1792861675256-issue27-maintainer-commitments.md` + the README line for it)
    via the dev-commits skill — user confirms each suggested commit, push to
    Gitea origin/dev.
 1. **C2 (F09):** remove personal example accounts from
@@ -692,8 +692,8 @@ Grounds:
 ## Validation
 
 Each step validates per its own plan file's acceptance criteria (C1/C2/C3 in
-`1792861675256-issue27-maintainer-commitments.md`; Stage 1b in
-`1792819039884-recipe-doctor-implementation.md`). Repo gate before each push:
+`completed/1792861675256-issue27-maintainer-commitments.md`; Stage 1b in
+`completed/1792819039884-recipe-doctor-implementation.md`). Repo gate before each push:
 `ruff check apps tests` + full pytest suite; commits via dev-commits with
 per-item user confirmation.
 
@@ -714,10 +714,10 @@ Current next-up snapshot (each item's own plan is the tracker):
 
 - Stage 1b remainder — 1und1 (fix committed `c29d978`, runs 22–25 still
   paused `step_failed`), freenet_mobilfunk, kabeldeutschland (Option D
-  re-authoring) — `1792819039884-recipe-doctor-implementation.md`.
+  re-authoring) — `completed/1792819039884-recipe-doctor-implementation.md`.
 - C5 (F02 recipe-storage design), C6 (F03 noVNC access design), C7 (F05
   protected-login conversion — rides the remaining Stage 1b portal windows)
-  — `1792861675256-issue27-maintainer-commitments.md`.
+  — `completed/1792861675256-issue27-maintainer-commitments.md`.
 - Issue #59 engine PR (Bourse Direct adapter; boundary accepted 2026-11-04,
   comment 6644532027) — a new pr-review plan when flowcool's rebased engine
   PR arrives.

@@ -310,9 +310,13 @@ Login column shows `protected`); commits `2b8975b`..`b030cd8` + recipe fix
 `6d19475`. The per-service DoD is now met for all six active services:
 buhl, datev, nuernberger, winsim (auto-green) + kabeldeutschland
 (auto-green) + freenet_mobilfunk (green via the manual no-CDP pilot, run
-157); 1und1 inactive. The Wrap-up (archive + README) executes as Phase 5 of
-the closing drive (`1795983629978-close-open-plans-remainder.md`), after
-the Phase 4.1 C7 windows (buhl, datev, nuernberger, winsim).
+ 157); 1und1 inactive. The Phase 4.1 C7 windows closed 2026-12-03 with the
+buhl conversion (its doctor DoD was already met — auto-green; the
+conversion itself is issue-27 C7 work: runs 59/60, single-phase `login`);
+the remaining windows (datev, nuernberger, winsim) were dropped by user
+decision 2026-12-03 (legacy login stays). The per-service DoD stands met
+for all six active services; 1und1 inactive. **Wrap-up executed 2026-12-03
+as Phase 5 of the closing drive** — plan delivered, moved to `completed/`.
 
 ### freenet_mobilfunk: Cloudflare Turnstile forensics (2026-11-21 → 2026-11-22)
 

@@ -303,7 +303,7 @@ asks `choose a task (number)>`.)
 
 - Commit the new recipe + any fixes (per-item user confirmation), push Gitea
   `origin/dev`.
-- Drive plan `1795983629978-close-open-plans-remainder.md` Phase 4.2 progress
+- Drive plan `completed/1795983629978-close-open-plans-remainder.md` Phase 4.2 progress
   line (date, run IDs, PDF evidence) and the issue-27 plan's C7 section
   (kabeldeutschland converted, commits).
 - The sparring plan is then fully done → move

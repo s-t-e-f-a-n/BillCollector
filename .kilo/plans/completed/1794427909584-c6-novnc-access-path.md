@@ -7,11 +7,11 @@
 > `main` `bb5a72b` / GitHub `bc85894`, tag on both lineages) and deployed to
 > the NAS (container healthy on the v0.6 image). Archived to `completed/`.
 > Delivery of C6 in
-> `.kilo/plans/1792861675256-issue27-maintainer-commitments.md` is marked
+> `.kilo/plans/completed/1792861675256-issue27-maintainer-commitments.md` is marked
 > done.
 
 Source: the C6 commitment in
-`.kilo/plans/1792861675256-issue27-maintainer-commitments.md` (F03 from
+`.kilo/plans/completed/1792861675256-issue27-maintainer-commitments.md` (F03 from
 GitHub issue #27, closed as triage 2026-10-24): "Specify one supported
 routing/authentication design: published port binding (loopback-only host
 bind + reverse proxy on the NAS) vs. authentication through the UI session;
@@ -216,7 +216,7 @@ Rejected: loopback-only host bind + reverse proxy on the NAS.
 ### W3 — plan status
 
 Mark C6 done in
-`.kilo/plans/1792861675256-issue27-maintainer-commitments.md` (C6 Status +
+`.kilo/plans/completed/1792861675256-issue27-maintainer-commitments.md` (C6 Status +
 the Status section: remaining = C7 only).
 
 ## Validation

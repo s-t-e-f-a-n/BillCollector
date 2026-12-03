@@ -50,6 +50,12 @@
 ### B — Phase 4.1: the four C7 conversions (user-gated; one live portal
 window per provider: buhl, datev, nuernberger, winsim)
 
+Status 2026-12-03: **buhl done** (window 1 of 4): baseline run 59 +
+post-conversion run 60 SUCCESS (PDF, identical sha256), single-phase
+`login` (live-verified `Abmelden` marker), synthetic no-resubmit +
+persistent-budget tests green. **User decision 2026-12-03: datev,
+nuernberger, winsim stay legacy — B is complete with one conversion.**
+
 Per the remainder plan's 4.1, per provider in one window: convert the
 login to the phased `login` method (`doc/SAFE_LOGIN.md`, preserving
 session/optional-TOTP/timeout behavior) → synthetic tests (no-resubmit,
@@ -70,6 +76,14 @@ need this** — freenet is documented as green-via-pilot and the drive's
 Phase 5 closes on that basis. User decides whether/when to schedule it.
 
 ### D — Phase 5 close (only after B; one doc-only pass)
+
+Status 2026-12-03: **executed** (with the reduced B scope per the user
+decision): the doctor plan, the issue-27 plan, the drive, the remainder
+plan, and this closeout plan moved to `completed/`; the README active
+table now lists only the freenet Turnstile plan; the cross-reference
+`grep` pass gave every reference to the five moved plan IDs the
+`completed/` prefix (root + `completed/`). Step 6 (the deploy-skill
+release gate) stays a user decision.
 
 1. Doctor plan → `completed/` (Status: six active services met, 1und1
    inactive).

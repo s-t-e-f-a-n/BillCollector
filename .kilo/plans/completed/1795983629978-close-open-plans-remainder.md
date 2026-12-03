@@ -1,7 +1,7 @@
 # Closing Drive — Phase 4/5 execution plan (the remainder)
 
 > Scope: execute the open remainder of the Closing Drive
-> (`.kilo/plans/1795257347341-close-open-plans.md`): Phase 4 (portal batch:
+> (`.kilo/plans/completed/1795257347341-close-open-plans.md`): Phase 4 (portal batch:
 > doctor remainder + C7) and Phase 5 (close the doctor + issue-27 plans and
 > the drive). Phases 1–3 are closed (2026-11-21). Verified 2026-11-29.
 
@@ -123,8 +123,28 @@ the doctor plan and the issue-27 plan.
   the web-path sparring window): runs 57/58 SUCCESS (PDF in Downloads),
   phased `login`, `protected` label; commits `2b8975b`..`b030cd8` + recipe
   fix `6d19475`.
+- 2026-12-03 — **4.1 buhl**: done (live window): legacy baseline run 59
+  SUCCESS (PDF in Downloads); single-phase `login` conversion (E-Mail-
+  Adresse/Passwort fills as preparations, Anmelden click as submit,
+  success marker the post-login `Abmelden` logout link — live-verified);
+  post-conversion run 60 SUCCESS (PDF, sha256 identical to the baseline's);
+  synthetic no-resubmit + persistent-budget tests (`tests/test_bc_login.py`)
+  + doctor tests pinned hermetic (`tests/test_bc_doctor.py`); full suite +
+  `ruff check` green; commits `27bef04` + `ffefb20`.
+- 2026-12-03 — **4.1 remainder dropped (user decision)**: datev,
+  nuernberger, winsim stay on the legacy login — no protected conversion.
+  Phase 4 is complete; Phase 5 proceeds.
 
 ## Phase 5 — close (only after 4.1 + 4.2 done; one doc-only commit)
+
+**Executed 2026-12-03** (with the reduced 4.1 scope per the user
+decision): the doctor plan, this remainder plan, the drive, and the
+closeout-status plan moved to `completed/`; the issue-27 plan moved to
+`completed/` with all commitments delivered; the README active table now
+lists only the freenet Turnstile plan; the cross-reference `grep` pass
+over root + `completed/` gave every reference to the five moved plan IDs
+the `completed/` prefix. Step 5 (the optional deploy-skill release gate)
+stays a user decision.
 
 1. **Doctor plan**: commit any remaining recipe fixes (dev-commits) first;
    update Status (five auto-green + freenet green-via-pilot + 1und1

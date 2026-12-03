@@ -47,7 +47,7 @@ three next steps + docs + roadmap triage.
   it is a stale snapshot. Runner prefers it: `task["recipe_file"] or
   config.recipe_path_for(...)` (`runner.py:1097`).
 - **This is the open C5 (F02) commitment** in
-  `.kilo/plans/1792861675256-issue27-maintainer-commitments.md` ("recipe
+  `.kilo/plans/completed/1792861675256-issue27-maintainer-commitments.md` ("recipe
   storage design, status: design not started"). Acceptance from that plan:
   a synthetic UI edit survives container recreation with identical content;
   packaged-update interaction defined; export/restore or durable history
@@ -161,7 +161,7 @@ image.
      durable store (export = copy the directory); a git checkout mount +
      `git_commit_enabled` gives per-edit history.
 8. After delivery: mark **C5 done** in
-   `.kilo/plans/1792861675256-issue27-maintainer-commitments.md` (commitments
+   `.kilo/plans/completed/1792861675256-issue27-maintainer-commitments.md` (commitments
    status + Status section).
 
 Edge cases to cover in tests:

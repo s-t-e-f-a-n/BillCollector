@@ -13,7 +13,7 @@ semantics are agreed in an issue before code) and then implemented:
   task + sha256 idempotency key, and state what a plain consume-folder
   integration can prove when no ingestion callback exists.
 
-Committed in the issue #27 triage (`1792861675256-issue27-maintainer-commitments.md`,
+Committed in the issue #27 triage (`completed/1792861675256-issue27-maintainer-commitments.md`,
 C4 and C8); the #24 status comment of 2026-11-01 (comment 6560325739) announced
 both lanes as schedulable and committed that the #52 archive-receipt interface
 will be drafted on this lane. No code in this plan; implementation follows
@@ -762,7 +762,7 @@ plus the chunk's "read" list, never the whole design or the repo.
 ## Cross-references
 
 - Commitments + acceptance criteria:
-  `1792861675256-issue27-maintainer-commitments.md` (C4, C8).
+  `completed/1792861675256-issue27-maintainer-commitments.md` (C4, C8).
 - #24 agreed contract (crash-recovery half, delivered via PR #33): issue
   comments 6352296709, 6449976998, 6560325739.
 - #50 no-op terminal result: issue body + the 2026-11-01 reply

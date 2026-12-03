@@ -2,7 +2,7 @@
 
 Supersedes the "Next-session procedure" in the
 "freenet_mobilfunk: Cloudflare Turnstile forensics" section of
-`1792819039884-recipe-doctor-implementation.md`. That section's
+`completed/1792819039884-recipe-doctor-implementation.md`. That section's
 environment facts, test matrix, and artifacts stand as evidence; this
 plan corrects its failure model and re-orders the remaining
 experiments. Constraint (user decision 2026-11-22): **local only** —

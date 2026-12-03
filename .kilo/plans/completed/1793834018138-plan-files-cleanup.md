@@ -70,9 +70,9 @@ only at all-green.
     archived;
   - update the issue27 row: C1–C4 + C8 done (C4 2026-11-02, C8 2026-11-03),
     C5/C6/C7 remaining.
-- `1792819039884-recipe-doctor-implementation.md` (lines 7, 363): options-doc
+- `completed/1792819039884-recipe-doctor-implementation.md` (lines 7, 363): options-doc
   reference → `completed/` prefix.
-- `1792861675256-issue27-maintainer-commitments.md` (line ~240):
+- `completed/1792861675256-issue27-maintainer-commitments.md` (line ~240):
   next-up reference → `completed/` prefix.
 - `completed/1793124431799-open-issues-plans-20261027.md` (line 17):
   next-up reference → `completed/` prefix.

@@ -88,7 +88,7 @@ on dev.
 
 - Publish the supported method surface: method names, argument names/types,
   and the supported variables, as part of the recipe-repair work (see
-  `.kilo/plans/1792819039884-recipe-doctor-implementation.md` for the
+  `.kilo/plans/completed/1792819039884-recipe-doctor-implementation.md` for the
   surrounding repair/doctor context).
 - The contract must cover the valid legacy collection recipes, the login
   recipes (`doc/SAFE_LOGIN.md`), and the bounded collection actions (PR #19)
@@ -196,20 +196,30 @@ on dev.
 - Overlaps the recipe-doctor stage 1b pilot work (same recipes, same portal
   access windows) — schedule the conversions together with the doctor runs
   to reuse the access sessions.
-- Status: in progress (2026-12-03). UI part: done 2026-11-29 (drive Phase
+- Status: **done 2026-12-03**. UI part: done 2026-11-29 (drive Phase
   4.0.2 — the Login column reports the effective recipe's login-method kind:
   `protected` when the phased `login` method is used, `legacy` otherwise;
   the `blocked`/`pending` budget states keep their meaning and priority).
-  Conversions: **1 of the five in-scope conversions done** —
+  Conversions: **2 of the five in-scope conversions done** —
   **kabeldeutschland 2026-12-03**: re-authored on the moved portal
   (vodafone.de/meinvodafone) via the web-path sparring window (Option D),
   runs 57/58 SUCCESS (PDF in Downloads), phased `login` method, dashboard
   shows `protected`, real-provider final-session proof in the same window;
-  commits `2b8975b`..`b030cd8` + recipe fix `6d19475`. Remaining in scope:
-  buhl, datev, nuernberger, winsim — one live portal window each (drive
-  Phase 4.1). Freenet excluded per the 2026-11-29 decision (green via the
-  manual pilot, run 157; conversion deferred to the Turnstile Phase 2.1
-  outcome); 1und1 inactive (user decision 2026-11-21).
+  commits `2b8975b`..`b030cd8` + recipe fix `6d19475`.
+  **buhl 2026-12-03**: legacy baseline run 59 SUCCESS (PDF in Downloads);
+  single-phase `login` in the same window (the E-Mail-Adresse/Passwort
+  fills as preparations, the Anmelden click as submit, success marker the
+  post-login `Abmelden` logout link — live-verified); post-conversion run
+  60 SUCCESS (PDF, sha256 identical to the baseline's); synthetic
+  no-resubmit + persistent-budget tests (`tests/test_bc_login.py`), doctor
+  tests pinned hermetic to the legacy document (`tests/test_bc_doctor.py`);
+  commits `27bef04` + `ffefb20`.
+  **User decision 2026-12-03: the remaining in-scope services (datev,
+  nuernberger, winsim) stay on the legacy login — no protected conversion;
+  C7 closes with the two conversions above.** Freenet excluded per the
+  2026-11-29 decision (green via the manual pilot, run 157; conversion
+  deferred to the Turnstile Phase 2.1 outcome); 1und1 inactive (user
+  decision 2026-11-21).
 
 ### C8 — F10: archive confirmation (after #24)
 
@@ -275,12 +285,13 @@ when picked up). O01 stays deferred per #21.
 
 ## Status
 
-C1–C6 and C8 delivered; C7 in progress (2026-12-03) — dashboard label done
-2026-11-29, 1 of the five in-scope conversions done (kabeldeutschland
-2026-12-03, runs 57/58, `protected`; buhl, datev, nuernberger, winsim
-pending via the closing drive's Phase 4.1 windows; freenet excluded per the
-2026-11-29 decision, 1und1 inactive). Plan stays Active until C7 is
-delivered.
+**All commitments delivered 2026-12-03.** C1–C6 + C8 done (timeline below);
+C7 done 2026-12-03 — dashboard label 2026-11-29, kabeldeutschland (runs
+57/58) + buhl (runs 59/60) converted to the phased `login` method
+(`protected`), datev/nuernberger/winsim stay legacy per the user decision
+2026-12-03, freenet excluded per the 2026-11-29 decision, 1und1 inactive
+(2026-11-21). Plan delivered; moved to `completed/` by the closing drive's
+Phase 5 close (2026-12-03).
 
 Timeline: plan created 2026-10-24 (triage decision posted on issue #27,
 comment 6387035799); C2 (F09) + C1 (F04) done 2026-10-24; C3 (F08 contract)
@@ -298,4 +309,8 @@ completed 2026-11-03 (maintainer,
 comment 6597460209); issue #26 closed 2026-10-27 (PR #34 delivered). The PR
 chain that delivered the #24/#26 lanes is recorded in
 `completed/1792862814701-next-up-sequencing.md` (archived as consumed
-2026-11-05).
+2026-11-05); C7 (F05) done 2026-12-03 (dashboard label 2026-11-29;
+kabeldeutschland + buhl converted, runs 57/58 + 59/60, `protected`;
+datev/nuernberger/winsim stay legacy per the user decision 2026-12-03;
+freenet excluded, 1und1 inactive) — all commitments delivered, plan
+archived to `completed/` in the same close.

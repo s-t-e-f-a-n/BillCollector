@@ -29,7 +29,7 @@ Source: the Validation section of
 `.kilo/plans/completed/1794427909584-c6-novnc-access-path.md` (the
 user-gated gates)
 and the C6 commitment in
-`.kilo/plans/1792861675256-issue27-maintainer-commitments.md` (deployment-
+`.kilo/plans/completed/1792861675256-issue27-maintainer-commitments.md` (deployment-
 process validation before the NAS rollout).
 
 Scope: from the current `dev` tree state to C6 live on the NAS. Steps 1 and

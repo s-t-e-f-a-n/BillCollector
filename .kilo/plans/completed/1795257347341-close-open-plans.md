@@ -200,6 +200,16 @@ distinguishes protected (`login` method) vs. legacy login recipes.
 3. **Optional user gate (deploy skill)**: release cycle carrying the recipe
    + login-method changes to `main` + mirror.
 
+Status 2026-12-03: **Phases 4–5 complete.** 4.2 kabeldeutschland done
+(2026-12-03, runs 57/58); 4.1 closed with the buhl conversion (runs 59/60,
+single-phase `login`, `protected`) — the remaining windows (datev,
+nuernberger, winsim) were dropped by user decision 2026-12-03 (legacy
+login stays). Phase 5 close executed: the doctor plan, the issue-27 plan,
+this drive, the remainder plan, and the closeout-status plan moved to
+`completed/`; the README active table now lists only the freenet Turnstile
+plan; cross-reference `grep` pass applied. The optional release gate
+(deploy skill) stays a user decision. Drive delivered.
+
 ## Risks & mitigations
 
 - **Stale dev deployment** → false N16 results: verify the deployment runs

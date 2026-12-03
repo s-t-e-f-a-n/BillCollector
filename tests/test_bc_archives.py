@@ -200,9 +200,12 @@ class ArchiveTests(unittest.TestCase):
     def test_schema_accepts_only_explicit_pdf_option(self):
         options = {"key_attribute": "data-key", "max_items": 1,
                    "timeout_ms": 1000, "event_window_ms": 10}
-        recipe = {"services": [{"serviceName": "synthetic", "steps": [{"step": 1,
-                  "methods": [{"method": "locator", "arguments": [{"selector": "a"}]},
-                              {"method": "download_all", "arguments": [options]}]}]}]}
+        recipe = {"services": [{"serviceName": "synthetic", "steps": [
+                  {"step": 1, "methods": [{"method": "goto",
+                                           "arguments": [{"url": "https://synthetic.example/"}]}]},
+                  {"step": 2,
+                   "methods": [{"method": "locator", "arguments": [{"selector": "a"}]},
+                               {"method": "download_all", "arguments": [options]}]}]}]}
         import yaml
         for value, accepted in (("pdf", True), (None, False), (False, False),
                                 (True, False), ("zip", False), ({}, False)):
@@ -226,9 +229,12 @@ class ArchiveTests(unittest.TestCase):
             "key_attribute": "data-key", "max_items": 1,
             "timeout_ms": 1000, "event_window_ms": 10,
         })
-        recipe = {"services": [{"serviceName": "synthetic", "steps": [{"step": 1,
-                  "methods": [{"method": "locator", "arguments": [{"selector": "#calendar"}]},
-                              {"method": "replacement_calendar", "arguments": [options]}]}]}]}
+        recipe = {"services": [{"serviceName": "synthetic", "steps": [
+                  {"step": 1, "methods": [{"method": "goto",
+                                           "arguments": [{"url": "https://synthetic.example/"}]}]},
+                  {"step": 2,
+                   "methods": [{"method": "locator", "arguments": [{"selector": "#calendar"}]},
+                               {"method": "replacement_calendar", "arguments": [options]}]}]}]}
         schema = yaml.safe_load(Path(config.RECIPE_SCHEMA).read_text())
         validator = jsonschema.Draft7Validator(schema)
         self.assertTrue(validator.is_valid(recipe))

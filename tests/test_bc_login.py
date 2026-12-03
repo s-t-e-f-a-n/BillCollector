@@ -54,6 +54,11 @@ def task_run(db, limit=2):
     return task, run
 
 
+def goto_step():
+    return {"step": 1, "methods": [
+        {"method": "goto", "arguments": [{"url": "http://x/"}]}]}
+
+
 def login_step():
     return {
         "step": 2,
@@ -206,7 +211,7 @@ def test_invalid_contract_rejected_by_runtime_and_ui(mutation):
 
 
 def test_valid_contract_accepted():
-    recipe = {"services": [{"serviceName": "mock", "steps": [login_step()]}]}
+    recipe = {"services": [{"serviceName": "mock", "steps": [goto_step(), login_step()]}]}
     validate_login_recipe(recipe)
     assert validate_recipe(yaml.safe_dump(recipe))[0]
     assert login_options(login_step())["max_failures"] == 2
@@ -655,7 +660,7 @@ def test_input_triggered_login_submits_once_and_supports_direct_otp(
     if start_at_otp:
         ctx.page.locator("#otp").evaluate("element => element.hidden = false")
     step = input_triggered_phased_login_step()
-    recipe = {"services": [{"serviceName": "mock", "steps": [step]}]}
+    recipe = {"services": [{"serviceName": "mock", "steps": [goto_step(), step]}]}
     validate_login_recipe(recipe)
     assert validate_recipe(yaml.safe_dump(recipe))[0]
 
@@ -762,7 +767,7 @@ def test_two_phase_browser_login_counts_one_transaction(browser_ctx, failure, st
     if start_at_otp:
         ctx.page.locator("#second").evaluate("element => element.hidden = false")
     step = phased_login_step()
-    recipe = {"services": [{"serviceName": "mock", "steps": [step]}]}
+    recipe = {"services": [{"serviceName": "mock", "steps": [goto_step(), step]}]}
     validate_login_recipe(recipe)
     assert validate_recipe(yaml.safe_dump(recipe))[0]
     pauses = []

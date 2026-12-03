@@ -192,16 +192,18 @@ def test_recipe_option_only_on_download_steps():
     import yaml
     from billcollector.recipes import validate_recipe
 
+    goto_step = {"step": 1, "methods": [{"method": "goto",
+                                         "arguments": [{"url": "https://synthetic.example/"}]}]}
     for method, expected in (("expect_download", True), ("goto", False)):
-        step = {"step": 1, "methods": [{"method": method}], "notice_identity": POLICY}
-        recipe = {"services": [{"serviceName": "synthetic", "steps": [step]}]}
+        step = {"step": 2, "methods": [{"method": method}], "notice_identity": POLICY}
+        recipe = {"services": [{"serviceName": "synthetic", "steps": [goto_step, step]}]}
         assert validate_recipe(yaml.safe_dump(recipe))[0] is expected
     for invalid in ({}, {"query_parameters": []}, {"query_parameters": [" "]},
                     {"query_parameters": ["account", "account"]},
                     {"query_parameters": ["account"], "unknown": True}):
-        step = {"step": 1, "methods": [{"method": "expect_download"}],
+        step = {"step": 2, "methods": [{"method": "expect_download"}],
                 "notice_identity": invalid}
-        recipe = {"services": [{"serviceName": "synthetic", "steps": [step]}]}
+        recipe = {"services": [{"serviceName": "synthetic", "steps": [goto_step, step]}]}
         assert validate_recipe(yaml.safe_dump(recipe))[0] is False
 
 

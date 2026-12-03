@@ -548,6 +548,11 @@ services:
   steps:
   - step: 1
     methods:
+    - method: goto
+      arguments:
+      - url: "https://sample.example"
+  - step: 2
+    methods:
     - method: locator
       arguments:
       - selector: "#more"
@@ -556,7 +561,7 @@ services:
       - progress_selector: ".invoice"
         max_clicks: 20
         timeout_ms: 30000
-  - step: 2
+  - step: 3
     methods:
     - method: locator
       arguments:
@@ -577,7 +582,7 @@ services:
             ("timeout_ms: 30000", "timeout_ms: true"),
             ('progress_selector: ".invoice"', 'progress_selector: "   "'),
             ("key_attribute: href", 'key_attribute: "   "'),
-            ("  - step: 1", "  - step: 1\n    graceful: true"),
+            ("  - step: 2", "  - step: 2\n    graceful: true"),
             ("    - method: click_until_absent", (
                 "    - method: wait_user\n"
                 "    - method: click_until_absent"
@@ -625,18 +630,22 @@ services:
         self.assertIsNone(data)
 
         recursive = copy.deepcopy(base)
-        recursive["services"][0]["steps"] = [{
-            "step": 1,
-            "methods": [{"method": "expect_download"}],
-            "steps": [{
+        recursive["services"][0]["steps"] = [
+            {"step": 1, "methods": [{"method": "goto",
+                                     "arguments": [{"url": "https://sample.example"}]}]},
+            {
                 "step": 2,
                 "methods": [{"method": "expect_download"}],
                 "steps": [{
                     "step": 3,
-                    "methods": [{"method": "click", "arguments": [{"selector": "#invoice"}]}],
+                    "methods": [{"method": "expect_download"}],
+                    "steps": [{
+                        "step": 4,
+                        "methods": [{"method": "click", "arguments": [{"selector": "#invoice"}]}],
+                    }],
                 }],
-            }],
-        }]
+            },
+        ]
         ok, error, data = recipes.validate_recipe(yaml.safe_dump(recursive))
         self.assertTrue(ok, error)
         self.assertIsNotNone(data)

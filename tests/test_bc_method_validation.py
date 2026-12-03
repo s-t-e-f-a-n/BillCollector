@@ -8,6 +8,8 @@ from billcollector.recipes import validate_recipe
 
 def document(methods, **step_options):
     return {'services': [{'serviceName': 'synthetic', 'steps': [
+        {'step': 1, 'methods': [{'method': 'goto',
+                                  'arguments': [{'url': 'https://synthetic.example'}]}]},
         {'step': 17, 'methods': methods, **step_options}]}]}
 
 
@@ -317,7 +319,7 @@ def test_public_calendar_action_remains_valid_with_c3(calendar_recipe):
 
 @pytest.mark.parametrize('mutation', ['month_names', 'selector', 'event_window'])
 def test_calendar_semantics_fail_with_secret_safe_coordinates(calendar_recipe, mutation):
-    options = calendar_recipe['services'][0]['steps'][0]['methods'][1]['arguments'][0]
+    options = calendar_recipe['services'][0]['steps'][1]['methods'][1]['arguments'][0]
     if mutation == 'month_names':
         options['month_names'] = ['synthetic-secret'] * 12
     elif mutation == 'selector':
@@ -340,7 +342,7 @@ def test_public_notice_identity_preserves_c3_method_validation():
     ], notice_identity={'query_parameters': ['account', 'notice']})
     ok, error, _ = validate_recipe(yaml.safe_dump(recipe))
     assert ok, error
-    recipe['services'][0]['steps'][0]['methods'][0]['method'] = 'unknown_method'
+    recipe['services'][0]['steps'][1]['methods'][0]['method'] = 'unknown_method'
     ok, error, _ = validate_recipe(yaml.safe_dump(recipe))
     assert not ok
     assert 'unknown_method' in error

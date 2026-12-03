@@ -196,7 +196,20 @@ on dev.
 - Overlaps the recipe-doctor stage 1b pilot work (same recipes, same portal
   access windows) — schedule the conversions together with the doctor runs
   to reuse the access sessions.
-- Status: not started; needs portal access windows per provider.
+- Status: in progress (2026-12-03). UI part: done 2026-11-29 (drive Phase
+  4.0.2 — the Login column reports the effective recipe's login-method kind:
+  `protected` when the phased `login` method is used, `legacy` otherwise;
+  the `blocked`/`pending` budget states keep their meaning and priority).
+  Conversions: **1 of the five in-scope conversions done** —
+  **kabeldeutschland 2026-12-03**: re-authored on the moved portal
+  (vodafone.de/meinvodafone) via the web-path sparring window (Option D),
+  runs 57/58 SUCCESS (PDF in Downloads), phased `login` method, dashboard
+  shows `protected`, real-provider final-session proof in the same window;
+  commits `2b8975b`..`b030cd8` + recipe fix `6d19475`. Remaining in scope:
+  buhl, datev, nuernberger, winsim — one live portal window each (drive
+  Phase 4.1). Freenet excluded per the 2026-11-29 decision (green via the
+  manual pilot, run 157; conversion deferred to the Turnstile Phase 2.1
+  outcome); 1und1 inactive (user decision 2026-11-21).
 
 ### C8 — F10: archive confirmation (after #24)
 
@@ -262,9 +275,12 @@ when picked up). O01 stays deferred per #21.
 
 ## Status
 
-C1–C6 and C8 delivered; remaining C7 (F05 protected-login conversion —
-schedule with the remaining Stage 1b portal windows). Plan stays Active until
-C7 is delivered.
+C1–C6 and C8 delivered; C7 in progress (2026-12-03) — dashboard label done
+2026-11-29, 1 of the five in-scope conversions done (kabeldeutschland
+2026-12-03, runs 57/58, `protected`; buhl, datev, nuernberger, winsim
+pending via the closing drive's Phase 4.1 windows; freenet excluded per the
+2026-11-29 decision, 1und1 inactive). Plan stays Active until C7 is
+delivered.
 
 Timeline: plan created 2026-10-24 (triage decision posted on issue #27,
 comment 6387035799); C2 (F09) + C1 (F04) done 2026-10-24; C3 (F08 contract)

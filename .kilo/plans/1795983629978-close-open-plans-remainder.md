@@ -119,6 +119,10 @@ the doctor plan and the issue-27 plan.
   (1043 passed, 10 skipped, 142 subtests).
   Docs: README Login-column line + CHANGELOG `[Unreleased]` Changed
   entry.
+- 2026-12-03 — **4.2 kabeldeutschland**: done (Option D re-authoring via
+  the web-path sparring window): runs 57/58 SUCCESS (PDF in Downloads),
+  phased `login`, `protected` label; commits `2b8975b`..`b030cd8` + recipe
+  fix `6d19475`.
 
 ## Phase 5 — close (only after 4.1 + 4.2 done; one doc-only commit)
 

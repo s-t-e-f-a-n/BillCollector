@@ -299,6 +299,21 @@ kabeldeutschland**; the green target for closing this plan is the six
 active services (buhl, datev, nuernberger, winsim, freenet_mobilfunk,
 kabeldeutschland).
 
+### Status (2026-12-03)
+
+**kabeldeutschland is green: runs 57/58 SUCCESS, PDF in Downloads.** The
+Option D re-authoring landed through the web-path sparring window (the
+portal moved to vodafone.de/meinvodafone; the old recipe was invalid — full
+post-login re-record, no doctor step edits). The recipe was converted to
+the phased `login` method in the same window (issue-27 C7; the dashboard
+Login column shows `protected`); commits `2b8975b`..`b030cd8` + recipe fix
+`6d19475`. The per-service DoD is now met for all six active services:
+buhl, datev, nuernberger, winsim (auto-green) + kabeldeutschland
+(auto-green) + freenet_mobilfunk (green via the manual no-CDP pilot, run
+157); 1und1 inactive. The Wrap-up (archive + README) executes as Phase 5 of
+the closing drive (`1795983629978-close-open-plans-remainder.md`), after
+the Phase 4.1 C7 windows (buhl, datev, nuernberger, winsim).
+
 ### freenet_mobilfunk: Cloudflare Turnstile forensics (2026-11-21 → 2026-11-22)
 
 New failure mode (the 2026-10-24 triage predates it): the Auth0-hosted

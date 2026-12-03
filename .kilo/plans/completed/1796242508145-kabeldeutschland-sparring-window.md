@@ -1,6 +1,6 @@
 # Kabeldeutschland sparring window — Part 2 execution checklist
 
-> Executes Part 2 of `.kilo/plans/1796077035704-codegen-c7-kabeldeutschland-sparring.md`
+> Executes Part 2 of `.kilo/plans/completed/1796077035704-codegen-c7-kabeldeutschland-sparring.md`
 > (Part 1, the C7-aware codegen support, is committed and pushed: `dev` =
 > `origin/dev` = `b4a96ce`, tree clean).
 >
@@ -307,7 +307,7 @@ asks `choose a task (number)>`.)
   line (date, run IDs, PDF evidence) and the issue-27 plan's C7 section
   (kabeldeutschland converted, commits).
 - The sparring plan is then fully done → move
-  `1796077035704-codegen-c7-kabeldeutschland-sparring.md` to
+  `completed/1796077035704-codegen-c7-kabeldeutschland-sparring.md` to
   `.kilo/plans/completed/`, update the plans README.
 
 ## Step 8 — Recipe gate: require a `goto` + URL repair (new, user proposal 2026-12-02; agent, user-gated start)

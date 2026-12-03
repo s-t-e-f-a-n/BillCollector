@@ -1,82 +1,90 @@
 $schema: recipe-pw-schema.yaml
 services:
 - serviceName: kabeldeutschland
-  description: ''
+  description: Generated from manual capture (run 51) - review, then save to activate;
+    start URL from the capture start page (no session start URL)
   steps:
   - step: 1
-    description: ''
+    description: Open https://www.vodafone.de/meinvodafone/account/login
     methods:
     - method: goto
       arguments:
-      - url: "https://www.vodafone.de/meinvodafone/account/login"
+      - url: https://www.vodafone.de/meinvodafone/account/login
   - step: 2
-    description: ''
-    methods:
-    - method: get_by_role
-      arguments:
-      - role: "button"
-      - name: "Alle ablehnen"
-    - method: click
-  - step: 3
-    description: ''
-    methods:
-    - method: locator
-      arguments:
-      - selector: "#loginCredintialsId input[type=\"text\"]"
-    - method: click
-  - step: 4
-    description: ''
-    methods:
-    - method: locator
-      arguments:
-      - selector: "#loginCredintialsId input[type=\"text\"]"
-    - method: fill
-      arguments:
-      - value: "{{USERNAME}}"
-  - step: 5
-    description: ''
-    methods:
-    - method: locator
-      arguments:
-      - selector: "#loginCredintialsId input[type=\"password\"]"
-    - method: click
-  - step: 6
-    description: ''
-    methods:
-    - method: locator
-      arguments:
-      - selector: "#loginCredintialsId input[type=\"password\"]"
-    - method: fill
-      arguments:
-      - value: "{{PASSWORD}}"
-  - step: 7
-    description: ''
-    methods:
-    - method: get_by_role
-      arguments:
-      - role: "button"
-      - name: "Login"
-    - method: click
-  - step: 8
-    description: ''
+    description: Click Alle akzeptieren
+    graceful: true
     methods:
     - method: get_by_text
       arguments:
-      - text: "Weiter ohne Einwilligung"
+      - text: Alle akzeptieren
+      - exact: true
     - method: click
+  - step: 3
+    description: Log in with the vault credentials.
+    methods:
+    - method: login
+      arguments:
+      - success:
+          text: Meine Rechnungen
+    steps:
+    - step: 4
+      description: Fill Benutzername* for the login.
+      methods:
+      - method: get_by_label
+        arguments:
+        - text: Benutzername*
+        - exact: true
+      - method: fill
+        arguments:
+        - value: '{{USERNAME}}'
+    - step: 5
+      description: Fill Passwort* for the login.
+      methods:
+      - method: get_by_label
+        arguments:
+        - text: Passwort*
+        - exact: true
+      - method: fill
+        arguments:
+        - value: '{{PASSWORD}}'
+    submit:
+      step: 6
+      description: Submit the login form.
+      methods:
+      - method: get_by_text
+        arguments:
+        - text: Anmelden
+        - exact: true
+      - method: click
+  - step: 7
+    description: Click Meine Rechnungen
+    methods:
+    - method: get_by_text
+      arguments:
+      - text: Meine Rechnungen
+      - exact: true
+    - method: click
+  - step: 8
+    description: Navigate to https://www.vodafone.de/meinvodafone/services/ihre-rechnungen/rechnungen
+    methods:
+    - method: goto
+      arguments:
+      - url: https://www.vodafone.de/meinvodafone/services/ihre-rechnungen/rechnungen
   - step: 9
-    description: ''
+    description: Download the document.
     methods:
     - method: expect_download
     steps:
     - step: 10
-      description: ''
+      description: Click Rechnung (PDF)
       methods:
       - method: get_by_text
         arguments:
-        - text: "€Aktuelle"
+        - text: Rechnung (PDF)
+        - exact: true
+      - method: first
       - method: click
   - step: 11
-    description: ''
+    description: Close the page.
     methods:
     - method: close

@@ -184,14 +184,97 @@ class TrainerTests(unittest.TestCase):
                              "prompt": "testmanual: trigger the download "
                                        "manually, then resume"}])])
 
-    def test_no_start_url_drops_the_goto_skeleton_step(self):
+    def test_no_start_url_falls_back_to_the_capture_start_page(self):
         doc = doc_of([nav(PAGE),
                       click(role="link", name="Rechnungen", text="Rechnungen"),
                       nav(LIST),
                       download()], start_url=None)
+        service = doc["services"][0]
+        steps = service["steps"]
+        # The skeleton goto is the capture start page (the first navigation
+        # record; the index-0 record is not also a step) and the fallback is
+        # noted in the description.
+        self.assertEqual(step_methods(steps[0]), [("goto", [{"url": PAGE}])])
+        self.assertEqual(step_methods(steps[1]),
+                         [("wait_user", [{"prompt": LOGIN_PROMPT}])])
+        self.assertIn("start URL from the capture start page",
+                      service["description"])
+
+    def test_trace_start_url_is_used_when_no_explicit_start_url(self):
+        trace = payload([nav(PAGE),
+                         click(role="link", name="Rechnungen",
+                               text="Rechnungen"),
+                         nav(LIST), download()])
+        trace["start_url"] = "https://portal.example/portal?token=secret"
+        ok, error, text = train_recipe(trace, "testmanual")
+        self.assertTrue(ok, error)
+        service = yaml.safe_load(text)["services"][0]
+        # The trace's own start record (the session's start page, sanitized)
+        # wins over the capture start page, without the fallback note.
+        self.assertEqual(step_methods(service["steps"][0]),
+                         [("goto", [{"url": "https://portal.example/portal"}])])
+        self.assertNotIn("capture start page", service["description"])
+
+    def test_explicit_start_url_wins_over_trace_start_url(self):
+        trace = payload([nav(PAGE),
+                         click(role="link", name="Rechnungen",
+                               text="Rechnungen"),
+                         nav(LIST), download()])
+        trace["start_url"] = PAGE
+        ok, error, text = train_recipe(trace, "testmanual", START)
+        self.assertTrue(ok, error)
+        service = yaml.safe_load(text)["services"][0]
+        self.assertEqual(step_methods(service["steps"][0]),
+                         [("goto", [{"url": START}])])
+
+    def test_attach_page_navigation_is_not_duplicated(self):
+        # The session attached on a blank tab and its first real navigation
+        # is the capture start page: the skeleton goto covers it, so the
+        # mapped navigation to the same page is dropped, not repeated.
+        doc = doc_of([nav("about:blank"),
+                      nav(PAGE),
+                      click(role="link", name="Rechnungen", text="Rechnungen"),
+                      nav(LIST),
+                      download()], start_url=None)
+        service = doc["services"][0]
+        steps = service["steps"]
+        top_gotos = [s for s in steps
+                     if any(m.get("method") == "goto"
+                            for m in s.get("methods", []))]
+        self.assertEqual(len(top_gotos), 1)
+        self.assertEqual(step_methods(top_gotos[0]),
+                         [("goto", [{"url": PAGE}])])
+        self.assertIn("start URL from the capture start page",
+                      service["description"])
+
+    def test_challenge_navigation_is_not_the_start_page(self):
+        challenge = ("https://challenges.cloudflare.com/"
+                     "cdn-cgi/challenge-platform/turn")
+        doc = doc_of([nav("about:blank"),
+                      nav(challenge),
+                      nav(PAGE),
+                      click(role="link", name="Rechnungen",
+                            text="Rechnungen"),
+                      nav(LIST),
+                      download()], start_url=None)
+        service = doc["services"][0]
+        steps = service["steps"]
+        # The first replayable non-challenge navigation is the start page.
+        self.assertEqual(step_methods(steps[0]), [("goto", [{"url": PAGE}])])
+        self.assertNotIn("challenges.cloudflare.com", str(doc))
+        self.assertIn("start URL from the capture start page",
+                      service["description"])
+
+    def test_trace_without_navigation_keeps_no_goto(self):
+        doc = doc_of([click(tag="a", text="Rechnung 2026", url=LIST),
+                      download()], start_url=None)
         steps = doc["services"][0]["steps"]
+        # No navigation record: there is no capture start page to fall back
+        # to, so the proposal keeps no goto skeleton (and no fallback note).
         self.assertEqual(step_methods(steps[0]),
                          [("wait_user", [{"prompt": LOGIN_PROMPT}])])
+        self.assertNotIn("capture start page",
+                         doc["services"][0]["description"])
 
     def test_service_key_is_normalized(self):
         ok, error, text = train_recipe(

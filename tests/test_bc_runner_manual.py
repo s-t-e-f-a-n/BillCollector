@@ -1797,10 +1797,10 @@ class TrainerHookTests(unittest.TestCase):
         self.popen_args = args
         return self.fake_proc
 
-    def _make_capture(self, run_id):
+    def _make_capture(self, run_id, start_url=None):
         """The patched ``_ManualCapture`` factory: the real capture,
         recorded so the test thread can feed it CDP events."""
-        capture = self._real_capture(run_id)
+        capture = self._real_capture(run_id, start_url)
         self.captures.append(capture)
         return capture
 

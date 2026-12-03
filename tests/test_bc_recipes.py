@@ -483,6 +483,170 @@ def test_apply_candidate_rewritten_document_validates():
         assert ok is True, error
 
 
+# --- Goto-first contract (sparring-window Step 8) ----------------------
+
+# A service block whose first step is not a goto (a goto later in the
+# block cannot rescue it: the run opens a blank page and the recipe is
+# the only navigation source).
+NO_GOTO_FIRST = """\
+services:
+- serviceName: "testhappy"
+  description: "A block whose first step is not a goto."
+  steps:
+  - step: 1
+    description: "Click the sign-in link."
+    methods:
+    - method: "get_by_role"
+      arguments:
+      - role: "link"
+      - name: "Sign in"
+    - method: "click"
+  - step: 2
+    description: "Open the service page."
+    methods:
+    - method: "goto"
+      arguments:
+      - url: "http://127.0.0.1:8787/happy/"
+"""
+
+# A service block without any steps (the schema allows the empty list;
+# the contract requires the goto).
+EMPTY_STEPS = """\
+services:
+- serviceName: "testhappy"
+  steps: []
+"""
+
+
+def test_validate_recipe_rejects_a_block_that_is_not_goto_first():
+    ok, error, data = recipes.validate_recipe(NO_GOTO_FIRST)
+    assert ok is False
+    assert data is None
+    assert error.startswith(recipes.GOTO_CONTRACT_ERROR)
+    assert "first step is not a goto" in error
+    assert "testhappy" in error
+
+
+def test_validate_recipe_rejects_a_block_without_steps():
+    ok, error, data = recipes.validate_recipe(EMPTY_STEPS)
+    assert ok is False
+    assert data is None
+    assert error.startswith(recipes.GOTO_CONTRACT_ERROR)
+
+
+def test_validate_recipe_goto_contract_holds_on_the_doctor_path():
+    # check_methods=False (the doctor's method-chain skip): the contract
+    # is independent of method validity and still applies.
+    ok, error, data = recipes.validate_recipe(NO_GOTO_FIRST,
+                                              check_methods=False)
+    assert ok is False
+    assert data is None
+    assert error.startswith(recipes.GOTO_CONTRACT_ERROR)
+
+
+def test_goto_contract_error_predicate_matches_only_the_contract():
+    assert recipes.is_goto_contract_error(
+        recipes.GOTO_CONTRACT_ERROR + "service x: first step is not a goto")
+    assert not recipes.is_goto_contract_error("schema violation")
+    assert not recipes.is_goto_contract_error("invalid YAML: broken")
+    assert not recipes.is_goto_contract_error(None)
+    assert not recipes.is_goto_contract_error(42)
+
+
+def test_prepend_goto_inserts_the_goto_and_renumbers():
+    data = _repair_data()
+    steps = data["services"][0]["steps"]
+    steps.pop(0)  # drop the goto: the block no longer begins with one
+    url = "http://127.0.0.1:8787/happy/"
+    out = recipes.prepend_goto_step(data, url)
+    assert out is not None
+    # the input was never mutated
+    assert len(data["services"][0]["steps"]) == 7
+    assert data["services"][0]["steps"][0]["step"] == 2
+    new_steps = out["services"][0]["steps"]
+    (goto,) = new_steps[0]["methods"]
+    assert goto == {"method": "goto", "arguments": [{"url": url}]}
+    assert new_steps[0]["description"] == f"Open {url}"
+    # one shared counter per block: the top-level steps keep their
+    # relative order, the nested expect_download step lands after its
+    # wrapper (the trainer's numbering convention)
+    assert [s["step"] for s in new_steps] == [1, 2, 3, 4, 5, 6, 8, 9]
+    assert [c["step"] for c in new_steps[5]["steps"]] == [7]
+    # the repair is runnable: the full gate passes
+    ok, error, _parsed = recipes.validate_recipe(yaml.safe_dump(out))
+    assert ok is True, error
+
+
+def test_prepend_goto_keeps_an_existing_goto_without_a_duplicate():
+    data = _repair_data()
+    original_goto = copy.deepcopy(data["services"][0]["steps"][0])
+    out = recipes.prepend_goto_step(data, "http://other/")
+    assert out is not None
+    steps = out["services"][0]["steps"]
+    assert steps[0] == original_goto  # the existing goto kept (no new step)
+    assert len(steps) == 8
+    assert [s["step"] for s in steps] == [1, 2, 3, 4, 5, 6, 8, 9]
+    assert [c["step"] for c in steps[5]["steps"]] == [7]
+
+
+def test_prepend_goto_fills_an_empty_steps_list():
+    doc = {"services": [{"serviceName": "testhappy", "steps": []}]}
+    out = recipes.prepend_goto_step(doc, "http://x/")
+    assert out is not None
+    steps = out["services"][0]["steps"]
+    assert len(steps) == 1
+    assert steps[0]["step"] == 1
+    assert steps[0]["methods"] == [
+        {"method": "goto", "arguments": [{"url": "http://x/"}]}]
+    ok, error, _parsed = recipes.validate_recipe(yaml.safe_dump(out))
+    assert ok is True, error
+
+
+def test_prepend_goto_does_not_mutate_the_input():
+    data = _repair_data()
+    snapshot = copy.deepcopy(data)
+    out = recipes.prepend_goto_step(data, "http://x/")
+    assert out is not None
+    assert data == snapshot
+
+
+def test_prepend_goto_rejects_inapplicable_documents_and_urls():
+    data = _repair_data()
+    for url in ("", "   ", None, 42):
+        assert recipes.prepend_goto_step(data, url) is None, url
+    for bad in (None, 42, [], {}, {"services": []}, {"services": "nope"},
+                {"services": [{"serviceName": "x"}]},
+                {"services": [{"serviceName": "x", "steps": "nope"}]},
+                {"services": [{"serviceName": "x"},
+                              {"serviceName": "y", "steps": []}]}):
+        assert recipes.prepend_goto_step(bad, "http://x/") is None, bad
+
+
+def test_prepend_goto_repairs_each_block_independently():
+    doc = {
+        "services": [
+            {"serviceName": "alpha",
+             "steps": [{"step": 1,
+                        "methods": [{"method": "goto",
+                                     "arguments":
+                                     [{"url": "http://a/"}]}]}]},
+            {"serviceName": "beta",
+             "steps": [{"step": 1,
+                        "methods": [{"method": "click"}]}]},
+        ],
+    }
+    out = recipes.prepend_goto_step(doc, "http://beta/")
+    assert out is not None
+    alpha, beta = out["services"]
+    # the goto-first block keeps its step and URL
+    assert alpha["steps"][0]["methods"][0]["arguments"] == \
+        [{"url": "http://a/"}]
+    # the goto-less block gets the new goto as step 1, the rest renumbered
+    assert beta["steps"][0]["methods"] == [
+        {"method": "goto", "arguments": [{"url": "http://beta/"}]}]
+    assert beta["steps"][1]["step"] == 2
+
+
 # --- Recipe overlay (BC_RECIPE_EXTRA_DIR) -----------------------------
 
 def test_recipe_path_for_uses_built_in_when_overlay_unset(tmp_path, monkeypatch):

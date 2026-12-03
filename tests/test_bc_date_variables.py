@@ -55,7 +55,9 @@ FIXED = datetime.fromisoformat('2026-10-24T10:00:00+00:00')
 
 def recipe_for(value):
     return {'services': [{'serviceName': 'synthetic', 'steps': [
-        {'step': 1, 'methods': [{'method': 'fill', 'arguments': [{'value': value}, {'selector': '#field'}]}]}
+        {'step': 1, 'methods': [{'method': 'goto',
+                                  'arguments': [{'url': 'https://synthetic.example'}]}]},
+        {'step': 2, 'methods': [{'method': 'fill', 'arguments': [{'value': value}, {'selector': '#field'}]}]}
     ]}]}
 
 
@@ -206,7 +208,7 @@ def test_nested_arguments_single_pass_and_secret_absent_from_records(caplog):
 
     bcs = SimpleNamespace(service='synthetic', page=Page(), pwd=secret,
                           date_context=DateContext.capture(instant=FIXED))
-    step = recipe_for('{{PASSWORD}}')['services'][0]['steps'][0]
+    step = recipe_for('{{PASSWORD}}')['services'][0]['steps'][1]
     original = copy.deepcopy(step)
     state = runner._process_step(bcs, step)
     assert received == [secret]
@@ -260,7 +262,7 @@ def test_stable_runner_context_recovery_and_restart(tmp_path, monkeypatch, caplo
     observed = []
 
     def execute(ctx, recipe):
-        arg = recipe['services'][0]['steps'][0]['methods'][0]['arguments']
+        arg = recipe['services'][0]['steps'][1]['methods'][0]['arguments']
         first = runner.process_argument(arg, ctx.bcs)
         # A retry/resume after local midnight keeps the original run context.
         clock[0] = datetime.fromisoformat('2026-10-24T22:30:00+00:00')

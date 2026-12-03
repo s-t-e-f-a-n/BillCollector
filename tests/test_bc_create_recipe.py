@@ -28,12 +28,13 @@ import BillCollectorCreateRecipe_pw as helper  # noqa: E402
 from billcollector.recipes import validate_recipe  # noqa: E402
 
 
-# A vodafone-style codegen stream: the download trigger (wrapped in
-# expect_download), the login page, a consent click, the credential fills,
-# the submit click, and the post-login navigation to the invoices.
-FIXTURE_CODE = '''with page.expect_download() as download1:
+# A vodafone-style codegen stream: the login page (the goto-first start,
+# the recipe gate requires it), the download trigger (wrapped in
+# expect_download), a consent click, the credential fills, the submit
+# click, and the post-login navigation to the invoices.
+FIXTURE_CODE = '''page.goto("https://meinvodafone.example/login")
+with page.expect_download() as download1:
     page.get_by_role("button", name="Herunterladen").click()
-page.goto("https://meinvodafone.example/login")
 page.get_by_role("button", name="Zustimmen").click()
 page.locator("#username").fill("user123")
 page.locator("#password").fill("secret456")
@@ -41,9 +42,9 @@ page.get_by_role("button", name="Anmelden").click()
 page.get_by_role("link", name="Rechnungen").click()
 '''
 
-FIXTURE_NO_CREDENTIALS = '''with page.expect_download() as download1:
+FIXTURE_NO_CREDENTIALS = '''page.goto("https://meinvodafone.example")
+with page.expect_download() as download1:
     page.get_by_role("button", name="Herunterladen").click()
-page.goto("https://meinvodafone.example")
 page.get_by_role("button", name="Zustimmen").click()
 '''
 
@@ -104,8 +105,9 @@ def test_vodafone_stream_splits_into_protected_login(tmp_path, monkeypatch):
     steps = data["services"][0]["steps"]
     terminals = [s["methods"][-1]["method"] for s in steps]
     # The section (fills + submit click) is replaced by the login block;
-    # the consent click stays before it, the post-login click after.
-    assert terminals == ["expect_download", "goto", "click", "login", "click"]
+    # the goto-first start and the download trigger stay before the consent
+    # click, the post-login click after.
+    assert terminals == ["goto", "expect_download", "click", "login", "click"]
     login = next(s for s in steps if s["methods"][0]["method"] == "login")
     assert login["methods"][0]["arguments"][0] == \
         {"success": {"selector": "#account-menu"}}

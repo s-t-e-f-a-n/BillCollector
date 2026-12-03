@@ -134,12 +134,15 @@ def portal(browser, tmp_path, monkeypatch):
 
 def test_recipe_runner_traverses_replacements_with_equal_and_decreasing_counts(portal):
     portal.open()
-    step = {'step': 1, 'methods': [
+    step = {'step': 2, 'methods': [
         {'method': 'locator', 'arguments': [{'selector': '#calendar'}]},
         {'method': 'replacement_calendar', 'arguments': [portal.options]},
     ]}
+    goto_step = {'step': 1, 'methods': [
+        {'method': 'goto', 'arguments': [{'url': 'https://calendar.invalid/'}]},
+    ]}
     ok, error, _ = recipes.validate_recipe(yaml.safe_dump({
-        'services': [{'serviceName': 'calendar', 'steps': [step]}],
+        'services': [{'serviceName': 'calendar', 'steps': [goto_step, step]}],
     }))
     assert ok, error
     runner._process_step(portal.run.bcs, step, runner._collection_actions(portal.run, step))

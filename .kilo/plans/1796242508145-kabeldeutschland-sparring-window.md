@@ -133,6 +133,75 @@
   recorded but not started; Step 7 housekeeping (commits) pending user
   confirmation.
 
+## Status (2026-12-03, later) — Step 8 implemented (goto-first gate + editor repair)
+
+- **Gate** (`apps/billcollector/recipes.py`): `validate_goto_first_recipe`
+  runs in `validate_recipe` after the schema check, before
+  `validate_login_recipe` — every service block's **first step must be a
+  `goto`** (a mid-block goto cannot rescue it; a block without steps fails).
+  The error carries the `GOTO_CONTRACT_ERROR` prefix;
+  `is_goto_contract_error` is the editor's repair predicate. The contract
+  holds on the `check_methods=False` doctor path (independent of method-chain
+  validity).
+- **Repair** (`apps/billcollector/ui/recipes.py` + `recipes.py`): when
+  Validate/Save fails with the contract error, a "Missing goto" card appears
+  — a URL input (prefilled once with the vault item's login URI, fetched
+  live via `_vault_login_url`; empty when the vault is unreachable) and a
+  **Prepend goto** action. `prepend_goto_step` (pure, in `recipes.py`)
+  inserts the goto at the top of every block that does not already begin
+  with one, renumbers all steps of the block (outer + nested, one shared
+  counter, the trainer's convention), and returns a new document (the input
+  is never mutated; None when not applicable: non-recipe document, a service
+  without a steps list, or an empty URL). The editor re-serializes, re-runs
+  the gate, and the card disappears once the document is valid or saved.
+- **Ripple (trainer):** the no-navigation fallback (a trace with no
+  navigation records) now fails the gate instead of producing a goto-less
+  proposal — `test_trace_without_navigation_keeps_no_goto` flipped to
+  `test_trace_without_navigation_fails_the_goto_contract`.
+- **Tests (17 new):** gate (mid-only goto fails, empty steps fail, doctor
+  path, the predicate); `prepend_goto_step` (insert + renumber with the
+  nested step after its wrapper, existing goto kept without a duplicate,
+  empty steps filled, no input mutation, inapplicable documents/URLs,
+  multi-service per-block); UI editor (offer hidden until the contract
+  failure — Validate and Save both surface it, vault prefill, prepend +
+  revalidate with an empty-URL inline error, save writes the repaired file).
+   Targeted suites green: recipes 51, trainer 25, ui_recipes 26.
+- **Next:** full suite + ruff, then the dev commits (per-item confirmation)
+  + push to Gitea `origin/dev`.
+
+## Status (2026-12-03, full suite) — Step 8 regression fixes (goto-first fixtures)
+
+The full suite surfaced 9 Step-8 regressions the targeted runs missed:
+synthetic test recipes in five files were not goto-first and the new gate
+(correctly) rejects them. The plan's "corpus check" had only covered the
+`test_bc_recipes.py` fixtures and the 15 shipped recipes — all genuinely
+goto-first. Fix: make those fixtures goto-first (a `goto` as a separate
+first step — a collection step requires exactly two methods, so a goto can
+never be a method of it), renumbering the affected steps:
+
+- `tests/test_bc_archives.py` (2 recipes): `download_all` /
+  `replacement_calendar` collection steps moved to step 2 behind a goto.
+- `tests/test_bc_calendar.py`: the `replacement_calendar` step becomes step
+  2; the recipe validates with a goto step 1, the step is still processed
+  directly (the number only feeds logging).
+- `tests/test_bc_collection.py`: the recipe YAML gains a goto step 1, the
+  two collection steps become 2/3, the `graceful` mutation retargets step 2,
+  and the valid `recursive` nesting subtest gets a goto prefix.
+- `tests/test_notice_identity.py`: both sub-recipes are prefixed with a goto
+  step (the `expect_download`+`notice_identity` case that must stay valid).
+- `tests/test_bc_create_recipe.py` (2 fixtures): the codegen streams are now
+  goto-first (the realistic shape — a real stream navigates before acting),
+  so the helper's gate passes and writes the YAML; the terminal-order
+  assertion becomes `[goto, expect_download, click, login, click]`.
+
+All 9 fixed files green together (136 passed, 2 skipped); `ruff check .`
+clean on the whole repo. Pre-existing, out of scope (identical on a clean
+tree): 4 `test_bc_runner_manual.py::TrainerHookTests` ("control socket never
+appeared" — environment/timing) and the `test_bc_login.py` batch-mode fixture
+interaction (65 errors in batch, 65/65 green alone). Next: the dev commits
+(per-item confirmation) + push to Gitea `origin/dev`.
+
+
 ## Step 0 — Preflight (agent, before the user sits down)
 
 1. **Task row** — check the dev DB (`apps/db/bc.db`) for a task with

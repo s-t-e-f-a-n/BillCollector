@@ -53,6 +53,7 @@ if APP_DIR not in sys.path:
 try:
     from playwright.sync_api import sync_playwright
 
+    from billcollector import config
     from billcollector.capture import (
         _CAPTURE_CONSOLE_PREFIX,
         _CAPTURE_INSTALLER_JS,
@@ -223,6 +224,34 @@ def _capture_record(events, lock, record):
         events.append(record)
 
 
+def _on_download(events, lock, download):
+    """Record one download event (metadata only, no values).
+
+    Shared by the first page and any new tab: the portal may open the document
+    in a new tab, in which case the ``download`` event fires on that page, not
+    the one the recorder attached to. Runs on the loop's greenlet, so it reads
+    attributes only (no sync Playwright calls)."""
+    try:
+        url = str(download.url)
+        name = str(download.suggested_filename)
+    except Exception:
+        return
+    _capture_record(
+        events, lock,
+        {"type": "download", "url": url, "suggested_filename": name,
+         "ts": time.time()})
+
+
+def _attach_download_only(page, events, lock):
+    """Attach only the download handler to a new tab.
+
+    The context init script already installs the capture listener in every new
+    page, so the only thing a new tab can contribute to the flow is the
+    download (its clicks/changes/navigations are not part of the main flow and
+    would only add noise)."""
+    page.on("download", lambda download: _on_download(events, lock, download))
+
+
 def _attach_page(page, events, lock, nav_state):
     """Subscribe one page to the value-safe trace (main thread).
 
@@ -264,20 +293,9 @@ def _attach_page(page, events, lock, nav_state):
             {"type": "navigation", "url": url, "title": None,
              "ts": time.time()})
 
-    def on_download(download):
-        try:
-            url = str(download.url)
-            name = str(download.suggested_filename)
-        except Exception:
-            return
-        _capture_record(
-            events, lock,
-            {"type": "download", "url": url, "suggested_filename": name,
-             "ts": time.time()})
-
     page.on("console", on_console)
     page.on("framenavigated", on_navigation)
-    page.on("download", on_download)
+    page.on("download", lambda download: _on_download(events, lock, download))
     # Install the capture listener in every already-open frame (future loads
     # are covered by the context init script); idempotent per document.
     try:
@@ -367,6 +385,12 @@ def record_recipe(url, service):
           "flow: pass any challenge, log in, navigate to the document, and "
           "trigger the download.")
 
+    # Mirror the daemon CLI startup (cli.load_env): this is a standalone
+    # process, so without it an env-only vault deployment (BW_API_URL in
+    # apps/.env, no vault_api_url Settings row) has no vault API URL here
+    # and the clipboard assist silently degrades to the manual copy.
+    config.load_env()
+
     helpers = _clipboard()
     db, credentials = _resolve_credentials(key, input)
 
@@ -390,6 +414,11 @@ def record_recipe(url, service):
         )
         context.add_init_script(_CAPTURE_INSTALLER_JS)
         context.on("close", lambda *_args: closed.set())
+        # The document may open in a new tab; attach the download handler to
+        # every page that appears (the capture listener is already installed
+        # in each new page by the context init script).
+        context.on("page",
+                   lambda new_page: _attach_download_only(new_page, events, lock))
         page = context.pages[0] if context.pages else context.new_page()
         _attach_page(page, events, lock, nav_state)
         page.goto(url, wait_until="domcontentloaded")

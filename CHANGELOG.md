@@ -73,6 +73,38 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   trace, loads the validated `login`-block proposal into the editor, and
   writes it back to the run's proposal file. Saving still goes through
   the existing Validate -> Save gate.
+- Manual task mode: a task can be set to `manual` mode (task dialog;
+  default `auto`) for portals that cannot be automated (bot challenges,
+  unstable login flows) - instead of executing a recipe, the daemon opens
+  a user-driven browser session (plain browser, no Playwright, no CDP) on
+  the task's display stack, driven live through the noVNC view of the
+  session page. The session's start page resolves in order: the task's
+  vault item URI -> the optional Start URL -> a blank tab. Two assists:
+  the vault clipboard assist (Copy username / Copy password / Copy TOTP
+  buttons write the task's vault values to the browser's own X11 clipboard
+  for Ctrl+V in the noVNC view - TOTP fetched fresh on every click, wiped
+  at session end), and optional capture: **Start capture** attaches to the
+  already-running browser over the loopback-only debug port and records
+  the rest of the session (element metadata only, never field values),
+  training a deterministic recipe proposal (a `goto` start, a single
+  `wait_user` covering everything before capture, the captured locator
+  steps, the download click wrapped in `expect_download`); if the capture
+  started before the login, the protected-login panel on the proposal page
+  upgrades it to the phased `login` block. The proposal is never
+  auto-applied (review via the recipe editor). The session shares the
+  task's persistent profile with auto runs and ends with Finish / Cancel /
+  browser close or the `manual_session_deadline_seconds` setting; the run
+  result follows the collection outcome.
+- Version chip: the UI header's version chip reflects the build's git
+  state instead of a hardcoded constant: the image build computes
+  `git describe` of the deployed commit and bakes it into the image, so a
+  release build shows the exact tag (`v0.7`), a build between releases
+  shows `v0.7-13-g<hash>` rendered in amber to make the deviation from the
+  exact tag visible, and builds without a reachable tag or git info show
+  the bare commit hash or `dev` - each with an explanatory tooltip. A
+  plain development run resolves the same string from the working tree at
+  startup. The GHCR publish workflow's existing `VERSION` build arg now
+  feeds the chip as well (published release images show the tag).
 
 ### Changed
 

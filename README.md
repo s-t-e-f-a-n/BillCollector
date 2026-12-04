@@ -639,15 +639,13 @@ Expected output: `Docker context: 19 private canaries excluded, 5 source files r
 
 ## Docker Layer Cache Reuse
 
-The `Dockerfile` orders the expensive, rarely-changing steps (python3/pip `apt` install, `pip3 install -r requirements.txt`, `playwright install --with-deps chromium ffmpeg`, the fonts `apt` install) **before** the application code is copied, and the build is deliberately given no build arg whose value changes on every deploy — a Dockerfile `ARG` value is part of the BuildKit cache key of every `RUN` step, so a per-commit value (like a git revision) would force a full rebuild on every deploy. The result:
+The `Dockerfile` orders the expensive, rarely-changing steps (python3/pip `apt` install, `pip3 install -r requirements.txt`, `playwright install --with-deps chromium ffmpeg`, the fonts `apt` install) **before** the application code is copied, and no build arg whose value changes on every deploy is declared in those layers — a Dockerfile `ARG` value is part of the BuildKit cache key of every `RUN` step, so a per-commit value declared up top (like a git revision) would force a full rebuild on every deploy. The single per-commit value, the version chip's `VERSION`, is therefore declared **after** the final `COPY` (next to the trailing `LABEL`), so it invalidates only that final metadata layer. The result:
 
 - Rebuilding the same tree (re-running `install_docker-image.sh` or `deploy_remote.sh` without a new commit) is an all-`CACHED` build.
-- A code-only change under `apps/` re-runs only the final `COPY` and `chown` steps.
+- A code-only change under `apps/` re-runs only the final `COPY`, `chown` and trailing metadata steps.
 - A `requirements.txt` change re-runs `pip3 install` and the steps after it, but not the python3 `apt` step or the base image.
 
-The deployed commit is recorded in the deploy log (`deploy_remote.sh` prints `git log -1`) rather than as an image label.
-
-The published-image workflow (`.github/workflows/publish.yml`) is the one exception: it passes `VERSION` - the release tag - as a build arg on every publication. The image `LABEL` block is kept at the **end** of the `Dockerfile` for exactly this reason, so a per-tag `VERSION` invalidates only the final metadata layer and a new tag still reuses the pip/playwright build cache. The tag is carried as the `org.opencontainers.image.version` label of the published image.
+The deployed commit is recorded in the deploy log (`deploy_remote.sh` prints `git log -1`) and, since the version chip, as the image's `org.opencontainers.image.version` label: `install_docker-image.sh` resolves `git describe` of the build commit and passes it as the per-commit `VERSION` build arg, and the published-image workflow (`.github/workflows/publish.yml`) passes the release tag on every publication. The value is likewise exposed as the `BILLCOLLECTOR_VERSION` env var, which the UI version chip reads at startup.
 
 ## Development & Deployment
 

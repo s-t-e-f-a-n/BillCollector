@@ -102,17 +102,27 @@ if [ "$SETUP_MOUNTS" = "1" ]; then
     done
 fi
 
+# The UI version chip: the image is built from this checkout, and the git
+# metadata is not copied into the image, so resolve the build commit's git
+# state here and bake it in. A non-git or tagless build degrades to `dev`
+# (the chip renders it in amber).
+VERSION="$(git -C "$SCRIPT_DIR" describe --tags --abbrev=7 --always 2>/dev/null || echo dev)"
+echo "[INFO] Image version: $VERSION"
+
 # Build the single image; APP_UID/APP_GID keep the image's user in sync with
 # the host-side chown. The build context is the script's own directory, so
 # the script works from any working directory.
 #
-# There is deliberately NO REVISION build arg: a Dockerfile ARG value is part
-# of the BuildKit cache key of every RUN step, so a changing REVISION (every
-# deploy checks out a new commit) invalidated the whole layer cache and
-# forced the network-bound pip/playwright rebuild on every deploy. The
-# deployed commit is recorded in the deploy log (deploy_remote.sh prints
-# `git log -1`), so no image label is needed for traceability.
+# There is deliberately NO per-commit build arg in the pip/playwright/app
+# layers: a Dockerfile ARG value is part of the BuildKit cache key of every
+# RUN step, so a changing value declared up top (like a git revision) would
+# force the network-bound pip/playwright rebuild on every deploy. The
+# per-commit VERSION below is declared after the final COPY in the
+# Dockerfile, so it invalidates only the trailing metadata layer (see
+# "Docker Layer Cache Reuse" in the README); the deployed commit is still
+# recorded in the deploy log (deploy_remote.sh prints `git log -1`).
 build_image --build-arg APP_UID="$APP_UID" --build-arg APP_GID="$APP_GID" \
+    --build-arg VERSION="$VERSION" \
     -t "$IMAGE_NAME" "$SCRIPT_DIR"
 
 if [ "$SETUP_MOUNTS" = "1" ]; then

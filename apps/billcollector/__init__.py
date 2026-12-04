@@ -7,7 +7,13 @@ for human (and future AI) intervention.
 
 Keep this module free of heavy imports (nicegui, playwright) so the runner
 subprocess stays lightweight and the UI process is the only one that loads
-the web stack.
+the web stack. ``version`` is stdlib-only (see its docstring) and is
+resolved once at process start; the UI version chip (``ui/layout.py``)
+reads the three names below.
 """
 
-__version__ = "0.1.0"
+from .version import RELEASE_RE, resolve_version, version_note
+
+__version__ = resolve_version()
+__is_release__ = bool(RELEASE_RE.match(__version__))
+__version_note__ = version_note(__version__)

@@ -3,7 +3,6 @@ FROM ubuntu:24.04
 ARG TARGETARCH
 ARG APP_UID=1000
 ARG APP_GID=1000
-ARG VERSION=dev
 ARG SOURCE=https://github.com/s-t-e-f-a-n/BillCollector
 
 # Leave TZ to runtime configuration; the daemon defaults to UTC when absent.
@@ -73,6 +72,13 @@ USER ${APP_UID}:${APP_GID}
 
 # Expose the download folder as a volume
 VOLUME ["/apps/Downloads"]
+
+# Re-declared after the final COPY/chown/USER (the same =dev default) so a
+# per-commit value invalidates only this trailing metadata layer, never the
+# pip/playwright/app layers (BuildKit cache reuse; see "Docker Layer Cache
+# Reuse" in the README). The UI version chip reads this env var at startup.
+ARG VERSION=dev
+ENV BILLCOLLECTOR_VERSION="${VERSION}"
 
 # Image metadata. Kept after the final COPY/chown/USER so a per-tag VERSION
 # build arg invalidates only this layer, never the pip/playwright/app layers

@@ -7,7 +7,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 > git history and the tag dates. From now on, entries are added per PR and the
 > section of the next release is finalized at tag time.
 
-## [Unreleased]
+## [v0.7] - 2026-12-04
 
 ### Added
 

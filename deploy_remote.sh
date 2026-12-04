@@ -56,7 +56,10 @@ ssh ${REMOTE} "
       fi
       ;;
     *)
-      if ! git fetch origin "${GIT_BRANCH}"; then
+      # --tags: without it a branch deploy never refreshes the tag refs, so
+      # `git describe` in the install script would resolve the bare hash
+      # (no release tag in history) instead of <tag>-N-g<hash>
+      if ! git fetch origin "${GIT_BRANCH}" --tags; then
         echo "[ERROR] Git fetch from ${GIT_BRANCH} failed."
         exit 1
       fi

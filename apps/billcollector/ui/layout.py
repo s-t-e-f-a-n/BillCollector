@@ -9,13 +9,17 @@ page calls :func:`build_layout` first, so all pages share one frame
 (locked decision 14) and the dark theme (:func:`apply_theme`) applied
 here.
 
-The version chip's and daemon pill's hover tooltips carry the full
-version string (and the scheduler state on the pill).
+The version chip's hover tooltip explains the resolved version string
+(release tag / commits ahead / bare hash / dev, from
+``__version_note__``); the daemon pill's tooltip carries the scheduler
+state and the version string. The chip is neutral (slate) for an exact
+release tag and amber for any deviation, so a non-release build is
+visibly one.
 """
 
 from nicegui import ui
 
-from .. import __version__
+from .. import __is_release__, __version__, __version_note__
 from .theme import apply_theme, pill
 
 MENU_ITEMS = (
@@ -45,14 +49,15 @@ def build_layout(active: str = "", daemon_running: bool = True) -> None:
             ui.icon("receipt_long").classes("text-xl text-emerald-400")
             ui.label("BillCollector").classes(
                 "text-lg font-semibold text-slate-100")
+            chip_text = "text-slate-400" if __is_release__ else "text-amber-400"
             ui.label(__version__).classes(
-                "rounded bg-slate-800 px-1.5 py-0.5 font-mono "
-                "text-[10px] text-slate-400").tooltip(__version__)
+                f"rounded bg-slate-800 px-1.5 py-0.5 font-mono "
+                f"text-[10px] {chip_text}").tooltip(__version_note__)
         with ui.element("div").classes(
                 f"flex items-center gap-2 {pill('emerald' if daemon_running else 'slate')}") \
                 .tooltip(
                     f"Scheduler {'active' if daemon_running else 'stopped'}"
-                    f" - BillCollector v{__version__}"):
+                    f" - BillCollector {__version__}"):
             ui.html('<span class="inline-block h-2 w-2 rounded-full '
                     'animate-pulse bg-emerald-500"></span>'
                     if daemon_running else

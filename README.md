@@ -311,6 +311,8 @@ A fresh installation sends no notifications: the `ntfy topic` setting starts emp
 
 Terminal run notices are fixed and account-free: every run that ends as success, failed, interrupted, or attention-timeout sends one push (including a run the daemon reclaims at startup), carrying the run's collection outcome and, when known, the window start; cancelled runs stay silent. Delivery is best-effort - a failed push never changes the run outcome.
 
+If your ntfy server requires authentication, set `NTFY_HOST` to that server and pass its access token as `NTFY_TOKEN`. Use the process environment for a local install or the shell environment or root `.env` for Docker Compose. For a custom Compose file, pass the variable under the BillCollector service's `environment`. Keep the token out of version control.
+
 The push server defaults to the public [ntfy.sh](https://ntfy.sh). To run your own push server in the same stack instead:
 
 1. Add `NTFY_HOST=http://ntfy` to the root `.env` (optional: `NTFY_BASE_URL=http://<your-host>:2086` for LAN-absolute deep links).
@@ -324,7 +326,7 @@ On the first start (while the task list is still empty), the `[Playwright]` sect
 
 ### Environment Variables
 
-`apps/.env` (mounted read-only at `/apps/.env`) is the app configuration; the compose service additionally sets `BC_UI_HOST` and `NTFY_HOST` itself (these win over the file):
+`apps/.env` (mounted read-only at `/apps/.env`) is the app configuration; the compose service additionally sets `BC_UI_HOST`, `NTFY_HOST` and `NTFY_TOKEN` itself (these win over the file):
 
 - `BW_API_URL=<http-URL of your local bw serve API, e.g., http://<local-ip>:8087>`; it must resolve only to loopback/private addresses, HTTPS is refused
 - `BW_API_HOST=127.0.0.1:8087` (optional): Host header for a `bw serve` in another container

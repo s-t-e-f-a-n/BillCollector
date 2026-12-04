@@ -11,6 +11,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- Support authenticated ntfy servers through the optional `NTFY_TOKEN`
+  environment variable.
+
 - Web UI navigation: the left drawer lists five pages (Dashboard,
   Tasks, Recipes, Downloads, Settings) as icon + label rows with
   highlighting on the matching detail pages.

@@ -45,6 +45,29 @@ BC is the assist tool).
   a `timeout` plus a picker of unverified guesses. (The NAS pause records
   are not in the dev DB; the October records above document the mechanism.)
 
+### Live re-run 2026-12-05 — the href mitigation went stale too (task 10)
+
+- The task 9 verification ran live on the dev tip with the D6 href
+  locator: step 7 timed out again — the live site no longer serves the
+  Postfach link at `/kunde/pages/postfach/postfach.html`, so the D6 href
+  itself was the stale guess (the third iteration of the same drift).
+- The operator found a locator that resolves on the live page while the
+  run was paused and saved it to step 7. The dev working tree now carries
+  `get_by_role(role: link, name: Postfach, exact: true)` + `click` (the UI
+  save re-quotes the whole file and, with `BC_RECIPE_EXTRA_DIR` unset,
+  landed in the built-in `apps/recipes_playwright/` path).
+- **The resume re-executed the old in-memory step** — the recipe is parsed
+  once at run start (`runner.py:2341`) and the resume path never re-reads
+  the file — and the run paused again with the identical failure. Live
+  evidence that the pause prompt "Fix the page (or repair the recipe),
+  then resume" was not implementable as written.
+- Workaround that worked: cancel the paused run, start a fresh run (which
+  loads the saved recipe) — step 7 green. Task 10 makes the in-pause
+  repair path work directly, without the cancel + re-run.
+- The saved step 7 is **uncommitted** in the dev tree at the time of
+  writing; commit it via the dev-commits cycle alongside the task 10 work
+  (expect whole-file re-quote noise from the UI save in the diff).
+
 ## Why the current flow falls short
 
 1. **Candidates are unverified guesses.** No code path ever resolves a
@@ -82,6 +105,14 @@ BC is the assist tool).
    `architecture/roadmap.md:60`, `.claims/*.json`) — the code is v2
    (`control.py:59`). The v3 bump must fix these via a wiki refresh, not
    hand-edits (AGENTS.md OpenWiki policy).
+8. **A resume ignores recipe repairs.** The recipe is parsed once at run
+   start (`runner.py:2341`) and carried in memory; on a `step_failed`
+   resume the runner re-executes the same in-memory step dict
+   (`runner.py:2073-2074`), and `_handle_download_with_pause` does the
+   same (`runner.py:2167-2168`). A repair saved while paused takes effect
+   only on the next run, contradicting the pause prompt "Fix the page (or
+   repair the recipe), then resume". Observed live on 2026-12-05 (case
+   study above).
 
 ## Proposed decisions (pending user sign-off)
 
@@ -129,11 +160,14 @@ BC is the assist tool).
   `RunInterrupted` always propagates. The context is the AI-integration
   contract (decision 20): complete, stable, small; adding fields requires
   the version bump (already doing it).
-- **Failure path**: `runner.py:2020` `_execute_step_with_pause` → :2044
-  `pause_loop(ctx, "step_failed", …)`. The failing step's recipe dict
-  (with its `methods`) is in hand; the locator prefix is the leading run
-  of methods up to the first chain-ending method
-  (`recipes.py:296` `_locator_prefix_len`).
+- **Failure path**: `runner.py:2045` `_execute_step_with_pause` → :2071
+  `pause_loop(ctx, "step_failed", …)`; the resume re-executes at :2073-2074,
+  the download twin at `runner.py:2149-2169`. The failing step's recipe
+  dict (with its `methods`) is in hand; the locator prefix is the leading
+  run of methods up to the first chain-ending method
+  (`recipes.py:296` `_locator_prefix_len`). Recipe resolution at run start:
+  `runner.py:2341` `config.resolve_recipe_path` + `load_recipe` — the
+  task 10 reload reuses both.
 - **Candidates**: scan in `apps/billcollector/pagestate.py` (candidate
   loop :205-236, dedup :238-255, entry shape :263-275 — `role`, `name`,
   `locator` (candidate dict), `rect`, `actionTypes`, optional `id`,
@@ -171,6 +205,15 @@ BC is the assist tool).
   generation is exercised via the pause/runner tests today.
 
 ## Tasks (ordered)
+
+Status (2026-12-05): tasks 1–8 are committed (`9e9f0e7` feat, `6917d4f`
+test, `f8e1e08` fix, `217471c` doc) and pushed to `origin/dev`; task 9's
+live re-run is green (via the cancel-then-rerun workaround — see the case
+study addendum). Task 10 is implemented in the dev working tree
+(`runner.py` `_reload_step` + both pause loops, `tests/test_bc_runner.py`,
+the CHANGELOG bullet, and the saved step-7 recipe) — runner suite green
+(61/61), ruff clean; awaiting the full-suite pass, the manual
+resume-picks-up-repair verification, and the dev-commits cycle.
 
 1. **Shared locator resolver** — new `apps/billcollector/locators.py`:
    - `locator_from_candidate(page, candidate)`: maps
@@ -259,11 +302,55 @@ BC is the assist tool).
    - CHANGELOG bullet for the next release cycle (v0.7 is closed; per the
      deploy skill the bullet goes with the next changelog pass).
 9. **Nuernberger mitigation (manual, user applies — D6)**:
-   - Step 7 of `apps/recipes_playwright/recipe-pw__nuernberger.yaml`:
-     replace the `get_by_role` prefix with
-     `locator("a[href='/kunde/pages/postfach/postfach.html']")`, keep the
-     `click`. The scan showed exactly one element with that href.
-   - Re-run the nuernberger task once to confirm green.
+    - Step 7 of `apps/recipes_playwright/recipe-pw__nuernberger.yaml`:
+      replace the `get_by_role` prefix with
+      `locator("a[href='/kunde/pages/postfach/postfach.html']")`, keep the
+      `click`. The scan showed exactly one element with that href.
+    - Re-run the nuernberger task once to confirm green.
+
+10. **Recipe reload on resume** (`runner.py`) — close the 2026-12-05 gap
+    so "repair the recipe, then resume" is true:
+    - New helper `_reload_step(ctx, service_name, step_number)`:
+      `config.resolve_recipe_path(ctx.task["recipe_file"],
+      ctx.task["service"])` → `load_recipe(...)` (full validation) → find
+      the service by `serviceName` → find the step by its `step` number.
+      Returns the freshly parsed step dict, or `None` (warning log) when
+      the file is missing/unreadable/invalid, the service block is gone,
+      or the step number is absent. A failed reload must never abort or
+      re-pause the run — the loop falls back to the in-memory step
+      (today's behavior).
+    - `_execute_step_with_pause(ctx, step, service_name)`: on a
+      `step_failed` resume, `fresh = _reload_step(ctx, service_name,
+      step.get("step", 0))`; if not None, rebind `step = fresh` before
+      `continue` (the fresh attempt budget then applies to the repaired
+      step). Pass `service_name` from the `_run_recipe` loop
+      (`runner.py:2257`).
+    - `_handle_download_with_pause(ctx, step, service_name)`: the same
+      reload on a `download_failed` resume (`runner.py:2167-2168`); pass
+      `service_name` from the loop (`runner.py:2260`).
+    - Docstrings: the module header (`runner.py:13-14`, "a resume
+      re-executes the step") and both function docstrings gain "after
+      re-reading the recipe file, so a repair saved while paused is
+      picked up".
+    - No protocol change (v3 unchanged) and no UI change: the existing
+      Use → Validate → Save → Resume flow now works end-to-end.
+    - Tests (`tests/test_bc_runner.py`, the existing `_FakeCtx` +
+      `mock.patch.object(runner, "pause_loop")` pattern):
+      - `_reload_step`: a changed file → the new step dict; an invalid
+        file / missing service / missing step number → None.
+      - `_execute_step_with_pause`: failing step → pause (stub
+        `pause_loop` returning "resume") → the recipe file is rewritten
+        between pause and resume (side effect) → assert the second
+        `_execute_step` call receives the reloaded dict; and a reload
+        failure (invalid file) → the in-memory step is re-executed
+        (fallback).
+      - Update the existing `StepPauseWiringTests` call sites for the new
+        `service_name` parameter.
+    - CHANGELOG: extend the existing `[Unreleased] / Changed` repair
+      bullet (task 8) with one sentence: a resume after a step or
+      download failure re-reads the recipe file, so a locator repair
+      saved while the run is paused is picked up by the resume instead of
+      only the next run.
 
 ## Verification
 
@@ -272,9 +359,15 @@ BC is the assist tool).
 - Manual (dev daemon): trigger a pause (next real pause, or a temporary
   broken step-7 name on nuernberger) → session page: selected-element
   locator visible + copyable; failure panel: probe line, liveness notice,
-  Test buttons resolving live (the broken name → red `0 matches`; the href
-  candidate → green `1 match, visible`); apply the href candidate →
-  Validate → Save → Resume → run passes step 7.
+  Test buttons resolving live (the stale/broken candidate → red
+  `0 matches`; the live-resolving candidate → green `1 match, visible`);
+  apply the green candidate → Validate → Save → Resume → run passes step
+  7.
+- Manual (dev daemon), task 10: with a run paused on a failing step,
+  repair the step in the editor → Validate → Save → **Resume**: the
+  resume must re-execute the *repaired* step. A new pause with the *old*
+  locator is the regression this closes (reproduced live on 2026-12-05,
+  before the fix).
 
 ## Out of scope
 
@@ -285,3 +378,7 @@ BC is the assist tool).
   (the recipe format already supports it).
 - The trainer / manual-task-mode proposal path (unchanged).
 - Changing the retry budget (3×) or the pause deadline.
+- Recipe reload at other step boundaries (manual pauses, `wait_user`
+  consumption, the plain next-step iteration of `_run_recipe`): only the
+  two "repair the recipe, then resume" paths (`step_failed`,
+  `download_failed`) re-read the file.

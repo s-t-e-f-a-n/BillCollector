@@ -21,6 +21,7 @@ from datetime import datetime, timedelta
 from . import config, notify
 from .control import ControlServer
 from .interrupt import RunInterrupted
+from .locators import probe
 from .pagestate import PageState
 from .redaction import failure_record, sanitize_url
 
@@ -89,7 +90,7 @@ def scan_elements(page):
 
 
 def build_pause_context(ctx, reason, prompt, step_action_json, error, deadline_at,
-                        step_number=None):
+                        step_number=None, *, locator_probe=None):
     """Build the machine-readable pause payload (the intervention context).
 
     ``step_action_json`` is the failing step's locator-action JSON (the
@@ -98,7 +99,9 @@ def build_pause_context(ctx, reason, prompt, step_action_json, error, deadline_a
     recipe number, carried as the additive ``step_number`` payload key
     (sibling of the parsed ``step`` key, M3 decision 8): it lets a
     consumer find the step in the recipe without parsing the prompt
-    string; None for pauses without a step. Never raises for page
+    string; None for pauses without a step. ``locator_probe`` is the
+    numeric/boolean probe of the failing locator; when present it is
+    carried as the additive ``locator_probe`` key. Never raises for page
     errors: every page access is best-effort, a degraded context is
     still a context. A shutdown signal (RunInterrupted) always propagates
     (C7.5): it is the end of the run, not a page error to degrade around.
@@ -149,7 +152,7 @@ def build_pause_context(ctx, reason, prompt, step_action_json, error, deadline_a
         except ValueError:
             step = {"raw": step_action_json}
 
-    return {
+    context = {
         "reason": reason,
         "prompt": prompt,
         "url": url,
@@ -162,6 +165,9 @@ def build_pause_context(ctx, reason, prompt, step_action_json, error, deadline_a
         "page_text": page_text,
         "deadline_at": deadline_at,
     }
+    if locator_probe is not None:
+        context["locator_probe"] = locator_probe
+    return context
 
 
 def persist_pause(db, run_id, task_id, reason, prompt, context, deadline_at):
@@ -238,6 +244,9 @@ def make_action_handlers(ctx):
         page.mouse.up()
         return {"action": "drag", "n": n, "dx": float(dx), "dy": float(dy)}
 
+    def locator_test(locator):
+        return probe(page, locator)
+
     return {
         "screenshot": screenshot,
         "elements": elements,
@@ -246,6 +255,7 @@ def make_action_handlers(ctx):
         "fill": fill,
         "press": press,
         "drag": drag,
+        "locator_test": locator_test,
     }
 
 
@@ -304,6 +314,9 @@ def make_capture_action_handlers(capture):
         page.mouse.up()
         return {"action": "drag", "n": n, "dx": float(dx), "dy": float(dy)}
 
+    def locator_test(locator):
+        return probe(_page(), locator)
+
     return {
         "screenshot": screenshot,
         "elements": elements,
@@ -311,21 +324,24 @@ def make_capture_action_handlers(capture):
         "fill": fill,
         "press": press,
         "drag": drag,
+        "locator_test": locator_test,
     }
 
 
 def pause_loop(ctx, reason, prompt, step_action_json, error, step_number=None,
                *, deadline_setting="pause_deadline_seconds",
                deadline_default=1800, notify_fn=None, handlers=None,
-               tick=None):
+               tick=None, locator_probe=None):
     """One pause: persist the context, push ntfy, serve the control socket.
 
     ``step_number`` is the failing step's recipe number, forwarded to the
     pause context (M3 decision 8); None for pauses without a step.
-    Blocks in the waiting loop (main thread, between steps, so sync
-    Playwright calls from the action handlers are safe). Returns
-    ``"resume"``, ``"cancel"`` or ``"timeout"`` (or the terminal outcome
-    string a ``tick`` callback returns).
+    ``locator_probe`` is forwarded to the pause context as the additive
+    ``locator_probe`` key when present. Blocks in the waiting loop (main
+    thread, between steps, so sync Playwright calls from the action
+    handlers are safe). Returns ``"resume"``, ``"cancel"`` or
+    ``"timeout"`` (or the terminal outcome string a ``tick`` callback
+    returns).
 
     The keyword arguments let the manual session hold (manual task mode)
     reuse the loop with its own semantics: ``deadline_setting`` /
@@ -333,7 +349,7 @@ def pause_loop(ctx, reason, prompt, step_action_json, error, step_number=None,
     working session, not a stuck run), ``notify_fn`` replaces the ntfy
     push (the manual session announces "session is live", not "needs
     attention"), ``handlers`` replaces the Copilot action map (the manual
-    session serves the protocol v2 manual actions), and ``tick`` is called
+    session serves the protocol v3 manual actions), and ``tick`` is called
     once per waiting-loop iteration for the capture-event pump and the
     child-exit check and may return a terminal outcome string.
     """
@@ -344,7 +360,8 @@ def pause_loop(ctx, reason, prompt, step_action_json, error, step_number=None,
     ctx.last_pause_deadline = parse_ts(deadline_at)
 
     context = build_pause_context(
-        ctx, reason, prompt, step_action_json, error, deadline_at, step_number)
+        ctx, reason, prompt, step_action_json, error, deadline_at, step_number,
+        locator_probe=locator_probe)
     ctx.last_pause_context = context
     persist_pause(db, ctx.run_id, ctx.task["id"], reason, prompt, context, deadline_at)
     (notify_fn or notify.notify_pause)(db, db.get_run(ctx.run_id), ctx.task)

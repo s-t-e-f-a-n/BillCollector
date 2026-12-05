@@ -9,8 +9,10 @@ at the same ~2 s regime as the other pages:
 - ``waiting`` -> the pause banner (reason, prompt, deadline countdown)
   and the tabs (S1.3): the Copilot view (S1.2, active by default) with
   the live screenshot + numbered overlay (decision 5), the element
-   select (``n · role · name``), the action bar (click / fill / press /
-   drag per the element's ``actionTypes``), **Resume** and **Cancel**
+ select (``n · role · name``), the selected element's locator row (D4:
+  a read-only ``n · locator`` label + a copy button), the action bar
+  (click / fill / press / drag per the element's ``actionTypes``),
+  **Resume** and **Cancel**
    (confirmation dialog -> the protocol ``cancel``), the initial
    screenshot/elements fetch on page load, the ~5 s poll and the
    immediate post-action refresh (decision 4), an empty ``elements``
@@ -194,6 +196,46 @@ def novnc_iframe_html(port: int) -> str:
             "background: #0f172a;'></iframe>")
 
 
+def _locator_candidate_text(locator) -> str:
+    """One element's candidate locator (``{"locatorType", "arguments"}``)
+    as ``name(k=v, ...)`` - the Copilot locator row's copyable text
+    (D4). The ``n ·`` prefix is display-only (the operator pastes the
+    locator into a recipe, not the element number)."""
+    if not isinstance(locator, dict):
+        return ""
+    name = locator.get("locatorType")
+    if not name:
+        return ""
+    args = locator.get("arguments") or {}
+    if isinstance(args, dict) and args:
+        return f"{name}({', '.join(f'{k}={v}' for k, v in args.items())})"
+    return str(name)
+
+
+def _element_locator_label(element) -> str:
+    """The Copilot locator row's display label for a selected element:
+    ``n · <locator>``; empty when the element carries no candidate."""
+    if not isinstance(element, dict):
+        return ""
+    text = _locator_candidate_text(element.get("locator"))
+    if not text:
+        return ""
+    return f"{element.get('n')} · {text}"
+
+
+async def copy_to_clipboard(text: str) -> bool:
+    """Copy ``text`` to the browser's clipboard (D4): one awaited
+    ``navigator.clipboard.writeText`` round trip, ``True`` when the
+    browser accepted it. The text is JSON-escaped so any locator value
+    survives the round trip."""
+    code = (
+        "(async () => { try { await navigator.clipboard.writeText("
+        + json.dumps(text)
+        + "); return true; } catch (e) { return false; } })()"
+    )
+    return bool(await ui.run_javascript(code, timeout=2.0))
+
+
 def pause_context_summary(run) -> dict | None:
     """The ended view's last pause context (M3 decision 3), parsed from
     ``Run.pause_context``: ``reason``, ``prompt``, the screenshot's
@@ -344,6 +386,11 @@ def register_session(db: Database) -> None:
             refs["drag_btn"].set_enabled(el is not None)
             refs["drag_dx"].set_enabled(el is not None)
             refs["drag_dy"].set_enabled(el is not None)
+            locator_label = _element_locator_label(el) if el else ""
+            refs["locator_row"].set_visibility(bool(el))
+            refs["locator_label"].set_text(locator_label)
+            refs["locator_label"].set_visibility(bool(locator_label))
+            refs["copy_locator_btn"].set_enabled(bool(locator_label))
 
         def on_badge_tap(_e, n: int) -> None:
             """Tapping a numbered badge selects that element into the
@@ -636,6 +683,18 @@ def register_session(db: Database) -> None:
             refs["elem_select"].set_visibility(False)
             refs["elem_select"].on_value_change(
                 lambda _e: update_actionbar())
+            refs["locator_row"] = ui.row().classes(
+                "w-full items-center gap-2").mark("session-locator-row")
+            with refs["locator_row"]:
+                refs["locator_label"] = ui.label("").classes(
+                    "font-mono text-sm text-slate-300") \
+                    .mark("session-locator-label")
+                refs["copy_locator_btn"] = ui.button(icon="content_copy") \
+                    .props("no-caps dense flat") \
+                    .mark("session-copy-locator")
+                with refs["copy_locator_btn"]:
+                    ui.tooltip("Copy the selected element's locator")
+            refs["locator_row"].set_visibility(False)
             # Icon actions (hover tooltips carry the action text, R1).
             with ui.row().classes(
                     "w-full flex-wrap items-center gap-2") \
@@ -723,6 +782,24 @@ def register_session(db: Database) -> None:
                         dy=num(refs["drag_dy"].value)):
                     await refresh_copilot()
 
+            async def on_copy_locator(_e) -> None:
+                el = selected_element()
+                if el is None:
+                    return
+                text = _locator_candidate_text(el.get("locator"))
+                if not text:
+                    ui.notify("No locator to copy", type="warning")
+                    return
+                try:
+                    copied = await copy_to_clipboard(text)
+                except Exception:
+                    copied = False
+                if copied:
+                    ui.notify("Locator copied")
+                else:
+                    ui.notify("Copy failed: the browser clipboard is "
+                               "unavailable", type="negative")
+
             async def on_resume(_e) -> None:
                 if await do_action("resume",
                                    "Resume sent; the run continues"):
@@ -732,6 +809,7 @@ def register_session(db: Database) -> None:
             refs["fill_btn"].on("click", on_fill)
             refs["press_btn"].on("click", on_press)
             refs["drag_btn"].on("click", on_drag)
+            refs["copy_locator_btn"].on("click", on_copy_locator)
             refs["resume_btn"].on("click", on_resume)
             refs["cancel_btn"].on("click", open_cancel_dialog)
 

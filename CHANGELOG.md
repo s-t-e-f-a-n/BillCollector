@@ -28,7 +28,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   ("test the candidates against the current page before applying") or
   ended ("candidates were scanned at <pause time>; the live page may have
   changed since") — with a per-candidate **Test** button that resolves the
-  candidate on the live page while the run is paused.
+  candidate on the live page while the run is paused. A resume after a
+  step or download failure re-reads the recipe file, so a locator repair
+  saved while the run is paused is picked up by the resume instead of
+  only the next run.
 
 ## [v0.7] - 2026-12-04
 

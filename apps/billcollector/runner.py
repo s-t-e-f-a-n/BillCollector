@@ -11,8 +11,9 @@ Run, PageStatus and Download rows.
 Stuck runs pause instead of aborting (M1 chunk C5): a non-graceful step
 that still fails after ``MAX_STEP_ATTEMPTS`` attempts (or a failed download)
 pauses the run via :mod:`billcollector.pause` (machine-readable context,
-versioned control socket, ntfy); a resume re-executes the step, a cancel ends
-the run with result=cancelled, a deadline timeout with
+versioned control socket, ntfy); a resume re-executes the step after
+re-reading the recipe file, so a repair saved while paused is picked up,
+a cancel ends the run with result=cancelled, a deadline timeout with
 result=needs_attention. Graceful steps are single-attempt and never pause.
 A ``wait_user`` step (C5.5, decision 19) pauses before execution
 (reason=wait_user) and completes on resume - it is consumed, not
@@ -2042,14 +2043,44 @@ def _execute_wait_user_step(ctx, step, method):
     return state
 
 
-def _execute_step_with_pause(ctx, step):
+def _reload_step(ctx, service_name, step_number):
+    """Re-read the recipe file and return the freshly parsed step.
+
+    Resolves the same recipe path as at run start, loads the file with the
+    full validation gate, and finds the service by ``serviceName`` and the
+    step by its ``step`` number. Returns the step dict, or ``None`` (warning
+    log) when the file is missing/unreadable/invalid, the service block is
+    gone, or the step number is absent: a failed reload must never abort or
+    re-pause the run (the caller falls back to the in-memory step)."""
+    path = config.resolve_recipe_path(ctx.task["recipe_file"], ctx.task["service"])
+    ok, error, _text, recipe = load_recipe(path)
+    if not ok:
+        logger.warning(
+            "Recipe reload for service %s step %s failed (%s); "
+            "falling back to the in-memory step",
+            service_name, step_number, error)
+        return None
+    for service in recipe.get("services") or []:
+        if service.get("serviceName") != service_name:
+            continue
+        for candidate in service.get("steps") or []:
+            if candidate.get("step") == step_number:
+                return candidate
+    logger.warning(
+        "Recipe reload for service %s step %s found no matching step; "
+        "falling back to the in-memory step", service_name, step_number)
+    return None
+
+
+def _execute_step_with_pause(ctx, step, service_name):
     """Execute one top-level step under the C5 pause loop.
 
     A non-graceful step that exhausts its attempts (StepAbortError) pauses
     the run (reason=step_failed): a resume re-executes the step from the
-    beginning with a fresh attempt budget; cancel and timeout abort the run
-    with their terminal outcome. Graceful steps never pause (their failure
-    is recorded and the run continues)."""
+    beginning with a fresh attempt budget, after re-reading the recipe
+    file, so a repair saved while paused is picked up; cancel and timeout
+    abort the run with their terminal outcome. Graceful steps never pause
+    (their failure is recorded and the run continues)."""
     while True:
         try:
             return _execute_step(ctx, step)
@@ -2071,6 +2102,9 @@ def _execute_step_with_pause(ctx, step):
             outcome = pause_loop(ctx, "step_failed", prompt, step_action_json, error,
                                   step.get("step", 0), locator_probe=locator_probe)
             if outcome == "resume":
+                fresh = _reload_step(ctx, service_name, step.get("step", 0))
+                if fresh is not None:
+                    step = fresh
                 continue
             raise PauseOutcomeAbort(outcome) from e
 
@@ -2146,9 +2180,11 @@ def _execute_login(ctx, step):
             return
 
 
-def _handle_download_with_pause(ctx, step):
+def _handle_download_with_pause(ctx, step, service_name):
     """The expect_download handler under the C5 pause loop
-    (reason=download_failed); a resume retries the download."""
+    (reason=download_failed); a resume retries the download, after
+    re-reading the recipe file, so a repair saved while paused is picked
+    up."""
     while True:
         try:
             _handle_download(ctx, step)
@@ -2165,6 +2201,9 @@ def _handle_download_with_pause(ctx, step):
                                   transform_step_to_json(step), error,
                                   step.get("step", 0))
             if outcome == "resume":
+                fresh = _reload_step(ctx, service_name, step.get("step", 0))
+                if fresh is not None:
+                    step = fresh
                 continue
             raise PauseOutcomeAbort(outcome) from e
 
@@ -2254,10 +2293,10 @@ def _run_recipe(ctx, recipe):
                         # completes on resume (consumed, not re-executed).
                         _execute_wait_user_step(ctx, step, wait_method)
                         continue
-                    step_state = _execute_step_with_pause(ctx, step)
+                    step_state = _execute_step_with_pause(ctx, step, service_name)
                     # Check if the step expects a download
                     if check_parameter_in_json(step_state.locator_action, {"action": "expect_download"}):
-                        _handle_download_with_pause(ctx, step)
+                        _handle_download_with_pause(ctx, step, service_name)
         except PauseOutcomeAbort as e:
             aborted = True
             pause_outcome = e.outcome

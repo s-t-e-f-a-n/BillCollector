@@ -6,10 +6,10 @@ client (the web UI's Copilot view, or a test harness) and the runner's
 waiting loop. The first field of every message is ``v`` (starts at 1);
 protocol changes need a version bump and a doc update.
 
-Protocol (v2):
-    request  {"v": 2, "action": <name>, "args": {...}}
-    response {"v": 2, "ok": true, ...payload}
-             {"v": 2, "ok": false, "error": "..."}
+Protocol (v3):
+    request  {"v": 3, "action": <name>, "args": {...}}
+    response {"v": 3, "ok": true, ...payload}
+             {"v": 3, "ok": false, "error": "..."}
 
 Actions:
     screenshot -> {"screenshot": <base64 PNG>}
@@ -19,6 +19,8 @@ Actions:
     fill       {n, text}
     press      {key}
     drag       {n, dx, dy}   (relative mouse drag from element n)
+    locator_test {locator: <candidate dict>}
+               -> {"matches": int|null, "visible": bool|null}
     resume     (reserved: ends the pause, consumed by the runner)
     cancel     (reserved: aborts the run, consumed by the runner)
 
@@ -56,7 +58,7 @@ from .interrupt import RunInterrupted
 
 logger = logging.getLogger(__name__)
 
-PROTOCOL_VERSION = 2
+PROTOCOL_VERSION = 3
 MAX_MESSAGE_BYTES = 4 * 1024 * 1024   # request and response cap
 CLIENT_TIMEOUT = 120                  # seconds; screenshots are big
 _READ_TIMEOUT = 60                    # seconds to receive one full request line

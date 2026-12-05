@@ -21,6 +21,16 @@ from .redaction import sanitize_url
 logger = logging.getLogger(__name__)
 
 
+def _css_attr_selector(href: str) -> str:
+    """One href as a CSS attribute selector (``a[href='...']``).
+
+    The value is single-quoted; embedded backslashes and single quotes are
+    escaped so the selector can round-trip any href the scan collected.
+    """
+    escaped = href.replace("\\", "\\\\").replace("'", "\\'")
+    return f"a[href='{escaped}']"
+
+
 class PageState:
     """Represents the state of a page at a given time."""
 
@@ -57,15 +67,14 @@ class PageState:
         - role: A generic role such as "button", "link", "textbox", "combobox", "label", "generic interactive", or "unknown".
         - name: The non-empty text used by the locator.
         - locator: A dictionary with:
-                • locatorType: One of "get_by_label", "get_by_title", "get_by_role", or "get_by_text".
-                • arguments: A dictionary with key arguments (e.g. {"text": "...", "exact": True} for text-based locators or
-                {"role": <role>, "name": <name>, "exact": True} for get_by_role).
+                • locatorType: One of "get_by_label", "get_by_title", "get_by_role", "get_by_text", "get_by_id", or "locator".
+                • arguments: A dictionary with key arguments (e.g. {"text": "...", "exact": True} for text-based locators,
+                  {"role": <role>, "name": <name>, "exact": True} for get_by_role, {"id": "..."} for get_by_id, or {"selector": "..."} for locator).
         - rect: The element's bounding box {"x", "y", "w", "h"} (page pixels,
           origin at the top-left of the viewport) - used to position the
           Copilot overlay and for the pause context.
         - actionTypes: "textbox" elements get ["click", "fill"]; all others get ["click"].
-        - id: (optional) The element's static markup id, when present. Metadata
-          only: no locator candidate is generated from it.
+        - id: (optional) The element's static markup id, when present.
         - For a link (role "link"), if available, an extra "url" key holds the element's href.
 
         This function is generic and does not depend on any fixed element. It uses a broad DOM traversal (querySelectorAll("*"))
@@ -235,6 +244,25 @@ class PageState:
                     "arguments": {"text": let_text, "exact": True}
                 })
 
+            id_attr = data.get("id", "")
+            if id_attr:
+                candidate_locators.append({
+                    "locatorType": "get_by_id",
+                    "arguments": {"id": id_attr}
+                })
+            href_clean = href.strip()
+            # The href candidate's selector is built from the sanitized
+            # href (query, fragment, and user info stripped): the pause
+            # context is persisted, and the redaction discipline applies
+            # to the candidate dict exactly as to the entry's url field.
+            sanitized_href = sanitize_url(href_clean) if href_clean else ""
+            if role_val == "link" and sanitized_href:
+                candidate_locators.append({
+                    "locatorType": "locator",
+                    "arguments": {"selector": _css_attr_selector(sanitized_href)}
+                })
+
+            display_name = accessible_name.strip() or inner_text.strip()
             # Deduplicate locator candidates using a generated key.
             for candidate in candidate_locators:
                 if candidate["locatorType"] in ["get_by_label", "get_by_title", "get_by_text"]:
@@ -248,6 +276,16 @@ class PageState:
                     if not role_arg or (not name_arg and role_arg != "textbox"):
                         continue
                     key = f"get_by_role:{role_arg}:{name_arg}:exact={candidate['arguments'].get('exact', False)}"
+                elif candidate["locatorType"] == "get_by_id":
+                    id_arg = candidate["arguments"].get("id", "").strip()
+                    if not id_arg:
+                        continue
+                    key = f"get_by_id:{id_arg}"
+                elif candidate["locatorType"] == "locator":
+                    selector = candidate["arguments"].get("selector", "").strip()
+                    if not selector:
+                        continue
+                    key = f"locator:{selector}"
                 else:
                     continue
                 if key in seen:
@@ -255,6 +293,10 @@ class PageState:
                 seen.add(key)
                 if candidate["locatorType"] == "get_by_role":
                     final_name = candidate["arguments"].get("name", "").strip() or role_val
+                elif candidate["locatorType"] in ("get_by_id", "locator"):
+                    final_name = (display_name
+                                  or candidate["arguments"].get("id", "")
+                                  or candidate["arguments"].get("selector", ""))
                 else:
                     final_name = candidate["arguments"].get("text", "").strip()
                 if not final_name:
@@ -267,11 +309,10 @@ class PageState:
                     "rect": rect,
                     "actionTypes": actions
                 }
-                id_attr = data.get("id", "")
                 if id_attr:
                     entry["id"] = id_attr
-                if role_val == "link" and href.strip():
-                    entry["url"] = sanitize_url(href.strip())
+                if role_val == "link" and sanitized_href:
+                    entry["url"] = sanitized_href
                 results.append(entry)
 
         return results

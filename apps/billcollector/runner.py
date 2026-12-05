@@ -69,13 +69,14 @@ from .capture import _CAPTURE_CONSOLE_PREFIX, _CAPTURE_INSTALLER_JS
 from .db import Database, now
 from .interrupt import RunInterrupted
 from .login import is_login, login_options, settle_attempt, validate_login_recipe
+from .locators import _GET_BY_TYPES, probe
 from .methods import locator_arguments
 from .pagestate import PageState
 from .pause import (make_capture_action_handlers, pause_loop,
                     scan_elements)
 from .redaction import (failure_category, failure_record,
                         launch_failure_record, sanitize_url)
-from .recipes import load_recipe
+from .recipes import _locator_prefix_len, load_recipe
 from .trainer import train_recipe
 from .variables import DateContext, expand_argument, validate_variable_recipe
 from .vault import (
@@ -1975,6 +1976,30 @@ def _locator_for(page, until):
     return getattr(page, name)(**kwargs)
 
 
+def _failing_locator_candidate(step):
+    """The last probeable locator in a step's locator prefix.
+
+    Returns a ``{"locatorType", "arguments"}`` candidate for the last
+    ``get_by_*`` or ``locator`` method before the first chain-ending method,
+    or ``None`` when the prefix has no probeable locator.
+    """
+    prefix_len = _locator_prefix_len(step)
+    for entry in (step.get("methods") or [])[:prefix_len]:
+        if not isinstance(entry, dict):
+            continue
+        method = entry.get("method")
+        if method not in _GET_BY_TYPES and method != "locator":
+            continue
+        arguments = {
+            key: value
+            for arg in entry.get("arguments", []) or []
+            if isinstance(arg, dict)
+            for key, value in arg.items()
+        }
+        return {"locatorType": method, "arguments": arguments}
+    return None
+
+
 def _execute_wait_user_step(ctx, step, method):
     """C5.5: a wait_user step pauses before execution (reason=wait_user) and
     completes on resume - it is consumed, not re-executed (decision 19: a
@@ -2040,9 +2065,11 @@ def _execute_step_with_pause(ctx, step):
             attempts = 1 if _collection_methods_in(step) else MAX_STEP_ATTEMPTS
             noun = "attempt" if attempts == 1 else "attempts"
             prompt = _step_prompt(step, f"failed after {attempts} {noun}. "
-                                       "Fix the page (or repair the recipe), then resume.")
+                                        "Fix the page (or repair the recipe), then resume.")
+            candidate = _failing_locator_candidate(step)
+            locator_probe = None if candidate is None else probe(ctx.page, candidate)
             outcome = pause_loop(ctx, "step_failed", prompt, step_action_json, error,
-                                 step.get("step", 0))
+                                  step.get("step", 0), locator_probe=locator_probe)
             if outcome == "resume":
                 continue
             raise PauseOutcomeAbort(outcome) from e

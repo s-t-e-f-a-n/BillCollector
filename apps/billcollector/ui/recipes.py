@@ -21,12 +21,19 @@ expected locator chain, error), and the candidate rows (n, role, name,
 locator type) each with a **Use** button. **Use** replaces the failed
 step's locator prefix with the candidate's locator
 (``apply_candidate_to_step``) and the editor reloads with the
-rewritten YAML - the operator can fine-tune, then the existing
-Validate -> Save -> git commit flow. Not applicable (the picker is
-disabled with a hint, the YAML path): a non-``step_failed`` pause
-(``wait_user``, ``download_failed``), a missing/corrupt context, a
-context without a step number, or a step the replacement does not
-apply to (no locator prefix, nested ``expect_download`` step).
+ rewritten YAML - the operator can fine-tune, then the existing
+ Validate -> Save -> git commit flow. Not applicable (the picker is
+ disabled with a hint, the YAML path): a non-``step_failed`` pause
+ (``wait_user``, ``download_failed``), a missing/corrupt context, a
+ context without a step number, or a step the replacement does not
+ apply to (no locator prefix, nested ``expect_download`` step).
+ D1/D5: while the run is still ``waiting`` with its control socket
+ live, each candidate row offers a **Test** button (one ``locator_test``
+ request, the result rendered inline: match count + visibility), and a
+ liveness line invites testing the candidates against the current page;
+ for an ended run the same line states when the candidates were scanned
+ (the pause context's ``deadline_at``) and that the live page may have
+ changed since.
 
 Manual task mode 3f: opened with ``?proposal=<run_id>`` (the session
 page's **Review generated recipe** link), the editor preloads the
@@ -61,6 +68,7 @@ steps (outer + nested, the trainer's convention), re-serializes the
 editor, and re-runs the gate.
 """
 
+import asyncio
 import json
 
 import yaml
@@ -68,6 +76,7 @@ from fastapi import Request
 from nicegui import ui
 
 from .. import config, gitcommit
+from ..control import ControlClient, ControlError
 from ..db import Database
 from ..login import validate_success
 from ..orchestrator import Orchestrator
@@ -80,6 +89,7 @@ from ..vault import fetch_credentials
 from .auth import require_auth
 from .layout import build_layout
 from .runfiles import runfile_url
+from .session import control_sock_alive, run_state
 
 # The truthy spellings of the git_commit_enabled setting (a TEXT value).
 _TRUTHY = ("1", "true", "yes", "on")
@@ -126,8 +136,8 @@ def failure_panel_data(run) -> dict:
         context = None
     if context is None:
         return {"context": None, "reason": None, "step_number": None,
-                "step": None, "error": None, "shot_url": None,
-                "candidates": []}
+                "step": None, "error": None, "locator_probe": None,
+                "deadline_at": None, "shot_url": None, "candidates": []}
     step = context.get("step")
     shot = context.get("screenshot")
     shot_path = shot.get("path") if isinstance(shot, dict) else None
@@ -151,6 +161,8 @@ def failure_panel_data(run) -> dict:
         "step_number": context.get("step_number"),
         "step": step if isinstance(step, dict) else None,
         "error": context.get("error"),
+        "locator_probe": context.get("locator_probe"),
+        "deadline_at": context.get("deadline_at"),
         "shot_url": runfile_url(shot_path),
         "candidates": candidates,
     }
@@ -216,6 +228,59 @@ def _locator_text(entry) -> str:
     if isinstance(args, dict) and args:
         return f"{name}({', '.join(f'{k}={v}' for k, v in args.items())})"
     return name
+
+
+def _locator_probe_text(probe):
+    """The failure panel's diagnostic line for a failing-locator probe.
+
+    ``{"matches": int|None, "visible": bool|None}`` yields a line only
+    for the three diagnostic cases (0 matches, an ambiguous strict-mode
+    match, and one hidden match); a clean single visible match or a
+    failed/missing probe yields None.
+    """
+    if not isinstance(probe, dict):
+        return None
+    matches = probe.get("matches")
+    if isinstance(matches, bool) or not isinstance(matches, int):
+        return None
+    if matches == 0:
+        return "Probe: no element matches the failing locator"
+    if matches == 1:
+        if probe.get("visible") is False:
+            return "Probe: matched element is hidden/off-screen"
+        return None
+    if matches > 1:
+        return "Probe: ambiguous (strict mode) — disambiguate"
+    return None
+
+
+def _liveness_text(state: str, deadline_at) -> str:
+    """The failure panel's staleness / liveness line (D5): a live run
+    invites testing the candidates against the current page; an ended
+    one states when the candidates were scanned (the pause context's
+    ``deadline_at``) and that the live page may have changed since."""
+    if state == "waiting":
+        return ("Run is live — test the candidates against the current "
+                "page before applying.")
+    if isinstance(deadline_at, str) and deadline_at.strip():
+        return (f"Candidates were scanned at {deadline_at.strip()}; the "
+                "live page may have changed since — verify with a run "
+                "before saving.")
+    return ("The live page may have changed since the pause — verify "
+            "with a run before saving.")
+
+
+def control_client(sock_path: str) -> ControlClient:
+    """The failure panel's control client (one short-lived connection
+    per request); patched in tests (the session page's client factory
+    pattern)."""
+    return ControlClient(sock_path)
+
+
+def send_action(sock_path: str, action: str, **args) -> dict:
+    """One blocking control request for the failure panel (the
+    candidate's **Test** action)."""
+    return control_client(sock_path).request(action, **args)
 
 
 def _vault_login_url(db: Database, service: str, tasks: list) -> str:
@@ -478,7 +543,47 @@ def register_recipe_editor(db: Database, orchestrator: Orchestrator) -> None:
                        f"{candidate['locator_type']}; review, then "
                        "Validate and Save.", True)
 
+        async def on_test(candidate: dict, result_label) -> None:
+            """The candidate row's **Test** (D1): one blocking
+            ``locator_test`` request in a worker thread; the result
+            renders inline in the row (counts and a boolean only - the
+            response is redaction-safe). A dead channel or a failed
+            request degrades to a grey inline note, never a crash."""
+            run_row = db.get_run(run_id)
+            if run_row is None or not run_row["control_sock"]:
+                ui.notify("Test: no live control channel",
+                          type="warning")
+                return
+            try:
+                payload = await asyncio.to_thread(
+                    send_action, run_row["control_sock"], "locator_test",
+                    locator=candidate["locator"])
+            except ControlError as e:
+                result_label.set_text(f"test failed: {e}")
+                result_label.classes(replace="text-sm text-slate-400")
+                return
+            matches = payload.get("matches")
+            visible = payload.get("visible")
+            if isinstance(matches, bool) or not isinstance(matches, int):
+                result_label.set_text("test failed: no result")
+                result_label.classes(replace="text-sm text-slate-400")
+            elif matches == 0:
+                result_label.set_text("0 matches")
+                result_label.classes(replace="text-sm text-red-400")
+            elif matches == 1:
+                if visible:
+                    result_label.set_text("1 match, visible")
+                    result_label.classes(replace="text-sm text-green-400")
+                else:
+                    result_label.set_text("1 match, hidden")
+                    result_label.classes(replace="text-sm text-amber-300")
+            else:
+                result_label.set_text(f"{matches} matches (ambiguous)")
+                result_label.classes(replace="text-sm text-amber-300")
+
         if panel is not None:
+            live = run_state(repair_run, control_sock_alive(repair_run)) \
+                == "waiting"
             step_no = panel["step_number"]
             step_label = f"Step {step_no if step_no is not None else '?'}"
             if panel["step"] is not None and panel["step"].get("description"):
@@ -502,6 +607,14 @@ def register_recipe_editor(db: Database, orchestrator: Orchestrator) -> None:
                 if panel["error"]:
                     ui.label(f"Error: {panel['error']}").classes(
                         "text-rose-400").mark("recipe-failure-error")
+                probe_text = _locator_probe_text(panel["locator_probe"])
+                if probe_text:
+                    ui.label(probe_text).classes(
+                        "text-rose-400").mark("recipe-failure-locator-probe")
+                ui.label(_liveness_text("waiting" if live else "ended",
+                                        panel["deadline_at"])) \
+                    .classes("text-amber-300" if live else "text-slate-400") \
+                    .mark("recipe-liveness")
                 if repair_hint:
                     ui.label(repair_hint).classes("text-slate-400") \
                         .mark("recipe-repair-hint")
@@ -516,6 +629,20 @@ def register_recipe_editor(db: Database, orchestrator: Orchestrator) -> None:
                             .mark(f"recipe-use-{cand['n']}")
                         with use_btn:
                             ui.tooltip("Use this candidate's locator")
+                        test_btn = ui.button(icon="science") \
+                            .props("no-caps dense") \
+                            .mark(f"recipe-test-{cand['n']}")
+                        with test_btn:
+                            ui.tooltip("Resolve this candidate on the "
+                                       "live page")
+                        test_label = ui.label("").classes("text-sm") \
+                            .mark(f"recipe-test-result-{cand['n']}")
+                        if live:
+                            test_btn.on("click",
+                                        lambda _e, c=cand, t=test_label:
+                                            on_test(c, t))
+                        else:
+                            test_btn.disable()
                         if repair_hint is None:
                             use_btn.on("click",
                                        lambda _e, c=cand: on_use(c))

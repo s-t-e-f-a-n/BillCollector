@@ -8,53 +8,55 @@ services:
     methods:
     - method: goto
       arguments:
-      - url: "https://meine.nuernberger.de/kunde/pages/startseite.html"
+      - url: https://meine.nuernberger.de/kunde/pages/startseite.html
   - step: 2
     description: ''
     methods:
     - method: get_by_placeholder
       arguments:
-      - text: "z. B. meinBenutzername"
+      - text: z. B. meinBenutzername
     - method: click
   - step: 3
     description: ''
     methods:
     - method: get_by_placeholder
       arguments:
-      - text: "z. B. meinBenutzername"
+      - text: z. B. meinBenutzername
     - method: fill
       arguments:
-      - value: "{{USERNAME}}"
+      - value: '{{USERNAME}}'
   - step: 4
     description: ''
     methods:
     - method: get_by_placeholder
       arguments:
-      - text: "Passwort"
+      - text: Passwort
     - method: click
   - step: 5
     description: ''
     methods:
     - method: get_by_placeholder
       arguments:
-      - text: "Passwort"
+      - text: Passwort
     - method: fill
       arguments:
-      - value: "{{PASSWORD}}"
+      - value: '{{PASSWORD}}'
   - step: 6
     description: ''
     methods:
     - method: get_by_role
       arguments:
-      - role: "button"
-      - name: "Anmelden"
+      - role: button
+      - name: Anmelden
     - method: click
   - step: 7
     description: ''
     methods:
-    - method: locator
+    - method: get_by_role
       arguments:
-      - selector: "a[href='/kunde/pages/postfach/postfach.html']"
+      - role: link
+      - name: Postfach
+      - exact: true
     - method: click
   - step: 8
     description: ''
@@ -66,8 +68,8 @@ services:
       methods:
       - method: get_by_role
         arguments:
-        - role: "link"
-        - name: "Leistungsabrechnung PDF"
+        - role: link
+        - name: Leistungsabrechnung PDF
       - method: first
       - method: click
   - step: 10
@@ -80,8 +82,8 @@ services:
       methods:
       - method: get_by_role
         arguments:
-        - role: "link"
-        - name: "Vertragsinformation PDF"
+        - role: link
+        - name: Vertragsinformation PDF
       - method: first
       - method: click
   - step: 12

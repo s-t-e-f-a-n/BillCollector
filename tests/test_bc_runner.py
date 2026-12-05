@@ -180,7 +180,48 @@ class _FakePageState:
 
 
 class _FakeCtx:
-    """Bare context: pause_loop is patched, so nothing else is touched."""
+    """Bare context: pause_loop is patched, so nothing else is touched.
+    The default task points at a recipe file that does not exist, so the
+    resume's recipe reload fails closed (the in-memory step is re-executed)."""
+    task = {"recipe_file": None, "service": "svc"}
+
+
+# Recipe file contents for the resume-reload tests: step 7 is the failing
+# step; RECIPE_AFTER is the repair the operator saved while paused.
+RECIPE_BEFORE = """\
+services:
+- serviceName: "svc"
+  steps:
+  - step: 1
+    methods:
+    - method: "goto"
+      arguments:
+      - url: "http://127.0.0.1:8787/x/"
+  - step: 7
+    methods:
+    - method: "get_by_role"
+      arguments:
+      - role: "link"
+      - name: "Button"
+    - method: "click"
+"""
+
+RECIPE_AFTER = """\
+services:
+- serviceName: "svc"
+  steps:
+  - step: 1
+    methods:
+    - method: "goto"
+      arguments:
+      - url: "http://127.0.0.1:8787/x/"
+  - step: 7
+    methods:
+    - method: "locator"
+      arguments:
+      - selector: "#postfach"
+    - method: "click"
+"""
 
 
 class StepPauseWiringTests(unittest.TestCase):
@@ -204,7 +245,7 @@ class StepPauseWiringTests(unittest.TestCase):
         fake_execute_step, calls = self._failing_execute_step()
         with mock.patch.object(runner, "_execute_step", fake_execute_step), \
                 mock.patch.object(runner, "pause_loop", return_value="resume") as pause:
-            state = _execute_step_with_pause(_FakeCtx(), self.step)
+            state = _execute_step_with_pause(_FakeCtx(), self.step, "svc")
         self.assertEqual(state, "state")
         self.assertEqual(len(calls), 2)
         args = pause.call_args[0]
@@ -219,7 +260,7 @@ class StepPauseWiringTests(unittest.TestCase):
         with mock.patch.object(runner, "_execute_step", fake_execute_step), \
                 mock.patch.object(runner, "pause_loop", return_value="cancel"):
             with self.assertRaises(PauseOutcomeAbort) as caught:
-                _execute_step_with_pause(_FakeCtx(), self.step)
+                _execute_step_with_pause(_FakeCtx(), self.step, "svc")
         self.assertEqual(caught.exception.outcome, "cancel")
 
     def test_timeout_aborts_with_terminal_outcome(self):
@@ -227,7 +268,7 @@ class StepPauseWiringTests(unittest.TestCase):
         with mock.patch.object(runner, "_execute_step", fake_execute_step), \
                 mock.patch.object(runner, "pause_loop", return_value="timeout"):
             with self.assertRaises(PauseOutcomeAbort) as caught:
-                _execute_step_with_pause(_FakeCtx(), self.step)
+                _execute_step_with_pause(_FakeCtx(), self.step, "svc")
         self.assertEqual(caught.exception.outcome, "timeout")
 
     def test_download_failure_pauses_with_download_failed_reason(self):
@@ -237,7 +278,7 @@ class StepPauseWiringTests(unittest.TestCase):
         with mock.patch.object(runner, "_handle_download",
                                side_effect=[StepAbortError("no download"), None]), \
                 mock.patch.object(runner, "pause_loop", return_value="resume") as pause:
-            _handle_download_with_pause(_FakeCtx(), step)
+            _handle_download_with_pause(_FakeCtx(), step, "svc")
         args = pause.call_args[0]
         self.assertEqual(args[1], "download_failed")
         self.assertEqual(args[3], transform_step_to_json(step))
@@ -256,7 +297,7 @@ class StepPauseWiringTests(unittest.TestCase):
         with mock.patch.object(runner, "_handle_download", side_effect=StepAbortError("no download")), \
                 mock.patch.object(runner, "pause_loop", return_value="cancel"):
             with self.assertRaises(PauseOutcomeAbort) as caught:
-                _handle_download_with_pause(_FakeCtx(), step)
+                _handle_download_with_pause(_FakeCtx(), step, "svc")
         self.assertEqual(caught.exception.outcome, "cancel")
 
     def test_nested_step_failure_keeps_its_safe_structural_error(self):
@@ -270,9 +311,103 @@ class StepPauseWiringTests(unittest.TestCase):
         with mock.patch.object(runner, "_handle_download",
                                side_effect=[failure, None]), \
                 mock.patch.object(runner, "pause_loop", return_value="resume") as pause:
-            _handle_download_with_pause(_FakeCtx(), step)
+            _handle_download_with_pause(_FakeCtx(), step, "svc")
         self.assertEqual(pause.call_args[0][4], _FakePageState.error_status)
         self.assertNotIn("raw synthetic error", json.dumps(pause.call_args[0][4]))
+
+    def _reload_ctx(self, recipe_file):
+        ctx = _FakeCtx()
+        ctx.task = {"recipe_file": str(recipe_file), "service": "svc"}
+        return ctx
+
+    def test_resume_reruns_the_repaired_step(self):
+        """A repair saved while the run is paused is picked up by the
+        resume: the recipe file is re-read and the fresh step dict is
+        re-executed."""
+        with tempfile.TemporaryDirectory() as td:
+            recipe_file = Path(td) / "recipe-pw__svc.yaml"
+            recipe_file.write_text(RECIPE_BEFORE, encoding="utf-8")
+            ctx = self._reload_ctx(recipe_file)
+            fake_execute_step, calls = self._failing_execute_step()
+
+            def pause_side_effect(*args, **kwargs):
+                recipe_file.write_text(RECIPE_AFTER, encoding="utf-8")
+                return "resume"
+
+            with mock.patch.object(runner, "_execute_step", fake_execute_step), \
+                    mock.patch.object(runner, "pause_loop", side_effect=pause_side_effect):
+                state = _execute_step_with_pause(ctx, self.step, "svc")
+        self.assertEqual(state, "state")
+        self.assertEqual(len(calls), 2)
+        self.assertIsNot(calls[1], self.step)
+        self.assertEqual(calls[1]["methods"][0],
+                         {"method": "locator", "arguments": [{"selector": "#postfach"}]})
+
+    def test_resume_falls_back_to_the_in_memory_step_when_the_reload_fails(self):
+        """A recipe file that no longer validates between pause and resume
+        must not abort or re-pause the run: the in-memory step is
+        re-executed (today's behavior)."""
+        with tempfile.TemporaryDirectory() as td:
+            recipe_file = Path(td) / "recipe-pw__svc.yaml"
+            recipe_file.write_text(RECIPE_BEFORE, encoding="utf-8")
+            ctx = self._reload_ctx(recipe_file)
+            fake_execute_step, calls = self._failing_execute_step()
+
+            def pause_side_effect(*args, **kwargs):
+                recipe_file.write_text("services: [unclosed", encoding="utf-8")
+                return "resume"
+
+            with mock.patch.object(runner, "_execute_step", fake_execute_step), \
+                    mock.patch.object(runner, "pause_loop", side_effect=pause_side_effect):
+                state = _execute_step_with_pause(ctx, self.step, "svc")
+        self.assertEqual(state, "state")
+        self.assertEqual(len(calls), 2)
+        self.assertIs(calls[1], self.step)
+
+
+class ReloadStepTests(unittest.TestCase):
+    """The resume's recipe re-read: _reload_step re-parses the recipe file
+    (full validation gate) and returns the step by service + step number;
+    any failure returns None (the caller falls back to the in-memory
+    step)."""
+
+    def _ctx(self, recipe_file):
+        ctx = _FakeCtx()
+        ctx.task = {"recipe_file": str(recipe_file), "service": "svc"}
+        return ctx
+
+    def test_reload_returns_the_freshly_parsed_step(self):
+        with tempfile.TemporaryDirectory() as td:
+            recipe_file = Path(td) / "recipe-pw__svc.yaml"
+            recipe_file.write_text(RECIPE_AFTER, encoding="utf-8")
+            step = runner._reload_step(self._ctx(recipe_file), "svc", 7)
+        self.assertEqual(step["step"], 7)
+        self.assertEqual(step["methods"][0],
+                         {"method": "locator", "arguments": [{"selector": "#postfach"}]})
+
+    def test_reload_missing_file_returns_none(self):
+        with tempfile.TemporaryDirectory() as td:
+            self.assertIsNone(
+                runner._reload_step(self._ctx(Path(td) / "missing.yaml"), "svc", 7))
+
+    def test_reload_invalid_file_returns_none(self):
+        with tempfile.TemporaryDirectory() as td:
+            recipe_file = Path(td) / "recipe-pw__svc.yaml"
+            recipe_file.write_text("services: [unclosed", encoding="utf-8")
+            self.assertIsNone(runner._reload_step(self._ctx(recipe_file), "svc", 7))
+
+    def test_reload_missing_service_returns_none(self):
+        with tempfile.TemporaryDirectory() as td:
+            recipe_file = Path(td) / "recipe-pw__svc.yaml"
+            recipe_file.write_text(RECIPE_AFTER.replace('"svc"', '"other"'),
+                                   encoding="utf-8")
+            self.assertIsNone(runner._reload_step(self._ctx(recipe_file), "svc", 7))
+
+    def test_reload_missing_step_number_returns_none(self):
+        with tempfile.TemporaryDirectory() as td:
+            recipe_file = Path(td) / "recipe-pw__svc.yaml"
+            recipe_file.write_text(RECIPE_BEFORE, encoding="utf-8")
+            self.assertIsNone(runner._reload_step(self._ctx(recipe_file), "svc", 99))
 
 
 class _FakePage:

@@ -93,11 +93,11 @@ class FakeKeyboard:
 
 class FakePage:
     def __init__(self, elements=ELEMENTS, title="Page title",
-                 url="http://127.0.0.1:8787/autopause/", body="visible body text"):
+                  url="http://127.0.0.1:8787/autopause/", body="visible body text"):
         self.url = url
         self._title = title
         self.body = body
-        self.elements = elements
+        self.elements = [dict(entry) for entry in elements]
         self.mouse = FakeMouse()
         self.keyboard = FakeKeyboard()
 
@@ -225,16 +225,31 @@ class BuildPauseContextTests(PauseTestBase):
 
     def test_context_elements_carry_the_optional_id(self):
         # ELEMENTS[1] (the input) gets a markup id; ELEMENTS[0] (the button)
-        # has none, so its entries must not gain an "id" key.
+        # has none, so its entries must not gain an "id" key. The input's
+        # id also produces a structural get_by_id candidate row.
         self.page.elements[1]["id"] = "otp-input"
         context = pause.build_pause_context(
             self.ctx, "wait_user", "p", None, None, "d")
         elements = context["elements"]
-        self.assertEqual([e["n"] for e in elements], [1, 2, 3, 4])
+        self.assertEqual([e["n"] for e in elements], [1, 2, 3, 4, 5])
+        self.assertEqual(elements[4]["locator"]["locatorType"], "get_by_id")
         self.assertEqual(elements[2]["id"], "otp-input")
         self.assertEqual(elements[3]["id"], "otp-input")
+        self.assertEqual(elements[4]["id"], "otp-input")
         self.assertNotIn("id", elements[0])
         self.assertNotIn("id", elements[1])
+
+    def test_locator_probe_is_omitted_by_default(self):
+        context = pause.build_pause_context(
+            self.ctx, "wait_user", "p", None, None, "d")
+        self.assertNotIn("locator_probe", context)
+
+    def test_locator_probe_is_carried_when_provided(self):
+        probe = {"matches": 0, "visible": None}
+        context = pause.build_pause_context(
+            self.ctx, "step_failed", "p", None, "e", "d",
+            locator_probe=probe)
+        self.assertEqual(context["locator_probe"], probe)
 
 
 class PersistPauseTests(PauseTestBase):
@@ -311,6 +326,17 @@ class ActionHandlerTests(PauseTestBase):
             ("up",),
         ])
 
+    def test_locator_test_probes_the_current_page(self):
+        candidate = {"locatorType": "get_by_role",
+                     "arguments": {"role": "link", "name": "Postfach",
+                                   "exact": True}}
+        with mock.patch.object(
+                pause, "probe",
+                return_value={"matches": 1, "visible": True}) as p:
+            response = self.handlers["locator_test"](candidate)
+        self.assertEqual(response, {"matches": 1, "visible": True})
+        p.assert_called_once_with(self.page, candidate)
+
 
 class CaptureActionHandlerTests(unittest.TestCase):
     """5f: make_capture_action_handlers (the manual Copilot map after the
@@ -324,10 +350,10 @@ class CaptureActionHandlerTests(unittest.TestCase):
         self.capture = FakeCapture(self.page)
         self.handlers = pause.make_capture_action_handlers(self.capture)
 
-    def test_map_carries_the_six_copilot_actions_only(self):
+    def test_map_carries_the_copilot_actions_including_locator_test(self):
         self.assertEqual(sorted(self.handlers),
                          ["click", "drag", "elements", "fill",
-                          "press", "screenshot"])
+                           "locator_test", "press", "screenshot"])
 
     def test_screenshot_reads_the_primary_page(self):
         response = self.handlers["screenshot"]()
@@ -369,6 +395,25 @@ class CaptureActionHandlerTests(unittest.TestCase):
             ("up",),
         ])
 
+    def test_locator_test_probes_the_current_primary_page(self):
+        candidate = {"locatorType": "locator",
+                     "arguments": {"selector": "a[href='/postfach']"}}
+        with mock.patch.object(
+                pause, "probe",
+                return_value={"matches": 1, "visible": True}) as p:
+            response = self.handlers["locator_test"](candidate)
+        self.assertEqual(response, {"matches": 1, "visible": True})
+        p.assert_called_once_with(self.page, candidate)
+        self.assertEqual(self.capture.lookups, 1)
+
+    def test_locator_test_without_open_page_fails_cleanly(self):
+        self.capture.page = None
+        with self.assertRaises(RuntimeError):
+            self.handlers["locator_test"]({
+                "locatorType": "get_by_role",
+                "arguments": {"role": "link"},
+            })
+
     def test_page_is_resolved_per_request(self):
         first = self.page
         second = FakePage(url="http://127.0.0.1:8787/other/")
@@ -383,7 +428,8 @@ class CaptureActionHandlerTests(unittest.TestCase):
         self.capture.page = None  # the operator closed every tab
         for name, args in (("screenshot", ()), ("elements", ()),
                            ("click", (1,)), ("fill", (1, "x")),
-                           ("press", ("Enter",)), ("drag", (1,))):
+                           ("press", ("Enter",)), ("drag", (1,)),
+                           ("locator_test", ({},))):
             with self.assertRaises(RuntimeError) as ctx:
                 self.handlers[name](*args)
             self.assertEqual(str(ctx.exception),
@@ -449,6 +495,20 @@ class WaitingLoopTests(PauseTestBase):
             reason="wait_user", prompt="p", step_action_json=None, error=None)
         sock_path = self._wait_for_socket()
         ControlClient(sock_path).request("cancel")
+        thread.join(timeout=10)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(outcome["value"], "cancel")
+
+    def test_pause_loop_forwards_locator_probe_to_the_context(self):
+        thread, outcome = self._run_pause(
+            reason="step_failed", prompt="p", step_action_json=None,
+            error="e", locator_probe={"matches": 2, "visible": False})
+        sock_path = self._wait_for_socket()
+        client = ControlClient(sock_path)
+        context = client.request("context")["context"]
+        self.assertEqual(context["locator_probe"],
+                         {"matches": 2, "visible": False})
+        client.request("cancel")
         thread.join(timeout=10)
         self.assertFalse(thread.is_alive())
         self.assertEqual(outcome["value"], "cancel")

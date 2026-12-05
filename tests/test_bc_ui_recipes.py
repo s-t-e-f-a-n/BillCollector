@@ -31,9 +31,11 @@ import asyncio
 import base64
 import json
 import os
+import socket
 import subprocess
 import sys
 import time
+from datetime import datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -42,6 +44,7 @@ import yaml
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "apps"))
 
 from billcollector import config, gitcommit  # noqa: E402
+from billcollector.control import ControlError  # noqa: E402
 from billcollector.db import Database  # noqa: E402
 from billcollector.orchestrator import Orchestrator  # noqa: E402
 from billcollector.runner import MANUAL_PROPOSAL_FILENAME, MANUAL_TRACE_FILENAME  # noqa: E402
@@ -210,7 +213,8 @@ def _git(repo: Path, *args: str) -> str:
 
 # ---- M3 chunk S2.4 (the S2.3 repair flow, committed) ---------------------
 
-def _step_failed_context(shot: Path, step_number: int = 2) -> dict:
+def _step_failed_context(shot: Path, step_number: int = 2,
+                         locator_probe=None) -> dict:
     """A realistic ``step_failed`` pause context (the
     ``build_pause_context`` shape, M3 S2.1): the failing step's parsed
     ``transform_step_to_json`` output (step 1 is the prefix-less goto,
@@ -230,7 +234,7 @@ def _step_failed_context(shot: Path, step_number: int = 2) -> dict:
                           "arguments": {"role": "button", "name": "Login"}}],
             "actions": [{"action": "click", "arguments": {}}],
         }
-    return {
+    context = {
         "reason": "step_failed",
         "prompt": "The login button was not found",
         "url": "http://127.0.0.1:8787/happy/",
@@ -254,6 +258,9 @@ def _step_failed_context(shot: Path, step_number: int = 2) -> dict:
         "page_text": "Sign in",
         "deadline_at": "2026-10-15 21:00:00",
     }
+    if locator_probe is not None:
+        context["locator_probe"] = locator_probe
+    return context
 
 
 def _wait_user_context(shot: Path) -> dict:
@@ -282,14 +289,26 @@ def _wait_user_context(shot: Path) -> dict:
     }
 
 
+def _bind_socket(path) -> None:
+    """Bind (and leave) a unix socket file at ``path``: its presence is
+    what ``control_sock_alive`` sees (the ControlServer unlinks it in
+    ``close``)."""
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    sock.bind(str(path))
+    sock.close()
+
+
 def _seed_repair_run(tmp_path, monkeypatch, testdb, service: str,
                      kind: str = "step_failed", step_number: int = 2,
-                     inside_repo: Path = None) -> dict:
+                     inside_repo: Path = None, locator_probe=None,
+                     live: bool = False) -> dict:
     """The repair recipe (the 3-step template) plus an ended run whose
     ``pause_context`` survived (the editor's ``?run=`` failure panel,
     M3 S2.3): the screenshot lives in the real runfiles tree so the
     ``/runfiles`` URL resolves, and the context is built from that path
-    (``kind`` selects the ``step_failed`` / ``wait_user`` context)."""
+    (``kind`` selects the ``step_failed`` / ``wait_user`` context).
+    ``live=True`` keeps the run open in ``waiting`` with a bound control
+    socket (the D5 liveness line and the D1 Test buttons)."""
     seed = _seed_recipe(tmp_path, monkeypatch, testdb, service,
                         inside_repo=inside_repo, template=REPAIR_RECIPE)
     run = testdb.create_run(seed["task"])
@@ -298,13 +317,27 @@ def _seed_repair_run(tmp_path, monkeypatch, testdb, service: str,
     shot = run_dir / "pause_1.png"
     shot.write_bytes(b"pause-shot")
     if kind == "step_failed":
-        context = _step_failed_context(shot, step_number)
+        context = _step_failed_context(shot, step_number,
+                                       locator_probe=locator_probe)
     else:
         context = _wait_user_context(shot)
-    testdb.update_run(run, result="cancelled", ended_at="2026-10-15 08:00:00",
-                      pause_reason=context["reason"],
-                      pause_context=json.dumps(context),
-                      notes="Paused at the login step")
+    if live:
+        sock_path = tmp_path / f"repair-run-{run}.sock"
+        _bind_socket(sock_path)
+        deadline = (datetime.now() + timedelta(seconds=600)).strftime(
+            "%Y-%m-%d %H:%M:%S")
+        testdb.update_run(run, pause_reason=context["reason"],
+                          pause_prompt=context["prompt"],
+                          pause_deadline_at=deadline,
+                          pause_context=json.dumps(context),
+                          control_sock=str(sock_path))
+        testdb.set_task_status(seed["task"], "waiting")
+    else:
+        testdb.update_run(run, result="cancelled",
+                          ended_at="2026-10-15 08:00:00",
+                          pause_reason=context["reason"],
+                          pause_context=json.dumps(context),
+                          notes="Paused at the login step")
     seed["run"] = run
     return seed
 
@@ -472,9 +505,151 @@ async def test_failure_panel_renders_from_the_pause_context(user, testdb,
     assert use1.enabled and use2.enabled
 
 
+@pytest.mark.parametrize(("probe", "text"), [
+    ({"matches": 0, "visible": None},
+     "Probe: no element matches the failing locator"),
+    ({"matches": 2, "visible": True},
+     "Probe: ambiguous (strict mode) — disambiguate"),
+    ({"matches": 1, "visible": False},
+     "Probe: matched element is hidden/off-screen"),
+])
+async def test_failure_panel_locator_probe_diagnostic_line(
+        user, testdb, tmp_path, monkeypatch, probe, text):
+    """The failing-locator probe's diagnostic line renders for the
+    three diagnostic cases (0 / N>1 / 1-hidden)."""
+    service = f"svc-repf{probe['matches']}"
+    seed = _seed_repair_run(tmp_path, monkeypatch, testdb, service,
+                            locator_probe=probe)
+    await _open_repair(user, testdb, service, seed["run"])
+
+    (line,) = user.find(marker="recipe-failure-locator-probe").elements
+    assert line.text == text
+
+
+async def test_failure_panel_locator_probe_clean_match_has_no_line(
+        user, testdb, tmp_path, monkeypatch):
+    """A single visible match is the healthy case: no diagnostic line."""
+    service = "svc-repfc"
+    seed = _seed_repair_run(tmp_path, monkeypatch, testdb, service,
+                            locator_probe={"matches": 1, "visible": True})
+    await _open_repair(user, testdb, service, seed["run"])
+
+    await user.should_not_see(marker="recipe-failure-locator-probe")
+
+
+# ---- D1/D5: liveness notice + live candidate testing -------------------
+
+class StubRepairControlClient:
+    """A recording stand-in for the failure panel's control client:
+    the page's ``control_client`` factory is patched to always return
+    this instance. ``result`` is the ``locator_test`` payload, ``error``
+    raises ``ControlError`` (the run-ended-mid-request degrade path)."""
+
+    def __init__(self, result=None, error=None):
+        self.result = (dict(result) if result is not None
+                       else {"matches": 1, "visible": True})
+        self.error = error
+        self.calls: list[tuple[str, dict]] = []
+
+    def request(self, action, **args):
+        self.calls.append((action, args))
+        if self.error is not None:
+            raise self.error
+        return dict(self.result)
+
+
+def _stub_repair_control(monkeypatch, result=None, error=None):
+    """Patch the recipes module's client factory to one shared stub and
+    return it (the session tests' control-client pattern)."""
+    client = StubRepairControlClient(result=result, error=error)
+    monkeypatch.setattr(ui_recipes, "control_client",
+                        lambda path: client)
+    return client
+
+
+async def test_liveness_notice_offers_testing_when_the_run_is_live(
+        user, testdb, tmp_path, monkeypatch):
+    """A waiting run with its control socket bound: the liveness line
+    invites testing the candidates against the current page, and the
+    Test buttons are enabled."""
+    service = "svc-repl"
+    seed = _seed_repair_run(tmp_path, monkeypatch, testdb, service,
+                            live=True)
+    await _open_repair(user, testdb, service, seed["run"])
+
+    (line,) = user.find(marker="recipe-liveness").elements
+    assert line.text == ("Run is live — test the candidates against the "
+                         "current page before applying.")
+    (test1,) = user.find(marker="recipe-test-1").elements
+    (test2,) = user.find(marker="recipe-test-2").elements
+    assert test1.enabled and test2.enabled
+
+
+async def test_liveness_notice_states_the_scan_time_when_the_run_ended(
+        user, testdb, tmp_path, monkeypatch):
+    """An ended run: the liveness line states when the candidates were
+    scanned (the pause context's ``deadline_at``) and that the live page
+    may have changed since; the Test buttons stay disabled."""
+    service = "svc-repe"
+    seed = _seed_repair_run(tmp_path, monkeypatch, testdb, service)
+    await _open_repair(user, testdb, service, seed["run"])
+
+    (line,) = user.find(marker="recipe-liveness").elements
+    assert line.text == ("Candidates were scanned at 2026-10-15 21:00:00; "
+                         "the live page may have changed since — verify "
+                         "with a run before saving.")
+    (test1,) = user.find(marker="recipe-test-1").elements
+    assert not test1.enabled
+
+
+@pytest.mark.parametrize(("payload", "text", "tag"), [
+    ({"matches": 1, "visible": True}, "1 match, visible", "v"),
+    ({"matches": 1, "visible": False}, "1 match, hidden", "h"),
+    ({"matches": 0, "visible": False}, "0 matches", "z"),
+    ({"matches": 3, "visible": True}, "3 matches (ambiguous)", "a"),
+    ({"matches": None, "visible": None}, "test failed: no result", "n"),
+])
+async def test_test_button_resolves_the_candidate_on_the_live_page(
+        user, testdb, tmp_path, monkeypatch, payload, text, tag):
+    """The row's **Test** sends one ``locator_test`` with the
+    candidate's locator dict and renders the result inline (D1)."""
+    service = f"svc-rept{tag}"
+    client = _stub_repair_control(monkeypatch, result=payload)
+    seed = _seed_repair_run(tmp_path, monkeypatch, testdb, service,
+                            live=True)
+    await _open_repair(user, testdb, service, seed["run"])
+
+    (label,) = user.find(marker="recipe-test-result-1").elements
+    user.find(marker="recipe-test-1").click()
+    await _wait(lambda: label.text == text,
+                f"test result {text!r} not shown, got {label.text!r}")
+
+    assert client.calls == [("locator_test", {"locator": {
+        "locatorType": "get_by_role",
+        "arguments": {"role": "button", "name": "Sign in",
+                      "exact": True}}})]
+
+
+async def test_test_button_control_error_renders_an_inline_failure(
+        user, testdb, tmp_path, monkeypatch):
+    """A failed ``locator_test`` request (the run ended mid-request):
+    the row shows a grey inline failure, never a page crash."""
+    service = "svc-repte"
+    _stub_repair_control(monkeypatch,
+                         error=ControlError("stub failure"))
+    seed = _seed_repair_run(tmp_path, monkeypatch, testdb, service,
+                            live=True)
+    await _open_repair(user, testdb, service, seed["run"])
+
+    (label,) = user.find(marker="recipe-test-result-2").elements
+    user.find(marker="recipe-test-2").click()
+    await _wait(lambda: label.text == "test failed: stub failure",
+                f"failure line not shown, got {label.text!r}")
+
+
 async def test_use_rewrites_the_step_chain_in_the_editor(user, testdb,
-                                                         tmp_path,
-                                                         monkeypatch):
+                                                          tmp_path,
+                                                          monkeypatch):
     """**Use** replaces the failed step's locator prefix with the
     candidate's locator and the editor reloads with the re-dumped YAML:
     the re-parsed document carries the candidate's method entry, the

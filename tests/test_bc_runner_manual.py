@@ -54,7 +54,7 @@ import yaml
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "apps"))
 
 from billcollector import config, display, pause, runner  # noqa: E402
-from billcollector.control import ControlClient, ControlError  # noqa: E402
+from billcollector.control import ControlClient, ControlError, PROTOCOL_VERSION  # noqa: E402
 from billcollector.db import Database  # noqa: E402
 from billcollector.recipes import validate_recipe  # noqa: E402
 from billcollector.redaction import sanitize_url  # noqa: E402
@@ -1581,9 +1581,11 @@ class CaptureSessionTests(unittest.TestCase):
         # The responses: ok, the live status (capture on), the one-shot
         # guard error, the resume frame.
         ok, status, again, resume = self.results
-        self.assertEqual(ok, {"v": 2, "ok": True, "capture": True})
-        self.assertEqual(status, {"v": 2, "ok": True, "downloads": 0,
-                                  "capture": True, "credentials": False})
+        self.assertEqual(ok, {"v": PROTOCOL_VERSION, "ok": True,
+                              "capture": True})
+        self.assertEqual(status, {"v": PROTOCOL_VERSION, "ok": True,
+                                  "downloads": 0, "capture": True,
+                                  "credentials": False})
         self.assertIsInstance(again, ControlError)
         self.assertIn("already started", str(again))
         self.assertIsInstance(resume, dict)
@@ -1628,8 +1630,9 @@ class CaptureSessionTests(unittest.TestCase):
         message = str(error)
         self.assertIn("capture_start failed", message)
         self.assertNotIn("boom", message)
-        self.assertEqual(status, {"v": 2, "ok": True, "downloads": 0,
-                                  "capture": False, "credentials": False})
+        self.assertEqual(status, {"v": PROTOCOL_VERSION, "ok": True,
+                                  "downloads": 0, "capture": False,
+                                  "credentials": False})
         self.assertIsInstance(resume, dict)
         # The half-started playwright instance was stopped, the trace
         # written as uncaptured (an empty phase B record).
@@ -1662,8 +1665,9 @@ class CaptureSessionTests(unittest.TestCase):
             self.assertFalse(thread.is_alive())
         self.assertEqual(exit_code, 0)
         status, resume = self.results
-        self.assertEqual(status, {"v": 2, "ok": True, "downloads": 1,
-                                  "capture": False, "credentials": False})
+        self.assertEqual(status, {"v": PROTOCOL_VERSION, "ok": True,
+                                  "downloads": 1, "capture": False,
+                                  "credentials": False})
         self.assertIsInstance(resume, dict)
 
 

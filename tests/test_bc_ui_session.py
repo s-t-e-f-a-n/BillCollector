@@ -374,6 +374,23 @@ ELEMENTS = [
      "actionTypes": ["click"]},
 ]
 
+# D4: the same elements with their candidate locators (the locator row's
+# ``n · locator`` label and the copy button's text).
+ELEMENTS_WITH_LOCATORS = [
+    {**ELEMENTS[0],
+     "locator": {"locatorType": "get_by_role",
+                 "arguments": {"role": "button",
+                               "name": "I am not a robot",
+                               "exact": True}}},
+    {**ELEMENTS[1],
+     "locator": {"locatorType": "locator",
+                 "arguments": {"selector":
+                               "input[placeholder='code']"}}},
+    {**ELEMENTS[2],
+     "locator": {"locatorType": "get_by_text",
+                 "arguments": {"text": "Verify", "exact": True}}},
+]
+
 
 async def _wait(predicate, message: str, timeout: float = 2.0) -> None:
     """Poll until ``predicate()`` holds (the action handlers are async
@@ -555,8 +572,91 @@ async def test_badge_tap_selects_the_element(user, testdb, tmp_path,
     assert drag.enabled
 
 
+async def test_selected_element_shows_the_candidate_locator(user, testdb,
+                                                            tmp_path,
+                                                            monkeypatch):
+    """D4: selecting an element reveals its candidate locator as a
+    read-only ``n · locator`` label and enables the copy button."""
+    _stub_control(monkeypatch, ELEMENTS_WITH_LOCATORS, SHOT_B64)
+    task, run, _sock = _seed_waiting(testdb, tmp_path)
+    await _login(user, testdb)
+    await user.open(f"/runs/{run}")
+
+    await user.should_not_see(marker="session-locator-label")
+    user.find(marker="session-badge-1").click()
+    await user.should_see(marker="session-locator-label")
+    (label,) = user.find(marker="session-locator-label").elements
+    assert label.text == (
+        "1 · get_by_role(role=button, name=I am not a robot, exact=True)")
+    (copy,) = user.find(marker="session-copy-locator").elements
+    assert copy.enabled
+
+
+async def test_selected_element_without_a_locator_keeps_the_copy_disabled(
+        user, testdb, tmp_path, monkeypatch):
+    """An element without a candidate locator (the standing fixture)
+    leaves the locator row hidden and the copy button disabled."""
+    _stub_control(monkeypatch, ELEMENTS, SHOT_B64)
+    task, run, _sock = _seed_waiting(testdb, tmp_path)
+    await _login(user, testdb)
+    await user.open(f"/runs/{run}")
+
+    user.find(marker="session-badge-1").click()
+    await user.should_see(marker="session-locator-row")
+    await user.should_not_see(marker="session-locator-label")
+    (copy,) = user.find(marker="session-copy-locator").elements
+    assert not copy.enabled
+
+
+async def test_copy_locator_copies_the_candidate_text(user, testdb,
+                                                      tmp_path,
+                                                      monkeypatch):
+    """D4: the copy button copies the candidate locator text (without
+    the element-number prefix) and reports success."""
+    copied: list[str] = []
+
+    async def fake_copy(text):
+        copied.append(text)
+        return True
+
+    monkeypatch.setattr(session, "copy_to_clipboard", fake_copy)
+    _stub_control(monkeypatch, ELEMENTS_WITH_LOCATORS, SHOT_B64)
+    task, run, _sock = _seed_waiting(testdb, tmp_path)
+    await _login(user, testdb)
+    await user.open(f"/runs/{run}")
+
+    user.find(marker="session-badge-2").click()
+    await user.should_see(marker="session-locator-label")
+    user.find(marker="session-copy-locator").click()
+    await _wait(lambda: copied, "the copy handler was not called")
+    assert copied == ["locator(selector=input[placeholder='code'])"]
+    assert user.notify.contains("Locator copied")
+
+
+async def test_copy_locator_reports_a_clipboard_failure(user, testdb,
+                                                        tmp_path,
+                                                        monkeypatch):
+    """D4: a failed clipboard write (the clipboard API is unavailable)
+    degrades to a notify - the page never crashes."""
+    async def fake_copy(text):
+        return False
+
+    monkeypatch.setattr(session, "copy_to_clipboard", fake_copy)
+    _stub_control(monkeypatch, ELEMENTS_WITH_LOCATORS, SHOT_B64)
+    task, run, _sock = _seed_waiting(testdb, tmp_path)
+    await _login(user, testdb)
+    await user.open(f"/runs/{run}")
+
+    user.find(marker="session-badge-1").click()
+    await user.should_see(marker="session-locator-label")
+    user.find(marker="session-copy-locator").click()
+    await _wait(lambda: user.notify.contains("Copy failed"),
+                "the clipboard failure was not reported")
+    await user.should_see("Paused")
+
+
 async def test_click_dispatches_the_element_number(user, testdb, tmp_path,
-                                                   monkeypatch):
+                                                    monkeypatch):
     client = _stub_control(monkeypatch, ELEMENTS, SHOT_B64)
     task, run, _sock = _seed_waiting(testdb, tmp_path)
     await _login(user, testdb)

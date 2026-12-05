@@ -1,13 +1,13 @@
 # -*- coding: utf-8 -*-
-"""Unit tests for the versioned control-socket protocol (v2).
+"""Unit tests for the versioned control-socket protocol (v3).
 
 Covers the wire contract directly (real ControlServer + ControlClient pair,
 no runner, no browser): the version handshake, reserved-action guard,
-unknown-action and malformed-request handling, and dispatch of the v2
-manual-session actions (clipboard / capture_start / status) to registered
-handlers. The handlers themselves are the runner's business (test_bc_runner);
-here they are recording stand-ins that prove the payload shape flows
-through the socket.
+unknown-action and malformed-request handling, and dispatch of the v3
+manual-session actions (clipboard / capture_start / status) plus the new
+locator_test action to registered handlers. The handlers themselves are the
+runner's business (test_bc_runner); here they are recording stand-ins that
+prove the payload shape flows through the socket.
 """
 
 import json
@@ -47,6 +47,8 @@ class ProtocolBase(unittest.TestCase):
             "capture_start": lambda **args: self.calls.append(("capture", args))
             or {"capture": True},
             "status": lambda **args: {"downloads": 2, "capture": True},
+            "locator_test": lambda **args: self.calls.append(("locator_test", args))
+            or {"matches": 1, "visible": True},
         }
         self.server = ControlServer(self.sock_path, self.handlers)
         self.server.start()
@@ -98,15 +100,15 @@ class ProtocolVersionTests(unittest.TestCase):
         self.server.close()
         self.tmp.cleanup()
 
-    def test_protocol_version_is_v2(self):
-        self.assertEqual(PROTOCOL_VERSION, 2)
+    def test_protocol_version_is_v3(self):
+        self.assertEqual(PROTOCOL_VERSION, 3)
 
     def test_old_version_request_is_rejected(self):
-        # A v1 client (pre-manual-mode) must get a clean error, not a
+        # A v2 client (pre-locator-test) must get a clean error, not a
         # misrouted action.
         def send():
             self._old = _raw_request(
-                self.sock_path, {"v": 1, "action": "resume", "args": {}})
+                self.sock_path, {"v": 2, "action": "resume", "args": {}})
 
         t = threading.Thread(target=send)
         t.start()
@@ -148,6 +150,34 @@ class ManualSessionActionTests(ProtocolBase):
         self.assertFalse(t.is_alive())
         self.assertEqual(resp["resp"]["downloads"], 2)
         self.assertTrue(resp["resp"]["capture"])
+
+    def test_locator_test_forwards_the_candidate_and_returns_probe(self):
+        resp = {}
+
+        def until():
+            return "resp" in resp
+
+        def client():
+            resp["resp"] = ControlClient(self.sock_path).request(
+                "locator_test",
+                locator={"locatorType": "get_by_role",
+                         "arguments": {"role": "link", "name": "Postfach",
+                                       "exact": True}})
+
+        t = threading.Thread(target=client)
+        t.start()
+        self._serve(until=until)
+        t.join(timeout=10)
+        self.assertFalse(t.is_alive())
+        self.assertEqual(resp["resp"]["matches"], 1)
+        self.assertTrue(resp["resp"]["visible"])
+        self.assertEqual(self.calls, [
+            ("locator_test", {"locator": {
+                "locatorType": "get_by_role",
+                "arguments": {"role": "link", "name": "Postfach",
+                              "exact": True},
+            }}),
+        ])
 
     def test_capture_start_returns_capture_flag(self):
         resp = {}

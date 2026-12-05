@@ -173,12 +173,27 @@ class PageStateRetentionTests(unittest.TestCase):
         role_only = [
             entry for entry in self.state.interactive_elements
             if entry["role"] == "textbox"
+            and entry["locator"]["locatorType"] == "get_by_role"
         ]
         self.assertEqual(len(role_only), 1)
         self.assertEqual(role_only[0]["name"], "textbox")
         self.assertEqual(
             role_only[0]["locator"],
             {"locatorType": "get_by_role", "arguments": {"role": "textbox"}},
+        )
+        # The structural id candidate adds a second row for the same
+        # element; its name is the element's markup id, not the filled
+        # value.
+        id_only = [
+            entry for entry in self.state.interactive_elements
+            if entry["role"] == "textbox"
+            and entry["locator"]["locatorType"] == "get_by_id"
+        ]
+        self.assertEqual(len(id_only), 1)
+        self.assertEqual(id_only[0]["name"], "password")
+        self.assertEqual(
+            id_only[0]["locator"],
+            {"locatorType": "get_by_id", "arguments": {"id": "password"}},
         )
 
     def test_link_url_is_redacted_before_sqlite_persistence(self):

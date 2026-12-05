@@ -7,6 +7,29 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 > git history and the tag dates. From now on, entries are added per PR and the
 > section of the next release is finalized at tag time.
 
+## [Unreleased]
+
+### Changed
+
+- Recipe repair: candidate locators are now verifiable against the live page
+  while a run is paused. The control protocol is v3: a new `locator_test`
+  action resolves a candidate locator and returns only
+  `{"matches": int|null, "visible": bool|null}` (redaction-safe counts and
+  booleans). Every `step_failed` pause context records a probe of the
+  failing locator (`locator_probe: {matches, visible}`), and the failure
+  panel turns it into one diagnostic line (no element matched / ambiguous
+  strict-mode match / matched element hidden). The candidate picker gains
+  structural candidates appended after the existing role / text / title /
+  label rows: `get_by_id` for elements with an id and
+  `locator("a[href='…']")` for links with an href, which are immune to
+  accessible-name drift (icon glyphs, aria changes). The session UI's
+  Copilot view now shows the selected element's locator with a copy
+  button, and the failure panel states whether the run is still live
+  ("test the candidates against the current page before applying") or
+  ended ("candidates were scanned at <pause time>; the live page may have
+  changed since") — with a per-candidate **Test** button that resolves the
+  candidate on the live page while the run is paused.
+
 ## [v0.7] - 2026-12-04
 
 ### Added

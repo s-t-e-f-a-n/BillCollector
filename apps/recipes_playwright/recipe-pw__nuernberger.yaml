@@ -52,11 +52,9 @@ services:
   - step: 7
     description: ''
     methods:
-    - method: get_by_role
+    - method: locator
       arguments:
-      - role: "link"
-      - name: "Postfach"
-      - exact: true
+      - selector: "a[href='/kunde/pages/postfach/postfach.html']"
     - method: click
   - step: 8
     description: ''

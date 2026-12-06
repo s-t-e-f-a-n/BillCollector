@@ -1,7 +1,8 @@
 # Plan: PR #65 review — Freebox recipe (flowcool)
 
-> Status: INTEGRATING (2026-12-06) — S3 proposal confirmed as-is; S4 applied
-> to the dev working tree (uncommitted); S5 validation pending.
+> Status: VALIDATED (2026-12-06) — S5 green (validate_recipe PASS,
+> regression PASS); deployment validation recorded as not
+> deployment-relevant; awaiting the S5/S6 gate, then S7.
 
 ## PR metadata
 
@@ -135,8 +136,21 @@ Expected conflicts: none (new file; the CHANGELOG merge is manual).
 
 Not deployment-relevant (no `Dockerfile`, `.dockerignore`,
 `install_docker-image.sh`, `deploy_remote.sh`, `BillCollector.sh` or app
-runtime configuration change) → skipped per the S5 trigger rule; the skip
-is user-confirmed at the S5 gate.
+runtime configuration change) → skipped per the S5 trigger rule, recorded
+2026-12-06 (S5); the skip is user-confirmed at the S5 gate.
+
+## Validation results (S5, 2026-12-06, on the applied dev tree)
+
+- `validate_recipe` on `apps/recipes_playwright/recipe-pw__freebox.yaml`
+  (renamed, `serviceName: freebox`): **PASS** (the PR's own public
+  verification command).
+- Full regression `apps/.venv/bin/python tests/run_regression.py --ini
+  tests/bc_regression.ini` (repo root, venv): **VERDICT: PASS** — 7/7
+  pair expectations matched (testhappy×3 success, testgraceful success,
+  testbadlogin / testempty / testdlfail failure as expected), exactly the
+  8 expected downloads.
+- ruff (F821, E4/E7/E9) + bandit on changed files: nothing to lint (no
+  Python changes; YAML + two md files).
 
 ## Out of scope
 
@@ -164,5 +178,10 @@ is user-confirmed at the S5 gate.
   `d1f51e49...`; `recipe-pw__free.yaml` and `recipe-pw__freebox.yaml` both
   absent on dev). Applied to the dev working tree, uncommitted:
   `recipe-pw__freebox.yaml` (diff vs PR head = the `serviceName` line
-  only), the CHANGELOG `Added` bullet, the RECIPE_METHODS `incremental`
-  row.
+   only), the CHANGELOG `Added` bullet, the RECIPE_METHODS `incremental`
+   row.
+- S5 (2026-12-06): validation green on the applied tree — `validate_recipe`
+  PASS; regression VERDICT: PASS (7/7 pairs, 8 PDFs); lint no-op (no
+  Python); deployment validation recorded as not deployment-relevant.
+  Status: VALIDATED. S6 docs are the S3-confirmed CHANGELOG bullet +
+  RECIPE_METHODS row already in the tree; results recorded here.

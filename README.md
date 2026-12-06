@@ -233,7 +233,7 @@ Both paths share the same host setup: the data folders the container writes to a
 1. Pull the prebuilt image. The sample tag in the docs is updated with each release:
 
    ```bash
-    docker pull ghcr.io/s-t-e-f-a-n/billcollector:v0.6
+     docker pull ghcr.io/s-t-e-f-a-n/billcollector:v0.7
    ```
 
 2. Save the compose file below as `docker-compose.yml` in the project folder. It is the reference service from the repository's `docker-compose.yml` without its `build:` section; the pinned Chromium seccomp profile it references is fetched from the repository too:
@@ -247,7 +247,7 @@ Both paths share the same host setup: the data folders the container writes to a
    ```yaml
    services:
      billcollector:
-         image: ghcr.io/s-t-e-f-a-n/billcollector:v0.6
+          image: ghcr.io/s-t-e-f-a-n/billcollector:v0.7
        container_name: billcollector
        restart: unless-stopped
        init: true
@@ -402,6 +402,15 @@ First and once, for the basic configuration you need to adapt the `.env` file lo
   - `VAULT_HOST` is no longer used, see [doc/vault_transport.md](doc/vault_transport.md)
 
 The vault API can equally be configured from the UI (wizard or Settings; [Daemon Mode → Environment Variables](#environment-variables)).
+
+#### Sync cache after a vault change
+
+Credential changes made in the Vaultwarden Web UI can be served stale by the Bitwarden API's sync cache. If a run keeps using a value you changed in the Web UI, force a resync of the `bw serve` cache:
+
+```bash
+curl -sX POST "$BW_API_URL/sync?force=true"
+# expect: {"success":true, "data":{"title":"Syncing complete."}}
+```
 
 ### Web Service Config
 

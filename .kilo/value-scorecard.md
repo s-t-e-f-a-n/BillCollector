@@ -52,16 +52,21 @@ persona):
 | Safety & non-interference | 25 | download-centric design + bounded collection actions + C3 method-validity gate, but **no enforced read-only guarantee** (no control-word blocklist, no document allowlist, no deny-by-default, no repo-wide safety test); a valid-but-dangerous click (e.g. "Pay now") would pass C3 and run; PaperPull markets read-only-by-construction | **lag** — new gap from competitor analysis; actionable as a recipe-contract extension |
 
 Focus reading:
-- **Invest** — Onboarding (30) and Provider coverage (40) remain the growth
-  constraints; **Safety (25) is a new third gap** the competitor analysis
-  reveals — the enforced read-only guarantee is a marketed trust feature
-  PaperPull has and BC lacks (no control-word blocklist / document allowlist /
-  deny-by-default / repo-wide safety test); actionable as a recipe-contract
-  extension. Coverage has a roadmap answer (recipe library, phased); onboarding
-  currently has none (paperpull phases 1/4 are out of scope for now; the recipe
-  library contributes partially via provider discovery).
+- **Invest** — Provider coverage (40) is the remaining growth constraint with
+  a feasible lane (the re-prioritized queue: #65/#66/#67/#72 recipes, then
+  #60 → #51; recipe library on the roadmap). **Safety (25) is a new third
+  gap** the competitor analysis reveals — the enforced read-only guarantee is
+  a marketed trust feature PaperPull has and BC lacks (no control-word
+  blocklist / document allowlist / deny-by-default / repo-wide safety test);
+  **lane opened 2026-12-06** — roadmap entry (plans README) + post-queue
+  bullet in `.kilo/plans/1796565013382-post-v07-community-triage.md`,
+  recipe-contract extension to be planned on explicit re-plan after the queue.
+  Onboarding (30): **accepted trade-off, recorded 2026-12-06** — no feasible
+  lane (paperpull phases 1/4 out of scope); the recipe library's provider
+  discovery mitigates partially; revisit at the next re-score.
 - **Keep** — Reliability / Security / Foundation / Contributor UX lead the
-  comparable set; the queue (#68, #71, #62, #64, #60) shores up those 70–85s.
+  comparable set; the queue (#60, #68, #71, #62, #64) shores up those 70–85s
+  and the coverage lag (#65/#66/#67/#72).
 - **Caveat** — where no comparable does the job at all, a high score
   reflects absence of alternatives ("not blindsided"), not absolute
   excellence.
@@ -69,7 +74,11 @@ Focus reading:
 ## Re-scoring rules
 
 - Cadence: after each queue batch (the post-v0.7 triage plan's GitHub queue)
-  and after each release; also when the comparable set changes.
+  and after each release; also when the comparable set changes. The
+  post-v0.7 queue re-scores twice instead of once at batch end: after the
+  recipe sub-batch (#65/#66/#67/#72) and after the full queue + #51
+  (recorded 2026-12-06, re-prioritization decision D —
+  `.kilo/plans/completed/1796580377488-post-v07-triage-reprioritization.md`).
 - A score changes only when its evidence changed; the Evidence cell must cite
   the commit/PR/release that moved it.
 - Re-scoring is a doc-only change: commit it with the work it follows, or as a

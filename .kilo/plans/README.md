@@ -16,9 +16,10 @@ paths, so a moved file gains the `completed/` prefix.
 ## Active
 
 - `1796565013382-post-v07-community-triage.md` — post-v0.7 triage (notes
-   inbox, community PR/issue queue, roadmap refinements); Tasks 1–2 running
-   2026-12-06, the GitHub queue (Task 3) executes one pr-review session per
-   PR.
+   inbox, community PR/issue queue, roadmap refinements); Tasks 1/2/5 done,
+   the GitHub queue (Task 3) pending 0/9 and re-prioritized per the value-
+   scorecard decision rule (2026-12-06, first session: PR #65), Task 4
+   (#52 reply) awaiting user review.
 
 ## Roadmap (on hold)
 
@@ -35,13 +36,25 @@ catalog, to be planned on explicit re-plan. Source: the former
 `.private/notes.txt` section of 2026-12-04 (consumed by
 `1796565013382-post-v07-community-triage.md`).
 
+Enforced read-only guarantee (roadmap entry, 2026-12-06): Safety &
+non-interference lane per the value-scorecard decision rule (decision B1 of
+`completed/1796580377488-post-v07-triage-reprioritization.md`) — enforced
+read-only guarantee as a recipe-contract extension (control-word blocklist,
+document allowlist, deny-by-default, repo-wide safety test); persona: end
+users + self-hosters who hand over live financial logins; to be planned on
+explicit re-plan after the queue (post-queue bullet in
+`1796565013382-post-v07-community-triage.md`, Task 3).
+
 All other plans are archived: the v0.7 publication and plan closeout plan
 (delivered 2026-12-06 — `roadmap/` reorg, the two remaining plans closed,
 CHANGELOG finalization, and the v0.7 release through deploy-skill Stages
 1–5 incl. the NAS deploy), the recipe-repair locator-validation plan and
 the version-chip plan (both delivered 2026-12-06, archived in the v0.7
 closeout), the competitor analysis + scorecard re-anchoring plan and its
-recovery plan (both delivered 2026-12-06, work in `1ed914f`), the closing drive (Phases 1–5 done 2026-12-03 —
+recovery plan (both delivered 2026-12-06, work in `1ed914f`), the post-v0.7
+triage re-prioritization plan (delivered 2026-12-06 — scorecard-based queue
+re-order, Safety lane + Onboarding trade-off recorded, re-score cadence per D),
+the closing drive (Phases 1–5 done 2026-12-03 —
 4.2 kabeldeutschland + 4.1 buhl converted to the phased `login` method,
 runs 57/58 + 59/60; datev/nuernberger/winsim stay legacy per user decision
 2026-12-03), its remainder execution plan, the recipe-doctor plan, the

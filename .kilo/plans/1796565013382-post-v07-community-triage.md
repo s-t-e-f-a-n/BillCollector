@@ -33,10 +33,11 @@ Note-item triage (evidence-verified against the repo):
 | 5 — Notes inbox cleanup | done | commit `1dea91c`: notes.txt holds only the header comment + the paperpull vision block |
 
 Next actions: (1) user review of the #52 draft, then posting (Task 4);
-(2) first queue pr-review session: PR #68 (Task 3, item 1).
+(2) first queue pr-review session: PR #65 (Task 3, item 1).
 
-Note: the plans README Active line ("Tasks 1–2 running 2026-12-06") is now
-stale — refresh it together with the closeout of this plan.
+Note: the plans README Active line was refreshed 2026-12-06 with the
+re-prioritization doc commit (`1796580377488`); refresh it again at the first
+queue session and at the closeout of this plan.
 
 ## Decisions (user-confirmed 2026-12-06)
 
@@ -79,8 +80,15 @@ the `value-scorecard` skill.
 
 Queue uplift: merged recipes nudge Provider coverage; #71/#62/#64 nudge
 Security; #60 nudges Foundation (and enables #51 → coverage); the #52
-agreement nudges Reliability. Re-score after the queue batch and each
-release.
+agreement nudges Reliability. Re-score after the recipe sub-batch
+(#65/#66/#67/#72 merged → Provider coverage) and again after the full queue
++ #51 (all categories); also after each release (2026-12-06,
+re-prioritization decision D).
+
+Onboarding trade-off (accepted, recorded 2026-12-06, re-prioritization
+decision C): the Onboarding gap (30) has no feasible lane — paperpull phases
+1/4 stay out of scope; the Recipe Library's provider discovery mitigates
+partially. Revisit at the next re-score.
 
 ## Tasks
 
@@ -132,25 +140,37 @@ release.
 ### Task 3 — GitHub queue (pending; one pr-review session per item)
 
 Process strictly in this order; re-check each PR's base/head at session start
-(contributors may push).
+(contributors may push). Queue re-prioritized per the value-scorecard skill's
+decision rule (2026-12-06,
+`completed/1796580377488-post-v07-triage-reprioritization.md`); supersedes D4.
 
-Housekeeping at the first session's commit: refresh the plans README Active
-line (still reads "Tasks 1–2 running 2026-12-06") to the current status.
+Housekeeping: the plans README Active line was refreshed 2026-12-06 with the
+re-prioritization doc commit; refresh it again at the first session's commit
+if the status has moved.
 
 | # | PR | Closes | Value | Notes for the review session |
 |---|---|---|---|---|
-| 1 | #68 "Preserve UTF-8 BOM in ZIP PDF members" (flowcool) | #69 | Reliability | bug fix in `unpack: pdf` (ZIP member with UTF-8 BOM before the PDF signature rejected). Smallest item, bug fix. |
-| 2 | #71 "Support access tokens for authenticated ntfy servers" (flowcool) | #70 | Security & hardening | optional `NTFY_TOKEN` env var, bearer on every publication, unset/empty = unchanged request; token out of URLs/logs/Settings. |
-| 3 | #62 "build: refresh inherited Ubuntu runtime security packages" (flowcool) | #61 | Security & hardening | build-only. |
-| 4 | #64 "Keep noVNC assets without unused runtime tooling" (flowcool) | #63 | Security & hardening | image-asset slimming. |
-| 5 | #72 "NetCologne MeineKundenwelt recipe" (andywcgn — **new contributor**) | — | Provider coverage | PR head is stale: the fork base predates the `.kilo`/`openwiki` additions, so the diff shows ~32k lines of removals across ~121 files. The actual contribution is exactly one added file: `apps/recipes_playwright/recipe-pw__netcologne.yaml` (+78). Integrate only that file (selective integration per the pr-review skill), run the `validate_recipe` gate + test recipes baseline, close the PR with a thank-you comment. |
-| 6 | #65 Freebox / 7. #66 Fulli / 8. #67 CC Genevois recipes (flowcool) | — | Provider coverage | recipe-only, small; any internal order. |
-| 9 | #60 "Add the accepted Bourse Direct engine adapter boundary" (flowcool) | #59 (stays open until the engine PR is delivered) | Foundation | the agreed boundary (owner comment 2026-11-04 on #59): fixed trusted catalog path, literal `CHAINS` parsing, C3-surface validation, reserved actions prohibited, source frozen at run start. Largest review in the queue. After merge: issue #51's provider recipe candidate is rebased against the reviewed engine commit and re-qualified (separate later cycle, per the #59 comment). |
+| 1–3 | #65 Freebox, #66 Fulli / #67 CC Genevois recipes (flowcool) | — | Provider coverage | recipe-only, small; any internal order. |
+| 4 | #72 "NetCologne MeineKundenwelt recipe" (andywcgn — **new contributor**) | — | Provider coverage | PR head is stale: the fork base predates the `.kilo`/`openwiki` additions, so the diff shows ~32k lines of removals across ~121 files. The actual contribution is exactly one added file: `apps/recipes_playwright/recipe-pw__netcologne.yaml` (+78). Integrate only that file (selective integration per the pr-review skill), run the `validate_recipe` gate + test recipes baseline, close the PR with a thank-you comment. |
+| 5 | #60 "Add the accepted Bourse Direct engine adapter boundary" (flowcool) | #59 (stays open until the engine PR is delivered) | Foundation | the agreed boundary (owner comment 2026-11-04 on #59): fixed trusted catalog path, literal `CHAINS` parsing, C3-surface validation, reserved actions prohibited, source frozen at run start. Largest review in the queue. After merge: issue #51's provider recipe candidate is rebased against the reviewed engine commit and re-qualified (separate later cycle, per the #59 comment). |
+| 6 | #68 "Preserve UTF-8 BOM in ZIP PDF members" (flowcool) | #69 | Reliability | bug fix in `unpack: pdf` (ZIP member with UTF-8 BOM before the PDF signature rejected). Smallest item, bug fix. |
+| 7 | #71 "Support access tokens for authenticated ntfy servers" (flowcool) | #70 | Security & hardening | optional `NTFY_TOKEN` env var, bearer on every publication, unset/empty = unchanged request; token out of URLs/logs/Settings. |
+| 8 | #62 "build: refresh inherited Ubuntu runtime security packages" (flowcool) | #61 | Security & hardening | build-only; packages age over time (hence before #64). |
+| 9 | #64 "Keep noVNC assets without unused runtime tooling" (flowcool) | #63 | Security & hardening | image-asset slimming. |
 
-Post-queue (separate cycles, not part of this plan's queue):
-- #51 Bourse Direct provider recipe — only after item 9 lands.
+Post-queue (separate cycles, not part of this plan's queue), in this
+priority order:
+- #51 Bourse Direct provider recipe — only after item 5 (#60) lands.
   Value: **Provider coverage** (first end-user-facing consumer of the #60
   engine).
+- Enforced read-only guarantee (Safety lane) — recipe-contract extension:
+  control-word blocklist, document allowlist, deny-by-default, repo-wide
+  safety test. Roadmap entry in the plans README (2026-12-06); planned on
+  explicit re-plan after the queue. Value: **Safety & non-interference**
+  (end users + self-hosters who hand over live financial logins).
+- Community Recipe Library phase 1 — roadmap entry (direction per D2);
+  planned on explicit re-plan. Value: **End-user UX + Recipe contributor
+  UX**.
 - Archive-side consumer for #52 — only after the Task 4 agreement.
   Value: **Reliability** (verifiable archive delivery/receipts for
   Paperless-ngx).

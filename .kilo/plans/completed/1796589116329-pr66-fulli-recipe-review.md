@@ -1,9 +1,9 @@
 # Plan: PR #66 review — Fulli recipe (flowcool)
 
-> Status: VALIDATED (2026-12-06) — S5 all code checks green on the exact
-> dirty tree (validate_recipe PASS, regression PASS exit 0, no Python
-> lint changes); deployment validation not deployment-relevant (recipe-only),
-> skip user-confirmed. Tree ready for the S6/S7 gates.
+> Status: DELIVERED (2026-12-06) — recipe + CHANGELOG bullet promoted to
+> Gitea `main` (ff-only) and published to the GitHub mirror; PR #66 closed
+> without merge with the publication-routine close comment. Gitea `dev`/
+> `main` `d94d3d76`, mirror `a2b5ac3e`, closed 2026-12-06T21:38:46Z.
 
 ## PR metadata
 
@@ -182,3 +182,14 @@ build / canary / smoke run was triggered for this recipe-only change.
   VERDICT: PASS (7 scenarios, exactly 8 PDFs, exit 0). No Python changed
   (only `.yaml` + `.md`) → ruff/bandit nothing new. Deployment validation
   not deployment-relevant → skip user-confirmed. Status VALIDATED.
+- S6 (2026-12-06): docs confirmed — the CHANGELOG bullet is the only doc
+  change (applied in S4); no README/CONTRIBUTING change (matches the #65
+  precedent; the README does not list providers).
+- S7 (2026-12-06): commits `d77a47c1` (recipe) + `d94d3d76` (CHANGELOG
+  bullet) pushed to Gitea `dev`; promoted to Gitea `main` ff-only
+  (`10e3d1f7` → `d94d3d76`, `diff main dev` empty); GitHub mirror
+  `sync_github.sh` → `a2b5ac3e` (public gate PASS: no private paths,
+  `.github` = ISSUE_TEMPLATE + `workflows/publish.yml` only, recipe +
+  bullet present). PR #66 closed **without merge** at 2026-12-06T21:38:46Z
+  with the user-confirmed close comment (id `7465425996`). No related
+  issues to close (the PR references none). Status DELIVERED.

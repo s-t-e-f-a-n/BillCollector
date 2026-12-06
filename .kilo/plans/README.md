@@ -17,11 +17,10 @@ paths, so a moved file gains the `completed/` prefix.
 
 - `1796565013382-post-v07-community-triage.md` — post-v0.7 triage (notes
    inbox, community PR/issue queue, roadmap refinements); Tasks 1/2/5 done,
-   the GitHub queue (Task 3) in progress 1/9 — PR #65 Freebox delivered
-   2026-12-06 (closed without merge, on Gitea and the GitHub mirror); queue
-   item 2 PR #66 Fulli in review (plan `1796589116329-pr66-fulli-recipe-review.md`,
-   S2 AWAITING-DECISION, verdict approve, 2026-12-06), Task 4 (#52 reply)
-   awaiting user review.
+   the GitHub queue (Task 3) in progress 2/9 — PR #65 Freebox and PR #66
+   Fulli delivered 2026-12-06 (both closed without merge, on Gitea `dev`/
+   `main` and the GitHub mirror); next queue item PR #67 CC Genevois, Task
+   4 (#52 reply) awaiting user review.
 
 ## Roadmap (on hold)
 
@@ -58,7 +57,10 @@ triage re-prioritization plan (delivered 2026-12-06 — scorecard-based queue
 re-order, Safety lane + Onboarding trade-off recorded, re-score cadence per D),
 the PR #65 Freebox recipe review (delivered 2026-12-06 — recipe renamed
 `freebox`, S5 green, closed without merge with the publication-routine close
-comment; Gitea `10e3d1f7`, mirror `d192c7f7`), the closing drive
+comment; Gitea `10e3d1f7`, mirror `d192c7f7`), the PR #66 Fulli recipe review
+(delivered 2026-12-06 — recipe applied byte-identical, S5 green, closed
+without merge with the publication-routine close comment; Gitea `d94d3d76`,
+mirror `a2b5ac3e`), the closing drive
 (Phases 1–5 done 2026-12-03 —
 4.2 kabeldeutschland + 4.1 buhl converted to the phased `login` method,
 runs 57/58 + 59/60; datev/nuernberger/winsim stay legacy per user decision

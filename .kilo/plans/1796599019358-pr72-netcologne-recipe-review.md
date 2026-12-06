@@ -1,8 +1,9 @@
 # Plan: PR #72 review — NetCologne MeineKundenwelt recipe (andywcgn)
 
-> Status: INTEGRATING (2026-12-06) — S3 confirmed as-is; one NetCologne
-> recipe file + CHANGELOG bullet to apply in S4 (tree left dirty for S5
-> validation); 121 private-path deletions skipped (fork-behind-base artifacts).
+> Status: INTEGRATING (2026-12-06) — S4 applied: one NetCologne recipe file
+> from the PR head + one CHANGELOG bullet on `dev`; 121 private-path
+> deletions skipped (fork-behind-base artifacts); tree left dirty for S5
+> validation.
 
 ## PR metadata
 
@@ -179,3 +180,10 @@ triggered for this recipe-only change.
   Substantive commits `feat: recipes` + `doc: changelog` land in S7 after S5;
   doc-only plan commits per stage. Head re-checked unchanged
   (`07fd9093c36db4ba031a8aed078e0ea9f7f6bc36`).
+- S4 (2026-12-06): preflight clean (tree on `dev` `2862eff` clean; head
+  `ls-remote` unchanged `07fd9093...`; recipe absent on `dev`, PR-head blob
+  `2fa45b95...` re-verified). Applied: `apps/recipes_playwright/recipe-pw__
+  netcologne.yaml` from `refs/pr/72` (blob `2fa45b956ecc40e626029ecd3d12cd545a92975d`,
+  byte-identical); manual: one NetCologne bullet merged into `CHANGELOG.md`
+  `## [Unreleased]` → `### Added` after the CC Genevois bullet. Skipped: the
+  121 private-path deletions. Tree left dirty (uncommitted) for S5.

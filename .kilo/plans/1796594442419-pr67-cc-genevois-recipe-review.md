@@ -1,8 +1,8 @@
 # Plan: PR #67 review — CC Genevois recipe (flowcool)
 
-> Status: INTEGRATING (2026-12-06) — S3 proposal confirmed as-is; S4
-> applies the recipe file to the dev tree (left uncommitted) for S5
-> validation.
+> Status: VALIDATED (2026-12-06) — S5 checks green on the exact dirty dev
+> tree (validate_recipe PASS, regression VERDICT: PASS); deployment
+> validation not deployment-relevant, skip user-confirmed.
 
 ## PR metadata
 
@@ -157,7 +157,9 @@ Expected conflicts: none (new file; the CHANGELOG merge is manual).
 Not deployment-relevant (no `Dockerfile`, `.dockerignore`,
 `install_docker-image.sh`, `deploy_remote.sh`, `BillCollector.sh` or app
 runtime configuration change) → skipped per the S5 trigger rule. Skip
-user-confirmation pending at the S5 gate.
+user-confirmed at the S5 gate (2026-12-06, "Confirm VALIDATED + skip").
+No Docker build / canary / smoke run was triggered for this recipe-only
+change.
 
 ## Out of scope
 
@@ -168,7 +170,10 @@ user-confirmation pending at the S5 gate.
 
 ## Open questions
 
-- None.
+- None at S5. Tree is validated and still dirty (uncommitted) for the S7
+  commit gate. S6 docs = the CHANGELOG bullet (applied in S4); no README /
+  CONTRIBUTING change (matches the #65/#66 precedent; the README does not
+  list providers).
 
 ## Stage log
 
@@ -188,3 +193,10 @@ user-confirmation pending at the S5 gate.
   `3f39b709`, byte-identical to the PR head) and the confirmed CHANGELOG
   bullet. Tree left dirty (uncommitted) for S5 validation. Status
   INTEGRATING.
+- S5 (2026-12-06): all code checks green on the exact dirty tree.
+  `validate_recipe` PASS (ok=True, service `cc_genevois`, 9 steps). Full
+  regression `tests/run_regression.py --ini tests/bc_regression.ini` →
+  VERDICT: PASS (7 scenarios, exactly 8 PDFs, runner exit 0). No Python
+  changed (only `.yaml` + `.md`) → ruff/bandit nothing new. Deployment
+  validation not deployment-relevant → skip user-confirmed. Status
+  VALIDATED.

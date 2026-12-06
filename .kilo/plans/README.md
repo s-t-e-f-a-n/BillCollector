@@ -21,6 +21,10 @@ paths, so a moved file gains the `completed/` prefix.
    and PR #67 CC Genevois delivered 2026-12-06 (all closed without merge,
    on Gitea `dev`/`main` and the GitHub mirror); Task 4 (#52 reply)
    awaiting user review.
+- `1796599019358-pr72-netcologne-recipe-review.md` — PR #72 NetCologne
+   MeineKundenwelt recipe review (andywcgn, new contributor); S1+S2 done,
+   verdict approve, status AWAITING-DECISION (queue Task 3, item 4; stale
+   fork base, one new recipe file +78).
 
 ## Roadmap (on hold)
 

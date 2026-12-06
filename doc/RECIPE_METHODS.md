@@ -207,6 +207,7 @@ Arguments: exactly one object:
 | `timeout_ms` | integer 1..600000 | yes |
 | `event_window_ms` | integer 1..10000, and < `timeout_ms` | yes |
 | `allow_empty` | boolean (default `false`) | no |
+| `incremental` | boolean (default `false`); opt-in incremental download keys (daemon only; issue #50) | no |
 | `unpack` | `pdf` only; validate one bounded regular PDF in a ZIP and save its unchanged bytes | no |
 
 Semantics: the initial ordered key snapshot is the contract for the

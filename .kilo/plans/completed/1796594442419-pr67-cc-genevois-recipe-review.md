@@ -1,8 +1,9 @@
 # Plan: PR #67 review — CC Genevois recipe (flowcool)
 
-> Status: VALIDATED (2026-12-06) — S5 checks green on the exact dirty dev
-> tree (validate_recipe PASS, regression VERDICT: PASS); deployment
-> validation not deployment-relevant, skip user-confirmed.
+> Status: DELIVERED (2026-12-06) — recipe + CHANGELOG bullet promoted to
+> Gitea `main` (ff-only) and published to the GitHub mirror; PR #67 closed
+> without merge with the publication-routine close comment. Gitea `dev`/
+> `main` `e9b89b06`, mirror `4343f927`, closed 2026-12-06T22:57:01Z.
 
 ## PR metadata
 
@@ -170,10 +171,10 @@ change.
 
 ## Open questions
 
-- None at S5. Tree is validated and still dirty (uncommitted) for the S7
-  commit gate. S6 docs = the CHANGELOG bullet (applied in S4); no README /
-  CONTRIBUTING change (matches the #65/#66 precedent; the README does not
-  list providers).
+- None — S7 delivered (2026-12-06): committed, promoted, mirrored, PR
+  closed. S6 docs = the CHANGELOG bullet (content user-confirmed at the S3
+  gate, applied in S4); no README / CONTRIBUTING change (matches the
+  #65/#66 precedent; the README does not list providers).
 
 ## Stage log
 
@@ -200,3 +201,14 @@ change.
   changed (only `.yaml` + `.md`) → ruff/bandit nothing new. Deployment
   validation not deployment-relevant → skip user-confirmed. Status
   VALIDATED.
+- S7 (2026-12-06): prerequisite green (tree byte-identical to the
+  S5-validated dirty tree — recipe blob `3f39b709`, the single confirmed
+  CHANGELOG bullet, no other change; PR head `a4883010…` unchanged;
+  deployment skip user-confirmed at S5). Commits `e6fad88d` (recipe) +
+  `e9b89b06` (CHANGELOG bullet) pushed to Gitea `dev`; promoted to Gitea
+  `main` ff-only (`d94d3d76` → `e9b89b06`, `diff main dev` empty); GitHub
+  mirror `sync_github.sh` → `4343f927` (public gate PASS: no private paths,
+  `.github` = ISSUE_TEMPLATE + `workflows/publish.yml` only, recipe +
+  bullet present). PR #67 closed **without merge** at 2026-12-06T22:57:01Z
+  with the user-confirmed close comment (id `7466575979`). No related
+  issues to close (the PR references none). Status DELIVERED.

@@ -10,8 +10,15 @@
 > private paths), `publish.yml` ran green on the tag (GHCR `v0.7` +
 > `latest`). Stage 4: release notes posted on both lineages (Gitea release id
 > 25, GitHub release id 471109425), body = the CHANGELOG v0.7 section.
-> Remaining: **Stage 5 (NAS deploy, user opt-in)** — root `.env` already
-> pinned at `GIT_BRANCH=v0.7` with `CONSUMER_DIR`/`DB_DIR` set.
+> Stage 5 (done 2026-12-06, user-gated): pinned-tag deploy via
+> `deploy_remote.sh` — remote reset to the v0.7 tag commit
+> `ebfe7026a5b6`, build log `[INFO] Image version: v0.7`, container
+> recreated from the new `billcollector:latest`
+> (`ebb3243a585e`), healthy, `BILLCOLLECTOR_VERSION=v0.7` in the
+> container env (chip renders clean `v0.7` per R1), UI `/_alive` → 200.
+> Last verification item: the next scheduled production batch (02:00 UTC
+> 2026-12-07) succeeds — pre-deploy baseline: all tasks exit 0 except the
+> pre-existing task 9 exit 1 (runs 228/236).
 >
 > Local-ref note: the sync worktree shares `.git`, so its lightweight
 > `v0.7` tag (`72e78aa`, mirror lineage — not reachable from the Gitea

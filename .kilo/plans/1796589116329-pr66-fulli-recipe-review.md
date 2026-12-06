@@ -1,8 +1,9 @@
 # Plan: PR #66 review — Fulli recipe (flowcool)
 
-> Status: INTEGRATING (2026-12-06) — S3 proposal confirmed as-is; recipe
-> file + maintainer-authored CHANGELOG bullet applied to the `dev` working
-> tree (uncommitted), S5 validation of the exact tree next.
+> Status: VALIDATED (2026-12-06) — S5 all code checks green on the exact
+> dirty tree (validate_recipe PASS, regression PASS exit 0, no Python
+> lint changes); deployment validation not deployment-relevant (recipe-only),
+> skip user-confirmed. Tree ready for the S6/S7 gates.
 
 ## PR metadata
 
@@ -140,8 +141,9 @@ Expected conflicts: none (new file; the CHANGELOG merge is manual).
 
 Not deployment-relevant (no `Dockerfile`, `.dockerignore`,
 `install_docker-image.sh`, `deploy_remote.sh`, `BillCollector.sh` or app
-runtime configuration change) → skipped per the S5 trigger rule, recorded
-at S5; the skip is user-confirmed at the S5 gate.
+runtime configuration change) → skipped per the S5 trigger rule. Skip
+user-confirmed at the S5 gate (2026-12-06, "Confirm VALIDATED"). No Docker
+build / canary / smoke run was triggered for this recipe-only change.
 
 ## Out of scope
 
@@ -152,7 +154,10 @@ at S5; the skip is user-confirmed at the S5 gate.
 
 ## Open questions
 
-- None at S4. The tree is dirty (uncommitted) for S5 validation.
+- None at S5. Tree is validated and still dirty (uncommitted) for the S7
+  commit gate. S6 docs = the CHANGELOG bullet (applied in S4); no README /
+  CONTRIBUTING change (matches the #65 precedent; the README does not list
+  providers).
 
 ## Stage log
 
@@ -171,3 +176,9 @@ at S5; the skip is user-confirmed at the S5 gate.
   `apps/recipes_playwright/recipe-pw__fulli.yaml` (128 lines, byte-identical
   to the PR head) and the CHANGELOG bullet. Tree left dirty (uncommitted)
   for S5 validation. Status INTEGRATING.
+- S5 (2026-12-06): all code checks green on the exact dirty tree.
+  `validate_recipe` PASS (ok=True, service `fulli`, 12 steps). Full
+  regression `tests/run_regression.py --ini tests/bc_regression.ini` →
+  VERDICT: PASS (7 scenarios, exactly 8 PDFs, exit 0). No Python changed
+  (only `.yaml` + `.md`) → ruff/bandit nothing new. Deployment validation
+  not deployment-relevant → skip user-confirmed. Status VALIDATED.

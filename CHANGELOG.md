@@ -15,6 +15,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   history from the subscriber area; each invoice is keyed by its billing
   month (French month labels) and the PDFs are downloaded with the bounded
   `download_all` action using opt-in incremental download keys.
+- Fulli recipe (PR #66, flowcool): collects the complete toll-invoice
+  history across the paginated history pages; each invoice is keyed by
+  its billing month (French month labels) and the PDFs are downloaded
+  with the bounded `download_all` action using opt-in incremental
+  download keys.
 
 ### Changed
 

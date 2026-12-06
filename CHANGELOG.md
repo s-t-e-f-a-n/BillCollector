@@ -9,6 +9,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Changed
+
+- README: the quickstart's published-image references now pin `v0.7` (the
+  `docker pull` example and the reference compose `image:` line), and the
+  "Vaultwarden and Bitwarden" section documents the Bitwarden API sync-cache
+  behavior - credential changes made in the Vaultwarden Web UI can be served
+  stale, and a forced resync
+  (`curl -sX POST "$BW_API_URL/sync?force=true"`) picks them up.
+
 ## [v0.7] - 2026-12-06
 
 ### Added

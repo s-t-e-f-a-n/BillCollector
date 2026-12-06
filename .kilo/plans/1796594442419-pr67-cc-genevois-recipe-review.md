@@ -1,8 +1,8 @@
 # Plan: PR #67 review — CC Genevois recipe (flowcool)
 
-> Status: AWAITING-DECISION (2026-12-06) — S1 review complete; verdict
-> approve (one new recipe file, schema-valid, C3 surface, fail-closed
-> collection); awaiting the S3 decision gate.
+> Status: INTEGRATING (2026-12-06) — S3 proposal confirmed as-is; S4
+> applies the recipe file to the dev tree (left uncommitted) for S5
+> validation.
 
 ## PR metadata
 
@@ -168,7 +168,7 @@ user-confirmation pending at the S5 gate.
 
 ## Open questions
 
-- None at S2; the verdict awaits the user's decision (S3 gate).
+- None.
 
 ## Stage log
 
@@ -177,3 +177,8 @@ user-confirmation pending at the S5 gate.
   `validate_recipe` PASS.
 - S2 (2026-12-06): plan doc committed to `origin/dev`; verdict approve;
   status AWAITING-DECISION.
+- S3 (2026-12-06): proposal confirmed as-is (user gate). Apply = one new
+  recipe file from the PR head; skip = 118 private-path deletions (fork-
+  behind-base artifacts); manual = one maintainer-authored CHANGELOG bullet
+  under `## [Unreleased]` → `### Added`; 3 commits planned (feat / doc
+  changelog / doc plans).

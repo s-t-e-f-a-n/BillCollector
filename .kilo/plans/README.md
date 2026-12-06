@@ -19,8 +19,10 @@ paths, so a moved file gains the `completed/` prefix.
    inbox, community PR/issue queue, roadmap refinements); Tasks 1/2/5 done,
    the GitHub queue (Task 3) in progress 2/9 — PR #65 Freebox and PR #66
    Fulli delivered 2026-12-06 (both closed without merge, on Gitea `dev`/
-   `main` and the GitHub mirror); next queue item PR #67 CC Genevois, Task
-   4 (#52 reply) awaiting user review.
+   `main` and the GitHub mirror); PR #67 CC Genevois in review (S2
+   AWAITING-DECISION, plan
+   `1796594442419-pr67-cc-genevois-recipe-review.md`), Task 4 (#52 reply)
+   awaiting user review.
 
 ## Roadmap (on hold)
 

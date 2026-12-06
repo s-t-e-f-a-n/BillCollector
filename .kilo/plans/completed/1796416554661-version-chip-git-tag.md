@@ -1,5 +1,13 @@
 # UI version chip linked to the git release tag (v0.7 cycle)
 
+> Status: DELIVERED (2026-12-06) — all 9 tasks committed and pushed to
+> `origin/dev` (`76ec9c0` feat tasks 1–7, `9fd0964` doc tasks 8–9).
+> Validated 2026-12-06 at the dev tip: full pytest 1175 passed / 10
+> skipped, ruff clean. The local docker smoke is not runnable in this
+> WSL2 environment (no Docker); the `BILLCOLLECTOR_VERSION` build-arg
+> wiring is verified at the v0.7 NAS deploy (Stage 5: build log
+> `[INFO] Image version: v0.7` + `docker inspect`).
+
 Replace the stale hardcoded `__version__ = "0.1.0"` (`apps/billcollector/__init__.py:13`)
 with the actual git state of the build, and make any deviation from the exact
 release tag visible in the UI. Also carries the missing **manual-task-mode**

@@ -206,14 +206,19 @@ BC is the assist tool).
 
 ## Tasks (ordered)
 
-Status (2026-12-05): tasks 1–8 are committed (`9e9f0e7` feat, `6917d4f`
-test, `f8e1e08` fix, `217471c` doc) and pushed to `origin/dev`; task 9's
-live re-run is green (via the cancel-then-rerun workaround — see the case
-study addendum). Task 10 is implemented in the dev working tree
-(`runner.py` `_reload_step` + both pause loops, `tests/test_bc_runner.py`,
-the CHANGELOG bullet, and the saved step-7 recipe) — runner suite green
-(61/61), ruff clean; awaiting the full-suite pass, the manual
-resume-picks-up-repair verification, and the dev-commits cycle.
+Status: DELIVERED (2026-12-06) — all tasks 1–10 committed and pushed to
+`origin/dev` (range `9e9f0e7` … `c7d3f43`; task 9's live re-run green via
+the cancel-then-rerun workaround, see the case study addendum).
+Validated 2026-12-06 at the dev tip: full pytest 1175 passed / 10
+skipped, ruff clean, regression harness full scope VERDICT PASS (exit
+0). The live resume-picks-up-the-repair check (task 10) was waived by
+the user at the v0.7 Stage 1 gate 2026-12-06 (the regression was
+reproduced live 2026-12-05 pre-fix; task 10 is covered by
+`tests/test_bc_runner.py` and the full suite). The CHANGELOG bullet was
+folded into the v0.7 section at tag finalization. The task-8 doc half
+(`openwiki code --update` — the wiki still documents protocol v1, the
+code is v3) is deferred to a post-v0.7 pass (out of scope per the v0.7
+plan).
 
 1. **Shared locator resolver** — new `apps/billcollector/locators.py`:
    - `locator_from_candidate(page, candidate)`: maps

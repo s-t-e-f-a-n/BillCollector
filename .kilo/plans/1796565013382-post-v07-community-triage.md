@@ -28,12 +28,13 @@ Note-item triage (evidence-verified against the repo):
 |---|---|---|
 | 1 — Doc fixes | done | commit `41a0ba2`: README quickstart pins `v0.7` (lines 236/250), Vaultwarden sync-cache resync documented (line ~411), CHANGELOG Unreleased bullet present |
 | 2 — Roadmap plan updates | done | commit `2805a63`: trainer disambiguation rung in the roadmap plan (D2 + task 8 test case), plans README roadmap table + recipe-library entry |
-| 3 — GitHub queue | pending, 0/9 | all 9 PRs open, none merged; all 7 issues open (checked 2026-12-06) |
+| 3 — GitHub queue | in progress, 1/9 | #65 delivered 2026-12-06 (review `completed/1796583510898-pr65-freebox-recipe-review.md`; closed without merge, on Gitea `dev`/`main` and the GitHub mirror); #66–#72 still open; all 7 issues open (checked 2026-12-06) |
 | 4 — Issue #52 | draft awaiting user review | reply draft completed in-session 2026-12-06; not posted — posting is a user-gated public action |
 | 5 — Notes inbox cleanup | done | commit `1dea91c`: notes.txt holds only the header comment + the paperpull vision block |
 
 Next actions: (1) user review of the #52 draft, then posting (Task 4);
-(2) first queue pr-review session: PR #65 (Task 3, item 1).
+(2) next queue pr-review session: PR #66 Fulli recipe (Task 3; positions
+1–3 interchangeable — #67 CC Genevois is equally next-eligible).
 
 Note: the plans README Active line was refreshed 2026-12-06 with the
 re-prioritization doc commit (`1796580377488`); refresh it again at the first
@@ -150,7 +151,7 @@ if the status has moved.
 
 | # | PR | Closes | Value | Notes for the review session |
 |---|---|---|---|---|
-| 1–3 | #65 Freebox, #66 Fulli / #67 CC Genevois recipes (flowcool) | — | Provider coverage | recipe-only, small; any internal order. |
+| 1–3 | #65 Freebox, #66 Fulli / #67 CC Genevois recipes (flowcool) | — | Provider coverage | recipe-only, small; any internal order. #65 delivered 2026-12-06 (review `completed/1796583510898-pr65-freebox-recipe-review.md`). |
 | 4 | #72 "NetCologne MeineKundenwelt recipe" (andywcgn — **new contributor**) | — | Provider coverage | PR head is stale: the fork base predates the `.kilo`/`openwiki` additions, so the diff shows ~32k lines of removals across ~121 files. The actual contribution is exactly one added file: `apps/recipes_playwright/recipe-pw__netcologne.yaml` (+78). Integrate only that file (selective integration per the pr-review skill), run the `validate_recipe` gate + test recipes baseline, close the PR with a thank-you comment. |
 | 5 | #60 "Add the accepted Bourse Direct engine adapter boundary" (flowcool) | #59 (stays open until the engine PR is delivered) | Foundation | the agreed boundary (owner comment 2026-11-04 on #59): fixed trusted catalog path, literal `CHAINS` parsing, C3-surface validation, reserved actions prohibited, source frozen at run start. Largest review in the queue. After merge: issue #51's provider recipe candidate is rebased against the reviewed engine commit and re-qualified (separate later cycle, per the #59 comment). |
 | 6 | #68 "Preserve UTF-8 BOM in ZIP PDF members" (flowcool) | #69 | Reliability | bug fix in `unpack: pdf` (ZIP member with UTF-8 BOM before the PDF signature rejected). Smallest item, bug fix. |

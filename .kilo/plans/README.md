@@ -17,9 +17,10 @@ paths, so a moved file gains the `completed/` prefix.
 
 - `1796565013382-post-v07-community-triage.md` — post-v0.7 triage (notes
    inbox, community PR/issue queue, roadmap refinements); Tasks 1/2/5 done,
-   the GitHub queue (Task 3) pending 0/9 and re-prioritized per the value-
-   scorecard decision rule (2026-12-06, first session: PR #65), Task 4
-   (#52 reply) awaiting user review.
+   the GitHub queue (Task 3) in progress 1/9 — PR #65 Freebox delivered
+   2026-12-06 (closed without merge, on Gitea and the GitHub mirror), next
+   queue session: PR #66 Fulli (queue re-prioritized per the value-scorecard
+   decision rule, 2026-12-06), Task 4 (#52 reply) awaiting user review.
 
 ## Roadmap (on hold)
 
@@ -54,7 +55,10 @@ closeout), the competitor analysis + scorecard re-anchoring plan and its
 recovery plan (both delivered 2026-12-06, work in `1ed914f`), the post-v0.7
 triage re-prioritization plan (delivered 2026-12-06 — scorecard-based queue
 re-order, Safety lane + Onboarding trade-off recorded, re-score cadence per D),
-the closing drive (Phases 1–5 done 2026-12-03 —
+the PR #65 Freebox recipe review (delivered 2026-12-06 — recipe renamed
+`freebox`, S5 green, closed without merge with the publication-routine close
+comment; Gitea `10e3d1f7`, mirror `d192c7f7`), the closing drive
+(Phases 1–5 done 2026-12-03 —
 4.2 kabeldeutschland + 4.1 buhl converted to the phased `login` method,
 runs 57/58 + 59/60; datev/nuernberger/winsim stay legacy per user decision
 2026-12-03), its remainder execution plan, the recipe-doctor plan, the

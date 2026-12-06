@@ -1,8 +1,8 @@
 # Plan: PR #65 review — Freebox recipe (flowcool)
 
-> Status: VALIDATED (2026-12-06) — S5 green (validate_recipe PASS,
-> regression PASS); deployment validation recorded as not
-> deployment-relevant; awaiting the S5/S6 gate, then S7.
+> Status: DELIVERED (2026-12-06) — S7 complete: commits on Gitea `dev`/
+> `main`, GitHub mirror synced, PR #65 closed without merge (close comment
+> posted 2026-12-06T20:11:46Z).
 
 ## PR metadata
 
@@ -185,3 +185,16 @@ runtime configuration change) → skipped per the S5 trigger rule, recorded
   Python); deployment validation recorded as not deployment-relevant.
   Status: VALIDATED. S6 docs are the S3-confirmed CHANGELOG bullet +
   RECIPE_METHODS row already in the tree; results recorded here.
+- S6 (2026-12-06): the S3-confirmed docs (CHANGELOG `Added` bullet,
+  RECIPE_METHODS `incremental` row) are the applied tree content; no
+  further doc changes needed. Gate passed.
+- S7 (2026-12-06): commits `78179d53` (recipe, renamed `freebox`),
+  `760b66d1` (CHANGELOG bullet), `baf04dd8` (RECIPE_METHODS `incremental`
+  row) pushed to `origin/dev`; promoted ff-only to `origin/main`
+  (`10e3d1f7`); mirrored via `sync_github.sh` — `github/main` =
+  `d192c7f7`, public gate passed (recipe present on the mirror, no
+  private paths at the tip). Close comment posted (text user-confirmed
+  2026-12-06, comment
+  https://github.com/s-t-e-f-a-n/BillCollector/pull/65#issuecomment-7464069304);
+  PR #65 closed without merge 2026-12-06T20:11:46Z. No related issues to
+  close (the PR references none). Plan doc archived to `completed/`.

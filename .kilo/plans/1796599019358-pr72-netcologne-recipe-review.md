@@ -1,9 +1,9 @@
 # Plan: PR #72 review — NetCologne MeineKundenwelt recipe (andywcgn)
 
-> Status: INTEGRATING (2026-12-06) — S4 applied: one NetCologne recipe file
-> from the PR head + one CHANGELOG bullet on `dev`; 121 private-path
-> deletions skipped (fork-behind-base artifacts); tree left dirty for S5
-> validation.
+> Status: INTEGRATING (2026-12-06) — S5 code checks green on the dirty `dev`
+> tree (validate_recipe PASS; regression VERDICT: PASS, 7 scenarios / 8
+> PDFs); recorded deployment skip pending user confirmation at the S5 gate;
+> status flips to VALIDATED on confirmation.
 
 ## PR metadata
 
@@ -187,3 +187,16 @@ triggered for this recipe-only change.
   byte-identical); manual: one NetCologne bullet merged into `CHANGELOG.md`
   `## [Unreleased]` → `### Added` after the CC Genevois bullet. Skipped: the
   121 private-path deletions. Tree left dirty (uncommitted) for S5.
+- S5 (2026-12-06): all code checks green on the exact dirty dev tree
+  (HEAD `7405c3a` + untracked recipe + modified CHANGELOG; harness DB
+  pre-initialized, no re-init needed). `validate_recipe` re-run on the
+  applied file: PASS (ok=True, serviceName `netcologne`, 9 top-level steps
+  incl. the nested `expect_download` body). Full regression
+  `apps/.venv/bin/python tests/run_regression.py --ini
+  tests/bc_regression.ini`: VERDICT: PASS, 7 scenarios / 8 PDFs, all
+  expectations matched (the 3 failing pairs fail as expected). ruff
+  (F821, E4/E7/E9) + bandit on changed files: nothing new (no Python
+  changed; YAML/MD not linted). Deployment-process validation: recorded
+  skip (not deployment-relevant per the S5 trigger rule) — user
+  confirmation pending at the S5 gate; Status flips to VALIDATED on
+  confirmation.

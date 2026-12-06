@@ -8,13 +8,13 @@ before executing anything**:
 
 | Artifact | State |
 |---|---|
-| Spec plan `.kilo/plans/1796573615529-competitor-analysis-scorecard.md` | exists, implementation-ready, **untracked** (needs committing per project convention) |
+| Spec plan `.kilo/plans/completed/1796573615529-competitor-analysis-scorecard.md` | exists, implementation-ready, **untracked** (needs committing per project convention) |
 | `.private/competitor-analysis.md` (Deliverable 1) | **not created** |
 | Scorecard Edits A–D in the triage plan (Deliverable 2) | **not applied** — scorecard still shows old comparables + scores 35/45/60/70/75/80/85 |
 | Plans README Active line | not added |
 | Commit + push | not done |
 
-**Spec:** execute `.kilo/plans/1796573615529-competitor-analysis-scorecard.md`
+**Spec:** execute `.kilo/plans/completed/1796573615529-competitor-analysis-scorecard.md`
 as written. All four of its `oldString`s were re-verified against the current
 working tree on 2026-12-06 and match verbatim:
 

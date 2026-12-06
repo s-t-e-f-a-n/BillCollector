@@ -16,14 +16,9 @@ paths, so a moved file gains the `completed/` prefix.
 ## Active
 
 - `1796565013382-post-v07-community-triage.md` — post-v0.7 triage (notes
-  inbox, community PR/issue queue, roadmap refinements); Tasks 1–2 running
-  2026-12-06, the GitHub queue (Task 3) executes one pr-review session per
-  PR.
-- `1796573615529-competitor-analysis-scorecard.md` — competitor analysis +
-  scorecard re-anchoring: adds the Safety & non-interference value category
-  (BC lag, 25), re-anchors comparables to the real competitor set (full
-  analysis in `.private/competitor-analysis.md`); re-scores Onboarding 30 /
-  Provider coverage 40 / End-user UX 55.
+   inbox, community PR/issue queue, roadmap refinements); Tasks 1–2 running
+   2026-12-06, the GitHub queue (Task 3) executes one pr-review session per
+   PR.
 
 ## Roadmap (on hold)
 
@@ -45,7 +40,8 @@ All other plans are archived: the v0.7 publication and plan closeout plan
 CHANGELOG finalization, and the v0.7 release through deploy-skill Stages
 1–5 incl. the NAS deploy), the recipe-repair locator-validation plan and
 the version-chip plan (both delivered 2026-12-06, archived in the v0.7
-closeout), the closing drive (Phases 1–5 done 2026-12-03 —
+closeout), the competitor analysis + scorecard re-anchoring plan and its
+recovery plan (both delivered 2026-12-06, work in `1ed914f`), the closing drive (Phases 1–5 done 2026-12-03 —
 4.2 kabeldeutschland + 4.1 buhl converted to the phased `login` method,
 runs 57/58 + 59/60; datev/nuernberger/winsim stay legacy per user decision
 2026-12-03), its remainder execution plan, the recipe-doctor plan, the

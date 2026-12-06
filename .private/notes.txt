@@ -3,6 +3,18 @@ Findings 15.11.2026
 # expect: {"success":true, "data":{"title":"Syncing complete."}}) to be documented)
 
 ---------------
+Related to trainer structural candidates plan:
+# step 9 (latest document)
+- method: get_by_role
+  arguments:
+  - role: link
+- method: filter
+  arguments:
+  - has_text: PDF
+- method: first
+- method: click
+
+---------------
 4.12.2026 Sideplanning regarding Comunity Recipe Library
 Sorry, German - translate it to
 

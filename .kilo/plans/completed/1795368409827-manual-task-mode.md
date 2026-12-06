@@ -7,7 +7,7 @@
 
 **Strategy (user, 2026-11-22):** two-fold. Track 1 keeps following the
 automatic challenge-passing plan
-(`1795365759338-freenet-turnstile-gate.md`) — untouched by this plan.
+(`roadmap/1795365759338-freenet-turnstile-gate.md`) — untouched by this plan.
 Track 2 (this plan): services that automation cannot pass (freenet
 today) are defined as **manual** tasks. Running one opens a
 user-driven browser session *inside the daemon* — a plain desktop
@@ -1269,7 +1269,7 @@ in one pass is what blew the previous two runs.
 
 ## Out of scope
 
-- Track 1 work — owned by `1795365759338-freenet-turnstile-gate.md`.
+- Track 1 work — owned by `roadmap/1795365759338-freenet-turnstile-gate.md`.
 - Native desktop-browser sidecar (WSL2/Windows).
 - X11-level keystroke or pointer recording (phase A stays
   CDP-free-by-design; the history DB is the phase-A fallback data

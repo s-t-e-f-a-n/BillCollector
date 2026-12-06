@@ -1,8 +1,8 @@
 # Plan: PR #66 review — Fulli recipe (flowcool)
 
-> Status: AWAITING-DECISION (2026-12-06) — verdict approve; one-file
-> recipe addition, validator PASS, all arguments inside the documented C3
-> contract; integration plan below for the S3 gate.
+> Status: INTEGRATING (2026-12-06) — S3 proposal confirmed as-is; recipe
+> file + maintainer-authored CHANGELOG bullet applied to the `dev` working
+> tree (uncommitted), S5 validation of the exact tree next.
 
 ## PR metadata
 
@@ -152,7 +152,7 @@ at S5; the skip is user-confirmed at the S5 gate.
 
 ## Open questions
 
-- None at S2. S3 presents the exact proposal.
+- None at S4. The tree is dirty (uncommitted) for S5 validation.
 
 ## Stage log
 
@@ -161,3 +161,13 @@ at S5; the skip is user-confirmed at the S5 gate.
   `validate_recipe` PASS.
 - S2 (2026-12-06): plan doc committed to `origin/dev`; verdict approve;
   status AWAITING-DECISION.
+- S3 (2026-12-06): proposal confirmed as-is (user gate). Apply = one new
+  recipe file from the PR head; skip = 118 private-path deletions + 5
+  fork-drift recipe files; manual = one maintainer-authored CHANGELOG bullet
+  under `## [Unreleased]` → `### Added`; 3 commits planned (feat / doc
+  changelog / doc plans).
+- S4 (2026-12-06): preflight green (on `dev`, clean tree, head
+  `5e9a8609…` unchanged, file absent on `dev` = clean addition). Applied
+  `apps/recipes_playwright/recipe-pw__fulli.yaml` (128 lines, byte-identical
+  to the PR head) and the CHANGELOG bullet. Tree left dirty (uncommitted)
+  for S5 validation. Status INTEGRATING.

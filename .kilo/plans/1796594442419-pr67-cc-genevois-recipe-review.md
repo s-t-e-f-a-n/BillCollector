@@ -182,3 +182,9 @@ user-confirmation pending at the S5 gate.
   behind-base artifacts); manual = one maintainer-authored CHANGELOG bullet
   under `## [Unreleased]` → `### Added`; 3 commits planned (feat / doc
   changelog / doc plans).
+- S4 (2026-12-06): preflight green (on `dev`, clean tree, head
+  `a4883010…` unchanged, file absent on `dev` = clean addition). Applied
+  `apps/recipes_playwright/recipe-pw__cc_genevois.yaml` (93 lines, blob
+  `3f39b709`, byte-identical to the PR head) and the confirmed CHANGELOG
+  bullet. Tree left dirty (uncommitted) for S5 validation. Status
+  INTEGRATING.

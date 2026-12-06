@@ -20,6 +20,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   its billing month (French month labels) and the PDFs are downloaded
   with the bounded `download_all` action using opt-in incremental
   download keys.
+- CC Genevois recipe (PR #67, flowcool): collects the listed invoice
+  history from the subscriber area; each invoice is keyed by its source
+  invoice identity (the displayed invoice number) and the PDFs are
+  downloaded with the bounded `download_all` action using opt-in
+  incremental download keys.
 
 ### Changed
 

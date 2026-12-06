@@ -18,9 +18,10 @@ paths, so a moved file gains the `completed/` prefix.
 - `1796565013382-post-v07-community-triage.md` — post-v0.7 triage (notes
    inbox, community PR/issue queue, roadmap refinements); Tasks 1/2/5 done,
    the GitHub queue (Task 3) in progress 1/9 — PR #65 Freebox delivered
-   2026-12-06 (closed without merge, on Gitea and the GitHub mirror), next
-   queue session: PR #66 Fulli (queue re-prioritized per the value-scorecard
-   decision rule, 2026-12-06), Task 4 (#52 reply) awaiting user review.
+   2026-12-06 (closed without merge, on Gitea and the GitHub mirror); queue
+   item 2 PR #66 Fulli in review (plan `1796589116329-pr66-fulli-recipe-review.md`,
+   S2 AWAITING-DECISION, verdict approve, 2026-12-06), Task 4 (#52 reply)
+   awaiting user review.
 
 ## Roadmap (on hold)
 

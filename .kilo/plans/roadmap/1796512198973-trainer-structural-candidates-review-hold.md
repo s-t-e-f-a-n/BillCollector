@@ -37,7 +37,21 @@ alive for free).
 - **D2 — Structural-first trainer ladder.**
   - click: `get_by_id` → `a[href='…']` (links only) → `get_by_role(name)`
     → `get_by_label` → `get_by_text`
+  - Disambiguation rung (added 2026-12-06, post-v0.7 triage D3): when the
+    captured page snapshot shows several same-role elements, the
+    `get_by_role` rung expands to `get_by_role(role)` →
+    `filter(has_text=<el.text or el.name>)` → `first`. The trigger is
+    judged from the captured page only — the trainer is offline, so
+    "ambiguous" means *at capture time*: count the same-role elements in
+    the trace's pagestate scan of the captured page. If the count is > 1,
+    emit the chain; the `has_text` value is the captured element's own
+    text (e.g. `PDF`), which must distinguish it from the same-role
+    siblings on that page. No capture change needed: `el.text`/`el.name`
+    are already in `capture.py` `meta()` (lines 43–83).
   - fill: `get_by_id` → `get_by_label` → `get_by_role('textbox')`
+  - Note: `filter`/`first` already validate on the C3 surface
+    (`RECIPE_METHODS.md` section 2; the login locator set includes both,
+    `login.py::LOCATORS`).
   - Note: this intentionally **diverges** from the paused-run picker's
     order (pagestate.py:239-263 appends id/href *after* role/text). Do not
     "fix" either surface to match the other; each keeps its own order.
@@ -225,7 +239,9 @@ alive for free).
   role/text); link (`tag == "a"`) with `href` → `locator` rung with
   `a[href='…']` from the *raw* attribute (relative stays relative;
   query/fragment stripped via `sanitize_url`); non-link with no href skips
-  the href rung; fill el with `id` → `get_by_id` first.
+  the href rung; fill el with `id` → `get_by_id` first; several same-role
+  links on the captured page → `filter(has_text)` + `first` rung; unique
+  role → plain role rung unchanged.
 - `tests/test_bc_method_validation.py` (or the existing validation tests):
   `get_by_id` and `locator` method forms validate.
 - `tests/test_bc_runner_manual.py`:

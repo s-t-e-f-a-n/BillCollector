@@ -15,14 +15,25 @@ paths, so a moved file gains the `completed/` prefix.
 
 ## Active
 
-None — all plans are delivered (`completed/`) or parked (`roadmap/`).
+- `1796565013382-post-v07-community-triage.md` — post-v0.7 triage (notes
+  inbox, community PR/issue queue, roadmap refinements); Tasks 1–2 running
+  2026-12-06, the GitHub queue (Task 3) executes one pr-review session per
+  PR.
 
 ## Roadmap (on hold)
 
 | File | Status |
 |---|---|
 | `roadmap/1795365759338-freenet-turnstile-gate.md` | Phase 1 done 2026-11-29 (widget resolved, CDP model is the blocker); next = Phase 2.1 nodriver probe |
-| `roadmap/1796512198973-trainer-structural-candidates-review-hold.md` | Structural capture/trainer candidates + opt-in live review hold (protocol v4) — held pending review |
+| `roadmap/1796512198973-trainer-structural-candidates-review-hold.md` | Structural capture/trainer candidates + opt-in live review hold (protocol v4) — held; ladder extended with filter/first disambiguation rung (2026-12-06) |
+
+Community Recipe Library (roadmap entry, 2026-12-06): direction recorded per
+the post-v0.7 triage (D2) — phased variant 1 → 2 → 3 (official
+`billcollector-recipes` repo + `index.json` → in-app catalog + multi-repo →
+export-as-template); phase 1 = official repo + `index.json` + in-app
+catalog, to be planned on explicit re-plan. Source: the former
+`.private/notes.txt` section of 2026-12-04 (consumed by
+`1796565013382-post-v07-community-triage.md`).
 
 All other plans are archived: the v0.7 publication and plan closeout plan
 (delivered 2026-12-06 — `roadmap/` reorg, the two remaining plans closed,

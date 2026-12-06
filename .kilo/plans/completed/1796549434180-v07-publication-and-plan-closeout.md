@@ -1,7 +1,8 @@
 # v0.7 publication: roadmap/ reorg, close out the two open plans, publish
 
-> Status (2026-12-06): Tasks 1–4 done and pushed (`ccdd834`, `72807cd`,
-> `ebfe702`). Stage 1: full pytest 1175 passed / 10 skipped, ruff clean,
+> Status: DELIVERED (2026-12-06) — all five tasks and deploy-skill Stages
+> 1–5 done, user verified the NAS v0.7 sessions. Tasks 1–4 pushed
+> (`ccdd834`, `72807cd`, `ebfe702`). Stage 1: full pytest 1175 passed / 10 skipped, ruff clean,
 > regression harness full scope VERDICT PASS (exit 0); the live
 > resume-picks-up-the-repair check was waived by the user at the gate (recorded
 > in the archived recipe-repair plan). Stage 2: `main` promoted to `ebfe702`
@@ -16,9 +17,10 @@
 > recreated from the new `billcollector:latest`
 > (`ebb3243a585e`), healthy, `BILLCOLLECTOR_VERSION=v0.7` in the
 > container env (chip renders clean `v0.7` per R1), UI `/_alive` → 200.
-> Last verification item: the next scheduled production batch (02:00 UTC
-> 2026-12-07) succeeds — pre-deploy baseline: all tasks exit 0 except the
-> pre-existing task 9 exit 1 (runs 228/236).
+> Last verification item satisfied 2026-12-06: the user checked the NAS
+> BC v0.7 sessions after the deploy — all successful (pre-deploy baseline:
+> all tasks exit 0 except the pre-existing task 9 exit 1, runs 228/236).
+> **Cycle closed, plan archived to `completed/`.**
 >
 > Local-ref note: the sync worktree shares `.git`, so its lightweight
 > `v0.7` tag (`72e78aa`, mirror lineage — not reachable from the Gitea

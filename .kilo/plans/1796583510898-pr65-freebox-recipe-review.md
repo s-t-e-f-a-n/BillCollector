@@ -1,8 +1,7 @@
 # Plan: PR #65 review — Freebox recipe (flowcool)
 
-> Status: AWAITING-DECISION (2026-12-06) — S1 review complete; verdict
-> approve with maintainer-side rename to `freebox` + CHANGELOG merge; S3
-> proposal awaits user decision.
+> Status: INTEGRATING (2026-12-06) — S3 proposal confirmed as-is; S4 applied
+> to the dev working tree (uncommitted); S5 validation pending.
 
 ## PR metadata
 
@@ -149,7 +148,21 @@ is user-confirmed at the S5 gate.
 
 ## Open questions
 
-- S3: fold the one-line `incremental` fix into `doc/RECIPE_METHODS.md` (F2)
-  into this integration, or defer it? (Recommend: fold — it keeps the
-  contract doc correct for the first recipe that ships `incremental`.)
-- Wording of the CHANGELOG bullet (proposed at S3).
+- (Resolved at S3, 2026-12-06): the `incremental` row (F2) is folded into
+  this integration; the CHANGELOG bullet wording was confirmed as proposed.
+
+## Stage log
+
+- S1 (2026-12-06): review complete; findings F1–F5; head
+  `d1f51e49cb28b63f568ce9c14094797a798f4298`; `validate_recipe` PASS.
+- S2 (2026-12-06): plan doc committed `62a9730`, pushed to `origin/dev`;
+  verdict approve; user instruction: rename the recipe to `freebox`
+  (file + `serviceName`).
+- S3 (2026-12-06): exact proposal confirmed as-is (renamed recipe,
+  CHANGELOG Added bullet, F2 `incremental` row, three commits).
+- S4 (2026-12-06): preflight green (clean tree; head unchanged
+  `d1f51e49...`; `recipe-pw__free.yaml` and `recipe-pw__freebox.yaml` both
+  absent on dev). Applied to the dev working tree, uncommitted:
+  `recipe-pw__freebox.yaml` (diff vs PR head = the `serviceName` line
+  only), the CHANGELOG `Added` bullet, the RECIPE_METHODS `incremental`
+  row.

@@ -9,31 +9,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
-### Changed
-
-- Recipe repair: candidate locators are now verifiable against the live page
-  while a run is paused. The control protocol is v3: a new `locator_test`
-  action resolves a candidate locator and returns only
-  `{"matches": int|null, "visible": bool|null}` (redaction-safe counts and
-  booleans). Every `step_failed` pause context records a probe of the
-  failing locator (`locator_probe: {matches, visible}`), and the failure
-  panel turns it into one diagnostic line (no element matched / ambiguous
-  strict-mode match / matched element hidden). The candidate picker gains
-  structural candidates appended after the existing role / text / title /
-  label rows: `get_by_id` for elements with an id and
-  `locator("a[href='…']")` for links with an href, which are immune to
-  accessible-name drift (icon glyphs, aria changes). The session UI's
-  Copilot view now shows the selected element's locator with a copy
-  button, and the failure panel states whether the run is still live
-  ("test the candidates against the current page before applying") or
-  ended ("candidates were scanned at <pause time>; the live page may have
-  changed since") — with a per-candidate **Test** button that resolves the
-  candidate on the live page while the run is paused. A resume after a
-  step or download failure re-reads the recipe file, so a locator repair
-  saved while the run is paused is picked up by the resume instead of
-  only the next run.
-
-## [v0.7] - 2026-12-04
+## [v0.7] - 2026-12-06
 
 ### Added
 
@@ -161,6 +137,27 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   states the recipe's protection instead of a word that could be
   mistaken for a verified login/session state; `pending` and `blocked`
   keep their budget-state meaning and still take priority.
+- Recipe repair: candidate locators are now verifiable against the live page
+  while a run is paused. The control protocol is v3: a new `locator_test`
+  action resolves a candidate locator and returns only
+  `{"matches": int|null, "visible": bool|null}` (redaction-safe counts and
+  booleans). Every `step_failed` pause context records a probe of the
+  failing locator (`locator_probe: {matches, visible}`), and the failure
+  panel turns it into one diagnostic line (no element matched / ambiguous
+  strict-mode match / matched element hidden). The candidate picker gains
+  structural candidates appended after the existing role / text / title /
+  label rows: `get_by_id` for elements with an id and
+  `locator("a[href='…']")` for links with an href, which are immune to
+  accessible-name drift (icon glyphs, aria changes). The session UI's
+  Copilot view now shows the selected element's locator with a copy
+  button, and the failure panel states whether the run is still live
+  ("test the candidates against the current page before applying") or
+  ended ("candidates were scanned at <pause time>; the live page may have
+  changed since") — with a per-candidate **Test** button that resolves the
+  candidate on the live page while the run is paused. A resume after a
+  step or download failure re-reads the recipe file, so a locator repair
+  saved while the run is paused is picked up by the resume instead of
+  only the next run.
 
 ### Fixed
 

@@ -1,7 +1,8 @@
 # Plan: PR #72 review — NetCologne MeineKundenwelt recipe (andywcgn)
 
-> Status: AWAITING-DECISION (2026-12-06) — S1 review + S2 plan complete;
-> verdict approve; awaiting the user's decision before S3 (propose / refuse).
+> Status: INTEGRATING (2026-12-06) — S3 confirmed as-is; one NetCologne
+> recipe file + CHANGELOG bullet to apply in S4 (tree left dirty for S5
+> validation); 121 private-path deletions skipped (fork-behind-base artifacts).
 
 ## PR metadata
 
@@ -169,5 +170,12 @@ triggered for this recipe-only change.
 - S1 (2026-12-06): review complete; findings F1–F5; head
   `07fd9093c36db4ba031a8aed078e0ea9f7f6bc36` (unchanged vs remote);
   `validate_recipe` PASS (ok=True, service `netcologne`).
-- S2 (2026-12-06): plan doc committed to `origin/dev`; verdict approve;
-  status AWAITING-DECISION.
+- S2 (2026-12-06): plan doc committed to `origin/dev` (`66e48cb`); verdict
+  approve; status AWAITING-DECISION.
+- S3 (2026-12-06): proposal confirmed as-is (user gate). Apply = one new
+  recipe file from the PR head (blob `2fa45b95`, +78, byte-identical); skip =
+  121 private-path deletions (fork-behind-base artifacts); manual = one
+  maintainer-authored CHANGELOG bullet under `## [Unreleased]` → `### Added`.
+  Substantive commits `feat: recipes` + `doc: changelog` land in S7 after S5;
+  doc-only plan commits per stage. Head re-checked unchanged
+  (`07fd9093c36db4ba031a8aed078e0ea9f7f6bc36`).

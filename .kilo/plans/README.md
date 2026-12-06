@@ -22,9 +22,9 @@ paths, so a moved file gains the `completed/` prefix.
    on Gitea `dev`/`main` and the GitHub mirror); Task 4 (#52 reply)
    awaiting user review.
 - `1796599019358-pr72-netcologne-recipe-review.md` — PR #72 NetCologne
-   MeineKundenwelt recipe review (andywcgn, new contributor); S1+S2 done,
-   verdict approve, status AWAITING-DECISION (queue Task 3, item 4; stale
-   fork base, one new recipe file +78).
+   MeineKundenwelt recipe review (andywcgn, new contributor); S3 confirmed
+   as-is, status INTEGRATING (queue Task 3, item 4; one new recipe file +78
+   + CHANGELOG bullet to apply in S4, tree left dirty for S5).
 
 ## Roadmap (on hold)
 

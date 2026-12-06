@@ -19,6 +19,11 @@ paths, so a moved file gains the `completed/` prefix.
   inbox, community PR/issue queue, roadmap refinements); Tasks 1–2 running
   2026-12-06, the GitHub queue (Task 3) executes one pr-review session per
   PR.
+- `1796573615529-competitor-analysis-scorecard.md` — competitor analysis +
+  scorecard re-anchoring: adds the Safety & non-interference value category
+  (BC lag, 25), re-anchors comparables to the real competitor set (full
+  analysis in `.private/competitor-analysis.md`); re-scores Onboarding 30 /
+  Provider coverage 40 / End-user UX 55.
 
 ## Roadmap (on hold)
 

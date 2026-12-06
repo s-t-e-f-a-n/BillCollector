@@ -83,31 +83,44 @@ persona):
 | Security & hardening | security enthusiasts: authenticated channels, patched and lean image |
 | Recipe contributor UX | community authors: writing and sharing recipes gets easier |
 | Foundation | maintainers + future work: enabling architecture; the user-visible benefit lands with the follow-up work |
+| Safety & non-interference | end users + self-hosters who hand over live financial logins: assurance the tool never pays, transfers, deletes, or changes a setting |
 
 ## Value scorecard (v0.7 snapshot, 2026-12-06)
 
 Scale (relative anchor, user-confirmed 2026-12-06): 0 = absent · 50 = parity
 with the best practical alternative · 100 = clearly ahead of all comparable
-tools. Comparables: Paperless-ngx (+ mail/forwarded ingestion), personal
-Playwright scrapers (single portal, no daemon), commercial doc-AI (cloud
-OCR/ingestion). No direct equivalent does scheduled portal collection +
+tools. Comparables (full analysis in `.private/competitor-analysis.md`):
+PaperPull (OSS, 101 providers, interactive-login CDP attach, read-only-by-
+construction, spreadsheets; US + DE), papermill (OSS, 2 DE telco portals,
+CLI→Paperless, OS-keyring creds), paperless-bank (OSS, Comdirect bank-API→
+Paperless, TAN handling), single-portal scripts (vodafone-billing-downloader,
+oebd, nicor-bills), GetMyInvoices (cloud SaaS, ~10k EU portals, creds stored
+server-side), DocGenie (cloud SaaS, multi-institution), enterprise RPA (UiPath
+/ Power Automate / Automation Anywhere / Blue Prism). Paperless-ngx is the
+downstream DMS, not a collector comparable. No comparable combines scheduled
+unattended login + local-first + human-in-the-loop + declarative recipes +
 Paperless delivery.
 
 | Value category | Score | Evidence (v0.7) | Position |
 |---|---|---|---|
-| Onboarding new users | 35 | multi-service compose stack (Paperless + Vaultwarden + BillCollector); exact vault-item naming; first run usually a manual session; no installer, wizard, or health check | **lag** — no planned work targets this (paperpull phases 1/4) |
-| Provider coverage | 45 | 7 validated recipes (1&1, buhl, DATEV, Freenet Mobilfunk, KabelDeutschland, Nuernberger, WINSIM); the queue adds 5 → 12; no discovery mechanism yet; per-portal coverage is binary | **lag** — the recipe library (roadmap) is the scaling answer |
-| End-user UX | 60 | five-page Web UI, status badges, ntfy deep links, pause/intervention page; gaps: no visual health center, YAML recipe editing | mid |
+| Onboarding new users | 30 | multi-service compose stack (Paperless + Vaultwarden + BillCollector); exact vault-item naming; first run usually a manual session; no installer, wizard, or health check; PaperPull ships a 3-step desktop installer + sample archive, GetMyInvoices is zero-config SaaS | **lag** — no planned work targets this (paperpull phases 1/4) |
+| Provider coverage | 40 | 7 validated recipes (1&1, buhl, DATEV, Freenet Mobilfunk, KabelDeutschland, Nuernberger, WINSIM); the queue adds 5 → 12; no discovery mechanism yet; per-portal coverage is binary; PaperPull ships 101 (incl. ~10 German), GetMyInvoices ~10k | **lag** — the recipe library (roadmap) is the scaling answer |
+| End-user UX | 55 | five-page Web UI, status badges, ntfy deep links, pause/intervention page, live noVNC + step screenshots; gaps: no visual health center, no data/spreadsheet export, YAML recipe editing; PaperPull ships a polished desktop control panel + status view | mid |
 | Recipe contributor UX | 70 | manual capture + trainer (structural rungs), recipe doctor, C3 validation gate, author guides, test baseline; gaps: live review held, no public registry/CI | **lead** |
 | Foundation | 75 | C3 surface, control protocol v4, pause/resume architecture, engine adapter boundary in review (#60) | **lead** |
 | Security & hardening | 80 | vault TOTP + exact item identity, evidence redaction, Chromium sandbox, non-root image, local-first; gaps: #71/#62/#64 open | **lead** |
 | Reliability | 85 | C4–C8 delivery contract, notice identity/revision dedupe, crash recovery, resume + recipe reload; gap: archive receipts (#52) pending | **lead** |
+| Safety & non-interference | 25 | download-centric design + bounded collection actions + C3 method-validity gate, but **no enforced read-only guarantee** (no control-word blocklist, no document allowlist, no deny-by-default, no repo-wide safety test); a valid-but-dangerous click (e.g. "Pay now") would pass C3 and run; PaperPull markets read-only-by-construction | **lag** — new gap from competitor analysis; actionable as a recipe-contract extension |
 
 Focus reading:
-- **Invest** — Onboarding (35) and Provider coverage (45) are the two growth
-  constraints. Coverage has a roadmap answer (recipe library, phased);
-  onboarding currently has none (paperpull phases 1/4 are out of scope for
-  now; the recipe library contributes partially via provider discovery).
+- **Invest** — Onboarding (30) and Provider coverage (40) remain the growth
+  constraints; **Safety (25) is a new third gap** the competitor analysis
+  reveals — the enforced read-only guarantee is a marketed trust feature
+  PaperPull has and BC lacks (no control-word blocklist / document allowlist /
+  deny-by-default / repo-wide safety test); actionable as a recipe-contract
+  extension. Coverage has a roadmap answer (recipe library, phased); onboarding
+  currently has none (paperpull phases 1/4 are out of scope for now; the recipe
+  library contributes partially via provider discovery).
 - **Keep** — Reliability / Security / Foundation / Contributor UX lead the
   comparable set; the queue (#68, #71, #62, #64, #60) shores up those 70–85s.
 - **Caveat** — where no comparable does the job at all, a high score

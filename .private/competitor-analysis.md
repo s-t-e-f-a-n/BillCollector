@@ -212,4 +212,5 @@ portability:
 - RPA use cases — UiPath community + bank statement download/reconciliation case
   studies; Power Automate; Automation Anywhere; Blue Prism; GenRPA/Jinbay
 - BC baseline — README.md, doc/RECIPE_METHODS.md (C3 method contract),
-  .kilo/plans/1796565013382-post-v07-community-triage.md (scorecard)
+  .kilo/value-scorecard.md (value scorecard; migrated from
+  .kilo/plans/1796565013382-post-v07-community-triage.md on 2026-12-06)

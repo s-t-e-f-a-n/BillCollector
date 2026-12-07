@@ -1,9 +1,9 @@
 # Plan: PR #72 review — NetCologne MeineKundenwelt recipe (andywcgn)
 
-> Status: INTEGRATING (2026-12-06) — S5 code checks green on the dirty `dev`
-> tree (validate_recipe PASS; regression VERDICT: PASS, 7 scenarios / 8
-> PDFs); recorded deployment skip pending user confirmation at the S5 gate;
-> status flips to VALIDATED on confirmation.
+> Status: VALIDATED (2026-12-07) — S5 gate confirmed by the user (recorded
+> deployment skip accepted); S6 documentation in place (CHANGELOG bullet
+> confirmed; no README / CONTRIBUTING change); tree still dirty for the S7
+> commits.
 
 ## PR metadata
 
@@ -146,8 +146,9 @@ Expected conflicts: none (new file; the CHANGELOG merge is manual).
 Not deployment-relevant (no `Dockerfile`, `.dockerignore`,
 `install_docker-image.sh`, `deploy_remote.sh`, `BillCollector.sh` or app
 runtime configuration change) → skipped per the S5 trigger rule. Skip
-user-confirmed at the S5 gate. No Docker build / canary / smoke run is
-triggered for this recipe-only change.
+user-confirmed 2026-12-07 (S5 gate). No Docker build / canary / smoke run
+is triggered for this recipe-only change; S7 may commit and promote the
+exact tree.
 
 ## Out of scope
 
@@ -162,9 +163,8 @@ triggered for this recipe-only change.
 
 ## Open questions
 
-- None pending the user's decision on the verdict + integration plan (S2 gate).
-  No README / CONTRIBUTING change is planned (matches the #65/#66/#67
-  precedent; the README does not list providers).
+- None. S6 gate pending: user confirmation of the documentation state
+  (one CHANGELOG bullet, no README / CONTRIBUTING change).
 
 ## Stage log
 
@@ -197,6 +197,13 @@ triggered for this recipe-only change.
   expectations matched (the 3 failing pairs fail as expected). ruff
   (F821, E4/E7/E9) + bandit on changed files: nothing new (no Python
   changed; YAML/MD not linted). Deployment-process validation: recorded
-  skip (not deployment-relevant per the S5 trigger rule) — user
-  confirmation pending at the S5 gate; Status flips to VALIDATED on
-  confirmation.
+  skip (not deployment-relevant per the S5 trigger rule).
+- S5 gate (2026-12-07): user confirmed the recorded deployment skip;
+  Status INTEGRATING → VALIDATED.
+- S6 (2026-12-07): documentation in place — the one CHANGELOG bullet
+  (applied S4, wording confirmed S3) sits under `## [Unreleased]` →
+  `### Added` after the CC Genevois bullet; no README / CONTRIBUTING
+  change (no user-visible behavior or contributor-rule change; the README
+  does not list providers — #65/#66/#67 precedent). Plan doc carries the
+  validation results + integration details. Tree still dirty for the S7
+  commits.

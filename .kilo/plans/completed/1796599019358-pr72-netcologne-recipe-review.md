@@ -1,9 +1,10 @@
 # Plan: PR #72 review — NetCologne MeineKundenwelt recipe (andywcgn)
 
-> Status: VALIDATED (2026-12-07) — S5 gate confirmed by the user (recorded
-> deployment skip accepted); S6 documentation in place (CHANGELOG bullet
-> confirmed; no README / CONTRIBUTING change); tree still dirty for the S7
-> commits.
+> Status: DELIVERED (2026-12-07) — S7: commits `2a78e84` (recipe) +
+> `d8d734d` (CHANGELOG) pushed to Gitea `dev`, promoted ff-only to Gitea
+> `main` (`d8d734d`), GitHub mirror `a172f43` (public gate PASS); PR #72
+> closed without merge at 2026-12-07T06:14:09Z with the user-confirmed
+> close comment (id `7473585358`); no related issues to close.
 
 ## PR metadata
 
@@ -163,8 +164,7 @@ exact tree.
 
 ## Open questions
 
-- None. S6 gate pending: user confirmation of the documentation state
-  (one CHANGELOG bullet, no README / CONTRIBUTING change).
+- None. Delivered; see the S7 stage-log entry.
 
 ## Stage log
 
@@ -205,5 +205,16 @@ exact tree.
   `### Added` after the CC Genevois bullet; no README / CONTRIBUTING
   change (no user-visible behavior or contributor-rule change; the README
   does not list providers — #65/#66/#67 precedent). Plan doc carries the
-  validation results + integration details. Tree still dirty for the S7
-  commits.
+  validation results + integration details.
+- S7 (2026-12-07): prerequisite green (tree byte-identical to the
+  S5-validated content — recipe blob `2fa45b95`, the single confirmed
+  CHANGELOG bullet, no other change; PR head `07fd9093…` unchanged;
+  deployment skip user-confirmed at S5). Commits `2a78e84` (recipe) +
+  `d8d734d` (CHANGELOG bullet) pushed to Gitea `dev`; promoted to Gitea
+  `main` ff-only (`e9b89b06` → `d8d734d`); GitHub mirror `sync_github.sh`
+  → `a172f43` (public gate PASS: no private paths, `.github` =
+  ISSUE_TEMPLATE + `workflows/publish.yml` only, recipe + bullet present,
+  CHANGELOG blob byte-identical). PR #72 closed **without merge** at
+  2026-12-07T06:14:09Z with the user-confirmed close comment (id
+  `7473585358`). No related issues to close (the PR references none).
+  Status DELIVERED.

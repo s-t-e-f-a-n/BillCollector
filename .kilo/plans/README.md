@@ -17,14 +17,10 @@ paths, so a moved file gains the `completed/` prefix.
 
 - `1796565013382-post-v07-community-triage.md` — post-v0.7 triage (notes
    inbox, community PR/issue queue, roadmap refinements); Tasks 1/2/5 done,
-   the GitHub queue (Task 3) in progress 3/9 — PR #65 Freebox, PR #66 Fulli
-   and PR #67 CC Genevois delivered 2026-12-06 (all closed without merge,
-   on Gitea `dev`/`main` and the GitHub mirror); Task 4 (#52 reply)
-   awaiting user review.
-- `1796599019358-pr72-netcologne-recipe-review.md` — PR #72 NetCologne
-   MeineKundenwelt recipe review (andywcgn, new contributor); S3 confirmed
-   as-is, status INTEGRATING (queue Task 3, item 4; one new recipe file +78
-   + CHANGELOG bullet to apply in S4, tree left dirty for S5).
+   the GitHub queue (Task 3) in progress 4/9 — PR #65 Freebox, PR #66 Fulli
+   and PR #67 CC Genevois delivered 2026-12-06, PR #72 NetCologne delivered
+   2026-12-07 (all closed without merge, on Gitea `dev`/`main` and the
+   GitHub mirror); Task 4 (#52 reply) awaiting user review.
 
 ## Roadmap (on hold)
 
@@ -67,7 +63,10 @@ without merge with the publication-routine close comment; Gitea `d94d3d76`,
 mirror `a2b5ac3e`), the PR #67 CC Genevois recipe review (delivered
 2026-12-06 — recipe applied byte-identical, S5 green, closed without merge
 with the publication-routine close comment; Gitea `e9b89b06`, mirror
-`4343f927`), the closing drive
+`4343f927`), the PR #72 NetCologne recipe review (delivered
+2026-12-07 — recipe applied byte-identical, S5 green, closed without merge
+with the publication-routine close comment; Gitea `d8d734d`, mirror
+`a172f43`), the closing drive
 (Phases 1–5 done 2026-12-03 —
 4.2 kabeldeutschland + 4.1 buhl converted to the phased `login` method,
 runs 57/58 + 59/60; datev/nuernberger/winsim stay legacy per user decision

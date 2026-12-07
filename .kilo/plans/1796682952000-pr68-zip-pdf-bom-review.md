@@ -1,7 +1,7 @@
 # Plan: PR #68 review — UTF-8 BOM in ZIP PDF members (flowcool)
 
-> Status: AWAITING-DECISION (2026-12-07) — S1 review complete; verdict approve;
-> awaiting the S3 proposal confirmation.
+> Status: INTEGRATING (2026-12-07) — S4 applied the 3 confirmed hunks +
+> CHANGELOG bullet on `dev`; tree left dirty (uncommitted) for S5 validation.
 
 ## PR metadata
 
@@ -195,8 +195,12 @@ runtime configuration (INI keys, `.env` handling). Recorded as
   maintainer-side `CHANGELOG.md` `### Fixed` subsection + one bullet; single
   commit `fix: archives — accept UTF-8 BOM before %PDF- in ZIP PDF members
   (PR #68, flowcool)`). User confirmed as-is.
-- S3 (2026-12-07): proposal presented (3 hunks applied from `refs/pr/68`;
-  the 121 private-path deletions skipped as comparison artifacts;
-  maintainer-side `CHANGELOG.md` `### Fixed` subsection + one bullet; single
-  commit `fix: archives — accept UTF-8 BOM before %PDF- in ZIP PDF members
-  (PR #68, flowcool)`). User confirmed as-is.
+- S4 (2026-12-07): preflight green (clean tree; `git ls-remote github
+  refs/pull/68/head` = `7b0d712…` unchanged since S1; all 3 hunks re-verified
+  via `git apply --check --3way` against `dev`). Applied the single real
+  commit `7b0d712`'s hunks to `dev`: `apps/billcollector/archives.py`,
+  `doc/RECIPE_AUTHORING.md` (ZIP contract line, landed at L184 after dev's
+  added protected-login section), `tests/test_bc_archives.py` (new BOM
+  preservation test + one rejection-table entry). Added the maintainer-side
+  `CHANGELOG.md` `### Fixed` bullet (issue #69). Tree left dirty (uncommitted)
+  for S5 validation.

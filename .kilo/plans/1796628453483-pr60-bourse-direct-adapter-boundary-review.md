@@ -305,3 +305,13 @@ skip).
   User confirmed the deployment-validation result at the S5 gate (2026-12-07)
   -> Status: VALIDATED. The tree stays dirty until S7 commits; S6
   (documentation) is next.
+- S6 (2026-12-07): documentation pass on the exact S5 tree. CHANGELOG
+  `## [Unreleased]` -> `### Added` carries the S3-confirmed bullet (applied in
+  S4, wording unchanged, public-safe, references issue #51). The README
+  Recipe-editor line links the boundary doc (applied in S4). CONTRIBUTING.md
+  needs no change: its Shared-interfaces rule is generic (the recipe-contract
+  process is unchanged and was followed via issue #59). The three new public
+  files (boundary module, boundary doc, test suite) scanned clean for private
+  references (Gitea host, NAS paths, LAN addresses, private dirs). The plan
+  doc already records validation + integration details (S5). Awaiting user
+  confirmation of the docs (S6 gate) before S7.

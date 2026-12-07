@@ -42,7 +42,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   "Vaultwarden and Bitwarden" section documents the Bitwarden API sync-cache
   behavior - credential changes made in the Vaultwarden Web UI can be served
   stale, and a forced resync
-  (`curl -sX POST "$BW_API_URL/sync?force=true"`) picks them up.
+   (`curl -sX POST "$BW_API_URL/sync?force=true"`) picks them up.
+
+### Fixed
+
+- The opt-in `unpack: pdf` ZIP transport accepts a UTF-8 byte order mark
+  immediately before the `%PDF-` signature in the single member and
+  preserves the original member bytes, including the marker. (issue #69)
 
 ## [v0.7] - 2026-12-06
 

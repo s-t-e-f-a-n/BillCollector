@@ -1,7 +1,7 @@
 # Plan: PR #68 review — UTF-8 BOM in ZIP PDF members (flowcool)
 
-> Status: INTEGRATING (2026-12-07) — S4 applied the 3 confirmed hunks +
-> CHANGELOG bullet on `dev`; tree left dirty (uncommitted) for S5 validation.
+> Status: VALIDATED (2026-12-08) — S5 validation all green on the exact dev
+> tree; deployment skip user-confirmed; tree still dirty for S6/S7.
 
 ## PR metadata
 
@@ -164,12 +164,27 @@ manual work is the maintainer-side CHANGELOG bullet).
 - Scope: opt-in transport change touching the recipe-contract surface (the
   `unpack: pdf` documented behavior) → the PR suite + full regression.
 
+## Validation results (S5, 2026-12-08, dev `35a6570` + the 4 dirty files)
+
+- `apps/.venv/bin/python -m unittest tests.test_bc_archives -v` → Ran 17
+  tests, OK (skipped=1: browser loopback test), including the new
+  `test_utf8_bom_before_pdf_signature_is_preserved`.
+- `apps/.venv/bin/python -m pytest -q tests/test_bc_archives.py` (the PR's
+  own command) → 16 passed, 1 skipped, 34 subtests passed.
+- `apps/.venv/bin/python tests/run_regression.py --ini
+  tests/bc_regression.ini` → VERDICT: PASS, 7/7 scenarios matched, exactly
+  the 8 expected PDFs, exit 0.
+- `apps/.venv/bin/ruff check --select F821,E4,E7,E9
+  apps/billcollector/archives.py` → all checks passed;
+  `apps/.venv/bin/bandit -q apps/billcollector/archives.py` → no findings.
+
 ## Deployment validation
 
 **Not triggered** — the PR touches none of `Dockerfile`, `.dockerignore`,
 `BillCollector.sh`, `install_docker-image.sh`, `deploy_remote.sh` or app
 runtime configuration (INI keys, `.env` handling). Recorded as
-"not deployment-relevant"; the S5 user gate records this skip.
+"not deployment-relevant". User-confirmed at the S5 gate (2026-12-08): the
+skip is accepted; no image build / canary check / smoke run required.
 
 ## Out of scope
 
@@ -204,3 +219,9 @@ runtime configuration (INI keys, `.env` handling). Recorded as
   preservation test + one rejection-table entry). Added the maintainer-side
   `CHANGELOG.md` `### Fixed` bullet (issue #69). Tree left dirty (uncommitted)
   for S5 validation.
+- S5 (2026-12-08): validation all green on the exact dev tree (`35a6570` +
+  the 4 dirty integrated files): archive suite 17 OK (1 browser skip) incl.
+  the new BOM test; PR command 16 passed + 34 subtests; full regression
+  VERDICT: PASS (7/7 scenarios, 8 PDFs, exit 0); ruff (F821, E4/E7/E9) +
+  bandit clean on `archives.py`. Deployment-process validation skip
+  user-confirmed (gate, 2026-12-08). Status VALIDATED.

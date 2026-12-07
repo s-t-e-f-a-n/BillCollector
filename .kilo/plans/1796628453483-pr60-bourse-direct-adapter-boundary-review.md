@@ -1,7 +1,9 @@
 # Plan: PR #60 review — Bourse Direct engine adapter boundary (flowcool)
 
 > Status: INTEGRATING (2026-12-07) — S4 selective integration applied on
-> Gitea `dev` (14 files); tree left dirty for S5 validation.
+> Gitea `dev` (14 files); S5 validation executed and green (2026-12-07);
+> awaiting user confirmation of the deployment-validation result (S5 gate)
+> before Status: VALIDATED.
 
 ## PR metadata
 
@@ -194,11 +196,50 @@ Expected conflicts: none beyond the two manual files (re-applied, not merged).
 ## Deployment validation
 
 **Triggered** — the PR modifies the `Dockerfile` (the `chmod go-w` RUN line).
-Per the S5 trigger rule, deployment-process validation is required: build the
-Docker image on a Docker-capable host, then run a canary + smoke on the NAS
-target. Docker is unavailable in the WSL2 dev environment, so this runs on the
-NAS / a Docker-capable host per the deploy skill, and the skip/execute decision
-must be user-confirmed at the S5 gate before S7 commits and promotes.
+Per the S5 trigger rule, the full deployment-process block ran. Docker is
+unavailable in the WSL2 dev environment; the NAS is the Docker-capable host.
+User decision at the S5 gate (2026-12-07): **run on the NAS** (execute, not
+skip).
+
+**Executed 2026-12-07 (S5 session), all steps green:**
+
+- Host: NAS `192.168.1.99` (Docker 29.10.1 + BuildKit; root via existing
+  batch-mode SSH). Validated tree: the exact S4 working tree on Gitea `dev`
+  `e668901` + the uncommitted S4 application (14 files); deterministic content
+  hash (tar, `--sort=name`, private paths excluded)
+  `c2910de8fab6d50b119973e78d29f2e4bd9f768ec91bdde667721a87f7cb45fc`;
+  transferred as a ~5.5 MB tar to a scratch dir `/tmp/bc-s5-pr60` (excluded:
+  `.git`, `.kilo`, `.private`, `.vscode`, `openwiki`, `AGENTS.md`,
+  `.openwikiignore`, `.github`, `.env`, `apps/.env`, `apps/db`,
+  `apps/Downloads`, `apps/data`, `apps/browser`, `apps/recipes`, `apps/.venv`,
+  `apps/.bc.lock`, `apps/bc.log*`, `__pycache__`, `.pytest_cache`).
+- Shell scripts: none changed in this PR → `bash -n` step N/A.
+- Build: `SKIP_MOUNT_SETUP=1 bash install_docker-image.sh` → **Build
+  successful** (image `sha256:caab2d76bafba76e969bca0176aae5910c274fef8ea8a7aede1cb91f650abda6`,
+  tagged `billcollector:latest` during the run; pip/playwright layers from the
+  v0.7 build cache, only the `COPY apps/` + chmod + metadata layers rebuilt;
+  build log retained at `/tmp/bc-s5-build.log` on the NAS). The production
+  container was untouched throughout (it keeps its running image until a
+  restart; the original `latest` image id
+  `sha256:ebb3243a585e57bc1498b59aa4922414e8189dd1040585d0ee95171612020471`
+  was saved first and the tag restored after the run — `docker ps` post-cleanup
+  shows `billcollector` up 32 h, healthy, on `ebb3243a…`).
+- Canary: `python3 tests/check_docker_context.py` → exit 0, **Docker context:
+  18 private canaries excluded, 5 source files retained**. (The pr-review
+  skill's S5 text expected "19" — stale: `78f5902` (2026-10-12) removed the
+  `apps/.bc_ui_run.json` canary, 19→18; the skill text was fixed in the same
+  doc pass.)
+- Smoke: separate container `bc-s5-smoke` (name/port isolated from
+  production: `18767:8000`, fresh 1000:1000-owned temp dirs for
+  Downloads/db/data/profiles/recipes, production `apps/.env` mounted
+  read-only, `--init` + the `docker/chromium-seccomp.json` security opt,
+  `billcollector:s5-pr60 python3 -m billcollector serve`) → daemon started
+  (`serve started: scheduler running, 0 orphan run(s) interrupted`),
+  `GET /_alive` → `ok` within 5 s, then stopped and removed.
+- Cleanup: smoke container removed, `latest` tag restored to the pre-run v0.7
+  image, the `s5-pr60` tag and scratch dirs removed from the NAS; the
+  validation image `caab2d76…` no longer exists on the host (evidence: this
+  record + the retained build log).
 
 ## Out of scope
 
@@ -236,3 +277,31 @@ must be user-confirmed at the S5 gate before S7 commits and promotes.
   L2414+L2481); CHANGELOG bullet appended after the NetCologne entry. py_compile
   OK on all 8 changed Python files. Tree left dirty (uncommitted) for S5;
   status INTEGRATING.
+- S5 (2026-12-07): validation on the exact dirty dev tree (content hash
+  `c2910de8…45fc`), all green:
+  - Boundary test suite `tests/test_bc_bourse_direct_boundary.py`: **26/26
+    passed** (20.3 s; headless Chromium + local HTTP server + isolated DBs).
+  - Full regression `tests/run_regression.py --ini tests/bc_regression.ini`:
+    **VERDICT: PASS** — 7 scenarios / 8 PDFs, all expectations matched
+    (harness exit 0; `sys.exit(0 if all_ok else 1)`).
+  - ruff (F821, E4/E7/E9) on all 8 changed/new Python files: nothing new —
+    the only hits are 3 pre-existing in `BillCollectorServices_pw.py`
+    (E402/E711/E701, identical at `dev` HEAD).
+  - bandit (worktree vs `dev` HEAD baseline): nothing new in production code;
+    new-file findings only in the test suite (B101 asserts — same as the
+    pre-existing `test_bc_calendar.py` baseline — and B105 on the `'synthetic'`
+    fixture name, false positive). `bourse_direct_boundary.py` itself: zero
+    findings.
+  - Schema/CheckRecipe: `validate_recipe` over all 19 shipped recipes → 0
+    failures; the shipped boundary suite additionally proves
+    `validate_recipe` accepts the `bourse_direct` recipe and rejects the
+    corrupt-adapter variants.
+  - Deployment-process block (triggered: Dockerfile) — user-confirmed
+    "run on the NAS" at the S5 gate; executed on `192.168.1.99`: build
+    successful (`caab2d76…`), canary check exit 0 (18 excluded / 5 retained),
+    smoke container daemon up + `/_alive` ok, full cleanup with the
+    pre-run v0.7 `latest` image restored (see Deployment validation).
+  - Skill doc fix: pr-review S5 canary expectation 19→18 (stale since
+    `78f5902`).
+  Awaiting the user's confirmation of the deployment-validation result (S5
+  gate) before Status: VALIDATED; the tree stays dirty until S7 commits.

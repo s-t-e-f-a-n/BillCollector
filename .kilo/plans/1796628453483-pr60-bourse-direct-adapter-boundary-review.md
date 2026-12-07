@@ -2,7 +2,9 @@
 
 > Status: VALIDATED (2026-12-07) — S4 selective integration applied on Gitea
 > `dev` (14 files, tree dirty until S7); S5 validation executed and green,
-> deployment block user-confirmed at the S5 gate. Next: S6 documentation.
+> deployment block user-confirmed at the S5 gate; S6 documentation user-
+> confirmed at the S6 gate. Next: S7 (commit + push, Gitea first, then
+> GitHub mirror, PR close + issue handling).
 
 ## PR metadata
 
@@ -313,5 +315,14 @@ skip).
   process is unchanged and was followed via issue #59). The three new public
   files (boundary module, boundary doc, test suite) scanned clean for private
   references (Gitea host, NAS paths, LAN addresses, private dirs). The plan
-  doc already records validation + integration details (S5). Awaiting user
-  confirmation of the docs (S6 gate) before S7.
+   doc already records validation + integration details (S5). User confirmed
+   the docs at the S6 gate (2026-12-07) -> S6 complete. Next: S7 (commit +
+   push, Gitea first, then GitHub mirror, PR close + issue handling). S7
+   preflight note: since the S5 user confirmation the tree moved only via
+   doc-only `.kilo/` commits (e6656de, 9b49098, cc87082, f986e5f) — no
+   app-content change; verify the working-tree content hash still matches
+   `c2910de8fab6d50b119973e78d29f2e4bd9f768ec91bdde667721a87f7cb45fc`
+   before committing. PR #60 body re-checked 2026-12-07: still open, head
+   unchanged at `3388d996…`, no "Closes" keyword (references #59/#51), so
+   issue handling at S7.5 is: close #59 (boundary delivered) with comment,
+   leave #51 open (provider recipe acceptance not yet met) with comment.

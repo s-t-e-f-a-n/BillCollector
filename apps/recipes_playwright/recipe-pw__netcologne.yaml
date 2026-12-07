@@ -1,0 +1,78 @@
+$schema: recipe-pw-schema.yaml
+services:
+- serviceName: netcologne
+  description: 'NetCologne MeineKundenwelt — aktuellste Rechnung herunterladen'
+  steps:
+  - step: 1
+    description: 'Portal öffnen'
+    methods:
+    - method: goto
+      arguments:
+      - url: "https://meinekundenwelt.netcologne.de"
+  - step: 2
+    description: 'Cookie-Banner wegklicken (optional, Cookiebot)'
+    graceful: true
+    methods:
+    - method: locator
+      arguments:
+      - selector: "#CybotCookiebotDialogBodyLevelButtonLevelOptinAllowAll"
+    - method: click
+  - step: 3
+    description: 'Kundennummer eingeben (graceful: schon eingeloggt → kein Formular sichtbar)'
+    graceful: true
+    methods:
+    - method: locator
+      arguments:
+      - selector: "#username"
+    - method: fill
+      arguments:
+      - value: "{{USERNAME}}"
+  - step: 4
+    description: 'Passwort eingeben (graceful)'
+    graceful: true
+    methods:
+    - method: locator
+      arguments:
+      - selector: "#password"
+    - method: fill
+      arguments:
+      - value: "{{PASSWORD}}"
+  - step: 5
+    description: 'Anmelden (graceful)'
+    graceful: true
+    methods:
+    - method: locator
+      arguments:
+      - selector: "[name=submit]"
+    - method: click
+  - step: 6
+    description: 'Rechnungsseite aufrufen'
+    methods:
+    - method: goto
+      arguments:
+      - url: "https://meinekundenwelt.netcologne.de/rechnungen"
+  - step: 7
+    description: 'Download-Button klicken (öffnet PDF-Link)'
+    methods:
+    - method: locator
+      arguments:
+      - selector: "[data-e2e='btn-landline-download']"
+    - method: first
+    - method: click
+  - step: 8
+    description: 'PDF herunterladen'
+    methods:
+    - method: expect_download
+    steps:
+    - step: 9
+      description: ''
+      methods:
+      - method: locator
+        arguments:
+        - selector: "[data-e2e='link-billing-download-invoice-landline-pdf']"
+      - method: first
+      - method: click
+  - step: 10
+    description: 'Fertig'
+    methods:
+    - method: close

@@ -1,9 +1,8 @@
 # Plan: PR #60 review — Bourse Direct engine adapter boundary (flowcool)
 
-> Status: INTEGRATING (2026-12-07) — S4 selective integration applied on
-> Gitea `dev` (14 files); S5 validation executed and green (2026-12-07);
-> awaiting user confirmation of the deployment-validation result (S5 gate)
-> before Status: VALIDATED.
+> Status: VALIDATED (2026-12-07) — S4 selective integration applied on Gitea
+> `dev` (14 files, tree dirty until S7); S5 validation executed and green,
+> deployment block user-confirmed at the S5 gate. Next: S6 documentation.
 
 ## PR metadata
 
@@ -303,5 +302,6 @@ skip).
     pre-run v0.7 `latest` image restored (see Deployment validation).
   - Skill doc fix: pr-review S5 canary expectation 19→18 (stale since
     `78f5902`).
-  Awaiting the user's confirmation of the deployment-validation result (S5
-  gate) before Status: VALIDATED; the tree stays dirty until S7 commits.
+  User confirmed the deployment-validation result at the S5 gate (2026-12-07)
+  -> Status: VALIDATED. The tree stays dirty until S7 commits; S6
+  (documentation) is next.

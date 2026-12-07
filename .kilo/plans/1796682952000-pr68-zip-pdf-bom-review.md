@@ -225,3 +225,9 @@ skip is accepted; no image build / canary check / smoke run required.
   VERDICT: PASS (7/7 scenarios, 8 PDFs, exit 0); ruff (F821, E4/E7/E9) +
   bandit clean on `archives.py`. Deployment-process validation skip
   user-confirmed (gate, 2026-12-08). Status VALIDATED.
+- S6 (2026-12-08): docs — the CHANGELOG `## [Unreleased]` → `### Fixed`
+  bullet (issue #69) was applied at S4 with the S3-confirmed wording;
+  `README.md` L451 stays generic ("save one bounded regular PDF from a ZIP
+  transport") and links to the ZIP transport contract in
+  `doc/RECIPE_AUTHORING.md` (updated by the PR) → no README/CONTRIBUTING
+  change needed. Validation results + integration details recorded above.

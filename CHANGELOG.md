@@ -25,6 +25,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   invoice identity (the displayed invoice number) and the PDFs are
   downloaded with the bounded `download_all` action using opt-in
   incremental download keys.
+- NetCologne recipe (PR #72, andywcgn): downloads the latest landline
+  billing invoice from the MeineKundenwelt subscriber portal; a graceful
+  login flow (cookie-banner dismiss plus optional customer-number/password
+  sign-in) precedes a two-step `expect_download` download (open the
+  download button, then trigger the invoice PDF link).
 
 ### Changed
 

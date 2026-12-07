@@ -1,0 +1,224 @@
+# Plan: PR #60 review — Bourse Direct engine adapter boundary (flowcool)
+
+> Status: AWAITING-DECISION (2026-12-07)
+
+## PR metadata
+
+- PR: [#60 "Add the accepted Bourse Direct engine adapter
+  boundary"](https://github.com/s-t-e-f-a-n/BillCollector/pull/60)
+- Author: flowcool
+- Head: `3388d996d898a19ade40991d250b2f3103ab131b` (branch
+  `feature/upstream-bourse-direct-adapter-86`; a merge commit, parents
+  `35fd7d8` + `20f18de`; fetched as `refs/pr/60`; re-checked
+  2026-12-07, unchanged)
+- Base (configured): `s-t-e-f-a-n:main` @
+  `a172f43ef75534ce3bc65c2af79264f0fac32599` (current mirror tip); real branch
+  point (merge-base with `github/main`):
+  `0a81a8cec77ec2b8096fb6b7470bbecb3d96965a` (pre-strip mirror state that still
+  carried the maintainer-private paths)
+- Issue refs: #59 (the accepted boundary — maintainer comment
+  2026-11-04T23:08:24Z defines the contract); #51 (the Bourse Direct provider
+  recipe, blocked until this lands)
+- Local state at review (2026-12-07): `dev` =
+  `52e1850` (clean tree, == `origin/dev`); Gitea `main` =
+  `d8d734d`; `github/main` = `a172f43`
+- Queue position: item 5 of the post-v0.7 GitHub queue (triage plan
+  `1796565013382-post-v07-community-triage.md`, Task 3); value: engine
+  boundary (unblocks the Bourse Direct provider, issue #51).
+
+## Verdict
+
+**Approve with maintainer changes** — the contribution is the accepted Bourse
+Direct engine adapter boundary (issue #59): a new adapter module, its boundary
+doc, and a test suite, plus the engine wiring (collection action, reserved
+method, notice/schema acceptance, runner dispatch, legacy-runner refusal) and
+the Dockerfile mode-normalization for the trusted catalog source. The adapter
+module is accepted as-is (it implements the #59 contract point-for-point); the
+"maintainer changes" are the selective file-level application onto Gitea `dev`
+(14 files: 3 new, 5 clean, 4 no-overlap hunk, 2 manual) with the manual work
+confined to `runner.py` (6 interleaved insertions) and `CHANGELOG.md` (one
+re-placed bullet), plus the F3 doc-line reflow applied during integration. No
+merge of the PR head — the Gitea lineage is untouched by the PR ref.
+
+## Verified facts
+
+- `bourse_direct_boundary.py` implements the #59 accepted boundary
+  point-for-point: fixed catalog path `config.RECIPE_DIR/bourse_direct_adapter.py`
+  (uid + mode check, no group/world write); literal `CHAINS` via
+  `ast.literal_eval` (no import/exec at the gates); C3 `validate_method_recipe`
+  with reserved methods prohibited; source frozen before display/vault/browser;
+  one standalone `bourse_direct` after `native_login_proven`; the `_months`
+  window; a single deadline; same-origin no-redirect 200 ≤20MiB `%PDF-` reads
+  (2×max_items cap); sanitized originals saved ≤offered; redacted failures
+  (`CollectionError` with a fixed message `from None`, `RunInterrupted`
+  propagates); unchanged `task_id:sha256` at-least-once delivery; the legacy
+  runner refuses the action.
+- `prepare(recipe)` (L106) walks the recipe for the standalone `bourse_direct`
+  action, validates options (account_type PEA/PEA-PME, max_months≤120,
+  max_items≤200, timeout_ms≤7200000), requires exactly one preceding native
+  login with final-session proof, and returns `candidate()` — or `None` when no
+  adapter step is present, so auto non-adapter tasks are unaffected.
+  `collect(ctx, spec, options, save_download)` (L261) execs the trusted
+  `CHAINS` with a deep-copied options and a bounded same-origin no-redirect read
+  loop.
+- `runner.py` — 6 insertions, anchors verified on `dev`:
+  1. L104 `_COLLECTION_METHODS` frozenset → add `"bourse_direct"`.
+  2. L1561 `transform_step_to_json` method list → add `"bourse_direct"`.
+  3. L1678 `_process_step` →
+     `if previous_result is bcs.page and method_name != 'bourse_direct':`.
+  4. L1732 `_collection_actions` → add the `bourse_direct(_root, options)`
+     closure (raises unless `ctx.native_login_proven`, then calls
+     `collect(ctx, ctx.bourse_direct_candidate, options, save_download)`) plus
+     the `"bourse_direct": bourse_direct,` dict entry (dispatch dict
+     L1820–1824).
+  5. L2117–2124 `_execute_login` `proven()` → add
+     `ctx.native_login_proven = True` after the `login_succeeded` check, before
+     `return True`.
+  6. L2397–2402 `_run_task` → inside the `if task["mode"] != "manual":` gate,
+     after the `validate_variable_recipe` block, add a `prepare(recipe)`
+     try/except that sets `adapter_candidate`; and at L2465 (the non-manual
+     `else:` branch) add `ctx.bourse_direct_candidate = adapter_candidate` after
+     `ctx.bcs.date_context = dates`. `adapter_candidate` is assigned in the same
+     gate it is referenced — no scoping issue.
+- `collection.py`: `bourse_direct` added to `COLLECTION_ACTION_METHODS`;
+  `validate_terminal_action` special-cases `bourse_direct` (standalone, index 0).
+- `methods.py`: `bourse_direct` added to `_RESERVED`; `validate_method_recipe`
+  invokes `prepare()` (lazy import, no cycle).
+- `notice.py`: `validate_notice_recipe` accepts the `bourse_direct` download
+  step.
+- `recipe-pw-schema.yaml`: `bourse_direct` is standalone (no nested steps),
+  `graceful: false`, with a `bourseDirectMethod` definition.
+- `BillCollectorServices_pw.py` (legacy runner): `bourse_direct` added to the
+  nested-reject set + the terminal action set; refused via the "requires a
+  locator prefix" `fail_step`.
+- `Dockerfile`: a `RUN find /apps/recipes_playwright -name
+  'bourse_direct_adapter.py' -exec chmod go-w {} +` after the `/apps` chown
+  (normalizes the trusted catalog source's mode even under a group-writable
+  umask).
+- `README.md`: the Recipe-editor line gains a link to the new boundary doc.
+- `doc/RECIPE_METHODS.md`: "Six" → "Seven" reserved methods, `bourse_direct`
+  appended to the reserved list + a doc link.
+- `tests/test_bc_calendar.py`: `test_detachment_is_not_success` match broadened
+  from `'timeout'` to `'(total timeout expired|browser operation failed)'`
+  (both detachment failure modes fail closed).
+- The 3 new files are absent on `dev` (clean additions); the 5 clean files are
+  `dev`==merge-base (PR-head content applies byte-for-byte); the 4 no-overlap
+  files diverged only in regions the PR does not touch; the 2 manual files
+  (`runner.py`, `CHANGELOG.md`) require interleaved work.
+- Process: issues #59 and #51 are referenced; the engine/recipe contract was
+  agreed in #59 before code (maintainer comment 2026-11-04T23:08:24Z);
+  verification + proof shipped (the 412-line test suite); AI assistance
+  disclosed; no secrets (manual scan — GHAS is not enabled on the mirror); no
+  new network exposure beyond the public portal (same-origin, no-redirect reads
+  only).
+- Cross-PR: 5 open PRs (#71 ntfy, #68 BOM, #64 noVNC, #62 build, #60) are all
+  re-based on `a172f43` (updated 2026-12-07T05:58:21Z). #68 touches
+  `collection.py` and #62 touches `Dockerfile` — both files this PR also
+  modifies; a pre-image re-check runs when each is processed. Issue #51 (the
+  provider recipe) is blocked until #60 lands.
+
+## Code review findings
+
+- F1 (minor): the Dockerfile `chmod go-w` targets
+  `recipes_playwright/bourse_direct_adapter.py`, which is **not** added in this
+  PR — it is the operator-installed trusted catalog source. The `find` matches
+  nothing at build time (a forward-looking no-op); the boundary doc states the
+  operator installs and owns the file.
+- F2 (info, gating verified): `prepare()` is manual-gated (it runs only inside
+  `if task["mode"] != "manual":`) and returns `None` for non-bourse_direct
+  recipes, so auto non-adapter tasks are unaffected; `adapter_candidate` is
+  assigned in the same gate it is referenced (the non-manual `else:` branch), so
+  there is no scoping issue.
+- F3 (nit): `doc/RECIPE_METHODS.md` renders the adapter link on its own
+  mid-sentence line; the maintainer reflows the line during application.
+- F4 (nit): the PR body and the boundary doc list the test suite slightly
+  differently (wording only).
+- F5 (info): the shipped test suite is real (headless Chromium + a local HTTP
+  server + a real DB), 412 lines.
+
+## Risks
+
+- Head drift: S4 preflight re-checks `git ls-remote github
+  refs/pull/60/head` against `3388d99…`; a moved head re-runs S1.
+- `dev` drift: the 4 no-overlap files were verified against the merge-base at
+  S1; S4 re-checks each — a dev-side change landing in the same region
+  re-triggers a manual merge for that file.
+- #68/#62 file overlap: both later-queue PRs modify files this PR also modifies
+  (`collection.py`, `Dockerfile`); whichever lands first re-bases the other —
+  pre-image re-check at each S4.
+- #51 dependency: the Bourse Direct provider recipe (issue #51) is blocked on
+  this boundary landing; it must not be integrated before #60.
+- The trusted catalog source (`bourse_direct_adapter.py`) is operator-installed
+  and not part of the repo; the adapter execs it (`#nosec B102`). A compromised
+  or misconfigured operator file is outside the repo's control — the mode/uid
+  gate and the `ast.literal_eval` `CHAINS` gate bound the exposure, and the
+  boundary doc states the operator installs and owns the file.
+
+## Integration plan (per file)
+
+| File | Action | Notes |
+|---|---|---|
+| `apps/billcollector/bourse_direct_boundary.py` | apply from `refs/pr/60` | new adapter module (accepted as-is per #59); absent on `dev` |
+| `doc/BOURSE_DIRECT_ADAPTER.md` | apply from `refs/pr/60` | new boundary doc; absent on `dev` |
+| `tests/test_bc_bourse_direct_boundary.py` | apply from `refs/pr/60` | new 412-line test suite (Chromium + local HTTP server + real DB); absent on `dev` |
+| `apps/billcollector/collection.py` | apply from `refs/pr/60` | `dev`==merge-base; `bourse_direct` in `COLLECTION_ACTION_METHODS` + terminal-action special case |
+| `apps/billcollector/methods.py` | apply from `refs/pr/60` | `dev`==merge-base; `_RESERVED` + `prepare()` call |
+| `apps/billcollector/notice.py` | apply from `refs/pr/60` | `dev`==merge-base; notice-step acceptance |
+| `apps/recipes_playwright/recipe-pw-schema.yaml` | apply from `refs/pr/60` | `dev`==merge-base; `bourseDirectMethod` schema |
+| `apps/BillCollectorServices_pw.py` | apply from `refs/pr/60` | `dev`==merge-base; legacy-runner refusal |
+| `Dockerfile` | apply hunk | no-overlap; add the `chmod go-w` RUN line after the `/apps` chown (F1) |
+| `README.md` | apply hunk | no-overlap; Recipe-editor line gains the boundary-doc link |
+| `doc/RECIPE_METHODS.md` | apply hunk + F3 reflow | no-overlap; "Six"→"Seven" reserved, list + link; reflow the mid-sentence link line |
+| `tests/test_bc_calendar.py` | apply hunk | no-overlap; `test_detachment_is_not_success` match broadened (dev still `match='timeout'` at L248) |
+| `apps/billcollector/runner.py` | manual | 6 interleaved insertions at L104 / L1561 / L1678 / L1732 / L2117–2124 / L2397–2402+L2465 (see Verified facts) |
+| `CHANGELOG.md` | manual (maintainer-side) | add one bullet to the existing `## [Unreleased]` → `### Added` (after the NetCologne bullet): "Daemon-only `bourse_direct` adapter boundary for one trusted, C3-validated catalog source. The adapter reuses native login, run-start dates, authenticated request reads, notice identity and original delivery. The legacy batch runner refuses this action. (issue #51)" |
+| 121 private-path deletions (`.kilo/`, `.private/`, `openwiki/`, `AGENTS.md`, `.openwikiignore`, `.vscode/`, `.github/workflows/openwiki-update.yml`) | skip | comparison artifacts; absent from the mirror tip, present on `dev`; never applied |
+
+Expected conflicts: none beyond the two manual files (re-applied, not merged).
+
+## Validation plan (S5, on the exact dev tree)
+
+- PR unit tests: run the shipped `tests/test_bc_bourse_direct_boundary.py`
+  (412 lines; headless Chromium + local HTTP server + real DB) → PASS.
+- Full regression: `apps/.venv/bin/python tests/run_regression.py --ini
+  tests/bc_regression.ini` → VERDICT: PASS.
+- ruff (F821, E4/E7/E9) + bandit on the changed Python files (`runner.py`,
+  `collection.py`, `methods.py`, `notice.py`, `BillCollectorServices_pw.py`,
+  `bourse_direct_boundary.py`) → nothing new.
+- CheckRecipe/schema: `validate_recipe` over the schema change (the schema now
+  accepts `bourse_direct`).
+- Scope: engine change (touches the recipe contract / control surface) → the
+  shipped test suite + full regression + the deployment block below.
+
+## Deployment validation
+
+**Triggered** — the PR modifies the `Dockerfile` (the `chmod go-w` RUN line).
+Per the S5 trigger rule, deployment-process validation is required: build the
+Docker image on a Docker-capable host, then run a canary + smoke on the NAS
+target. Docker is unavailable in the WSL2 dev environment, so this runs on the
+NAS / a Docker-capable host per the deploy skill, and the skip/execute decision
+must be user-confirmed at the S5 gate before S7 commits and promotes.
+
+## Out of scope
+
+- The Bourse Direct provider recipe (issue #51) — blocked on this landing; a
+  separate queue item.
+- The operator-installed trusted catalog source
+  (`recipes_playwright/bourse_direct_adapter.py`) — not part of the repo.
+- The remaining queue items (#68, #71, #62, #64 per the triage plan Task 3).
+- Live Bourse Direct portal verification (no credentials; the author's test
+  suite uses a local HTTP server, not the live portal).
+
+## Open questions
+
+- None pending at S2.
+
+## Stage log
+
+- S1 (2026-12-07): review complete; findings F1–F5; head `3388d99…`
+  (unchanged vs remote); 14-file classification (3 new / 5 clean / 4 no-overlap
+  / 2 manual); code review + process + cross-PR green; `prepare()` gating
+  verified (manual-gated, returns `None` for non-adapter recipes; `adapter_candidate`
+  assigned in the gate it is referenced).
+- S2 (2026-12-07): plan doc committed to `origin/dev`; verdict Approve with
+  maintainer changes; status AWAITING-DECISION.

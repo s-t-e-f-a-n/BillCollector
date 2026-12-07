@@ -168,9 +168,11 @@ Deployment-process validation (dev basis, before any commit or push):
   - `bash -n` on every changed shell script.
   - `bash install_docker-image.sh` (`SKIP_MOUNT_SETUP=1` on non-NAS hosts)
     -> build succeeds.
-  - `python3 tests/check_docker_context.py` -> `Docker context: 19 private
-    canaries excluded, 5 source files retained` (+ optional negative control
-    against a previous `.dockerignore`).
+  - `python3 tests/check_docker_context.py` -> `Docker context: 18 private
+    canaries excluded, 5 source files retained` (the count is computed from
+    the check file's own `excluded` tuple — it was 19 until `78f5902` dropped
+    the `apps/.bc_ui_run.json` canary) (+ optional negative control against a
+    previous `.dockerignore`).
   - Smoke run: start the container the way the deploy runs it
     (`BillCollector.sh` on the NAS), verify the service comes up, stop it.
 - Record host, validated tree hash, and every result in the plan doc's

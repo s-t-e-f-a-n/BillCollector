@@ -30,6 +30,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   login flow (cookie-banner dismiss plus optional customer-number/password
   sign-in) precedes a two-step `expect_download` download (open the
   download button, then trigger the invoice PDF link).
+- Daemon-only `bourse_direct` adapter boundary for one trusted,
+  C3-validated catalog source. The adapter reuses native login, run-start
+  dates, authenticated request reads, notice identity and original delivery.
+  The legacy batch runner refuses this action. (issue #51)
 
 ### Changed
 

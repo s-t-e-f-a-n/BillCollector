@@ -1,10 +1,10 @@
 # Plan: PR #60 review — Bourse Direct engine adapter boundary (flowcool)
 
-> Status: VALIDATED (2026-12-07) — S4 selective integration applied on Gitea
-> `dev` (14 files, tree dirty until S7); S5 validation executed and green,
-> deployment block user-confirmed at the S5 gate; S6 documentation user-
-> confirmed at the S6 gate. Next: S7 (commit + push, Gitea first, then
-> GitHub mirror, PR close + issue handling).
+> Status: DELIVERED (2026-12-07) — S7 complete: 3 commits on Gitea `dev`
+> (`d463b8f`/`4b5a766`/`95c4d57`), promoted to Gitea `main` (ff-only,
+> `95c4d57`), mirror published to `github/main` (`0a94544`), PR #60 closed
+> without merge (content on `main` via the mirror), issue #59 closed, issue
+> #51 left open (provider recipe pending).
 
 ## PR metadata
 
@@ -320,9 +320,40 @@ skip).
    push, Gitea first, then GitHub mirror, PR close + issue handling). S7
    preflight note: since the S5 user confirmation the tree moved only via
    doc-only `.kilo/` commits (e6656de, 9b49098, cc87082, f986e5f) — no
-   app-content change; verify the working-tree content hash still matches
-   `c2910de8fab6d50b119973e78d29f2e4bd9f768ec91bdde667721a87f7cb45fc`
-   before committing. PR #60 body re-checked 2026-12-07: still open, head
-   unchanged at `3388d996…`, no "Closes" keyword (references #59/#51), so
-   issue handling at S7.5 is: close #59 (boundary delivered) with comment,
-   leave #51 open (provider recipe acceptance not yet met) with comment.
+    app-content change; verify the working-tree content hash still matches
+    `c2910de8fab6d50b119973e78d29f2e4bd9f768ec91bdde667721a87f7cb45fc`
+    before committing. PR #60 body re-checked 2026-12-07: still open, head
+    unchanged at `3388d996…`, no "Closes" keyword (references #59/#51), so
+    issue handling at S7.5 is: close #59 (boundary delivered) with comment,
+    leave #51 open (provider recipe acceptance not yet met) with comment.
+- S7 (2026-12-07): commit + push, Gitea first, then GitHub; all user gates
+  confirmed.
+  - Preflight: working-tree content hash recomputed =
+    `c2910de8…45fc` (identical to the S5-validated tree; no app-content
+    change since the NAS deployment validation); PR head unchanged
+    (`3388d996…` via `ls-remote`); PR #60 open, unmerged, at preflight.
+  - S7.1: the 3 S3-confirmed commits, per-item user-confirmed —
+    `d463b8f` feat (8 files: adapter module, runner/collection/methods/
+    notice, legacy runner, schema, Dockerfile), `4b5a766` test (boundary
+    suite + calendar match broadening), `95c4d57` doc (boundary doc,
+    RECIPE_METHODS, README, CHANGELOG); pushed `origin/dev`
+    (`41c27c8..95c4d57`), tree clean.
+  - S7.2: promotion (user-gated) — `main` ff-only `d8d734d..95c4d57`,
+    pushed `origin/main`; `git diff main dev` empty, clean, on `main`.
+    No tag (not a release).
+  - S7.3: mirror `bash .private/sync_github.sh` — `github/main`
+    `a172f43..0a94544` (forced update, sanitize-by-amend; hashes differ
+    from Gitea by design). Public gate: root listing has no `.kilo`,
+    `.vscode`, `.private`, `openwiki`, `AGENTS.md`, `.openwikiignore`;
+    `.github/workflows` holds only the public `publish.yml`; the three new
+    public files (boundary module, boundary doc, test suite) present.
+  - S7.4: PR #60 close comment posted
+    (https://github.com/s-t-e-f-a-n/BillCollector/pull/60#issuecomment-7497115508),
+    PR closed without merge (`PATCH pulls/60` 200; verified `state: closed`,
+    `merged: false`).
+  - S7.5: issue #59 comment posted + closed with `state_reason: completed`
+    (https://github.com/s-t-e-f-a-n/BillCollector/issues/59#issuecomment-7497116636);
+    issue #51 comment posted, left open (provider recipe acceptance not yet
+    met — https://github.com/s-t-e-f-a-n/BillCollector/issues/51#issuecomment-7497117834).
+  - S7.6: n/a (removed step — no GitHub Discussion entries based on PRs).
+  - Status: DELIVERED.

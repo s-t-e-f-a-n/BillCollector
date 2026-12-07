@@ -190,3 +190,13 @@ runtime configuration (INI keys, `.env` handling). Recorded as
   files, all hunks apply cleanly via `git apply --check --3way`).
 - S2 (2026-12-07): plan doc committed to `origin/dev`; verdict approve;
   status AWAITING-DECISION.
+- S3 (2026-12-07): proposal presented (3 hunks applied from `refs/pr/68`;
+  the 121 private-path deletions skipped as comparison artifacts;
+  maintainer-side `CHANGELOG.md` `### Fixed` subsection + one bullet; single
+  commit `fix: archives — accept UTF-8 BOM before %PDF- in ZIP PDF members
+  (PR #68, flowcool)`). User confirmed as-is.
+- S3 (2026-12-07): proposal presented (3 hunks applied from `refs/pr/68`;
+  the 121 private-path deletions skipped as comparison artifacts;
+  maintainer-side `CHANGELOG.md` `### Fixed` subsection + one bullet; single
+  commit `fix: archives — accept UTF-8 BOM before %PDF- in ZIP PDF members
+  (PR #68, flowcool)`). User confirmed as-is.

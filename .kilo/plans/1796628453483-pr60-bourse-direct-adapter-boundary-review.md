@@ -1,6 +1,7 @@
 # Plan: PR #60 review — Bourse Direct engine adapter boundary (flowcool)
 
-> Status: AWAITING-DECISION (2026-12-07)
+> Status: INTEGRATING (2026-12-07) — S4 selective integration applied on
+> Gitea `dev` (14 files); tree left dirty for S5 validation.
 
 ## PR metadata
 
@@ -220,5 +221,18 @@ must be user-confirmed at the S5 gate before S7 commits and promotes.
   / 2 manual); code review + process + cross-PR green; `prepare()` gating
   verified (manual-gated, returns `None` for non-adapter recipes; `adapter_candidate`
   assigned in the gate it is referenced).
-- S2 (2026-12-07): plan doc committed to `origin/dev`; verdict Approve with
-  maintainer changes; status AWAITING-DECISION.
+- S2 (2026-12-07): plan doc committed to `origin/dev` (`fcfc7cc`); verdict
+  Approve with maintainer changes; status AWAITING-DECISION.
+- S3 (2026-12-07): proposal presented (14 files: 12 verbatim [3 new + 5 clean +
+  4 hunk], 2 manual [runner.py 6 insertions, CHANGELOG bullet], 1 F3 reflow in
+  RECIPE_METHODS.md; 3 commits feat/test/doc; 121 private deletions skipped).
+  User confirmed as-is.
+- S4 (2026-12-07): preflight clean — on `dev` `fcfc7cc`, PR head unchanged
+  (`3388d99…` via `ls-remote`), pre-images re-verified (5 clean, 3 absent, 4
+  no-overlap). Applied: 8 byte-for-byte from `refs/pr/60` (3 new + 5 clean);
+  4 no-overlap via `git apply --3way` (Dockerfile, README, RECIPE_METHODS,
+  test_bc_calendar — all "cleanly"); F3 reflow applied to RECIPE_METHODS.md;
+  runner.py 6 insertions (L105 / L1586 / L1678 / L1820+L1828 / L2132 /
+  L2414+L2481); CHANGELOG bullet appended after the NetCologne entry. py_compile
+  OK on all 8 changed Python files. Tree left dirty (uncommitted) for S5;
+  status INTEGRATING.

@@ -15,11 +15,16 @@ paths, so a moved file gains the `completed/` prefix.
 
 ## Active
 
-None — the post-v0.7 triage plan was closed 2026-12-08 (all five tasks
-done; archived in `completed/1796565013382-post-v07-community-triage.md`).
-Its post-queue queue — PR #73 before #51, then the Safety lane, the Recipe
-Library phase 1, and the #52 archive-side consumer — runs as separate
-pr-review/implementation sessions.
+No execution plans — the post-v0.7 triage plan was closed 2026-12-08 (all
+five tasks done; archived in
+`completed/1796565013382-post-v07-community-triage.md`). Its post-queue queue
+— PR #73 before #51, then the Safety lane, the Recipe Library phase 1, and
+the #52 archive-side consumer — runs as separate pr-review/implementation
+sessions. Open reference:
+`1796762729273-onboarding-coverage-ux-payers.md` (2026-12-08 decision note —
+which post-queue items pay on Onboarding / Provider coverage / End-user UX;
+recommended sequence: PR #73 → #51 → Recipe Library phase 1 re-plan; open
+decisions: the post-#73/#51 re-plan choice and a possible new Onboarding lane).
 
 ## Roadmap (on hold)
 

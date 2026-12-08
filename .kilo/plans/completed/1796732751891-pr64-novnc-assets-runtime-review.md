@@ -1,11 +1,13 @@
 # Plan: PR #64 review — keep noVNC assets without unused runtime tooling
 
-> Status: VALIDATED (2026-12-08) — S3 confirmed by the user
-> ("proceed and only stop at S7"); S4 preflight clean (head unchanged,
-> pre-image checks re-verified), 4 files applied with the F1 adaptation; S5
-> complete: host regression PASS, ruff/bandit clean, full deployment
-> validation on the NAS PASS (build, canary, asset read-back, in-image
-> runtime incl. the F1-adapted noVNC check, in-image regression, smoke run).
+> Status: DELIVERED (2026-12-08, PR closed 20:50Z) — S7 done: commits
+> `78411d5` (build: docker) + `d43fad6` (test: image) + `add3153`
+> (doc: changelog+readme) on Gitea `dev`/`main` (both at `add3153`); GitHub
+> mirror `main` at `3a2094b` (public gate clean — no private paths, only the
+> pre-existing publish.yml workflow, integrated content incl. the F1-adapted
+> check verified present). PR #64 closed without merge with the
+> publication-routine close comment (`#issuecomment-7529060344`); issue #63
+> closed as completed (`#issuecomment-7529061471`).
 
 ## PR metadata
 

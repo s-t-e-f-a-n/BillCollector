@@ -2,7 +2,9 @@
 
 > Status: VALIDATED (2026-12-08) — S5 done: host regression PASS; scratch
 > build + context canary + in-image package read-back + runtime check (incl.
-> full in-image regression) all PASS on the NAS. S6 docs next.
+> full in-image regression) all PASS on the NAS. S6 docs done (CHANGELOG
+> `### Security` entry; no README/CONTRIBUTING changes — no user-visible
+> behavior change). S7 commit + push + close next.
 
 ## PR metadata
 

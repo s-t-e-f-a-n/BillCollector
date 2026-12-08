@@ -21,6 +21,15 @@ def _ntfy_host():
     return os.environ.get("NTFY_HOST", "https://ntfy.sh").rstrip("/")
 
 
+def _post_ntfy(url, message, headers):
+    token = os.environ.get("NTFY_TOKEN")
+    if token:
+        headers = {**headers, "Authorization": f"Bearer {token}"}
+    return requests.post(
+        url, data=message.encode("utf-8"), headers=headers, timeout=NTFY_TIMEOUT,
+    )
+
+
 def notify_login_locked(db, task, *, dispatch=None):
     """Best-effort block notification. Do not include portal errors or secrets."""
     topic = (db.get_setting("ntfy_topic") or "").strip()
@@ -39,10 +48,11 @@ def notify_login_locked(db, task, *, dispatch=None):
 
 def _send_login_locked(url, message):
     try:
-        response = requests.post(
-            url, data=message.encode("utf-8"),
+        response = _post_ntfy(
+            url, message,
             headers={"Title": "BillCollector: login blocked", "Priority": "4",
-                     "Tags": "lock"}, timeout=NTFY_TIMEOUT)
+                     "Tags": "lock"},
+        )
         return response.status_code == 200
     except requests.exceptions.RequestException as e:
         logger.warning("ntfy login block push failed: %s", type(e).__name__)
@@ -61,11 +71,10 @@ def notify_pause(db, run, task):
     title = f"BillCollector: {service_user} needs attention"
     message = (run["pause_prompt"] or f"Run {run['id']} paused") + f"\n{deep_link}"
     try:
-        response = requests.post(
+        response = _post_ntfy(
             f"{_ntfy_host()}/{topic}",
-            data=message.encode("utf-8"),
+            message,
             headers={"Title": title, "Priority": "4", "Tags": "bell"},
-            timeout=NTFY_TIMEOUT,
         )
         if response.status_code == 200:
             logger.info(f"ntfy pause push sent (topic {topic}, run {run['id']}).")
@@ -93,11 +102,10 @@ def notify_manual_ready(db, run, task):
     title = f"BillCollector: {service_user} session is live"
     message = (run["pause_prompt"] or f"Run {run['id']} manual session live") + f"\n{deep_link}"
     try:
-        response = requests.post(
+        response = _post_ntfy(
             f"{_ntfy_host()}/{topic}",
-            data=message.encode("utf-8"),
+            message,
             headers={"Title": title, "Priority": "4", "Tags": "bell"},
-            timeout=NTFY_TIMEOUT,
         )
         if response.status_code == 200:
             logger.info(f"ntfy manual session push sent (topic {topic}, run {run['id']}).")
@@ -148,10 +156,11 @@ def notify_run_result(db, result, *, outcome=None, date_from=None, dispatch=None
 
 def _send_run_result(url, message):
     try:
-        response = requests.post(
-            url, data=message.encode("utf-8"),
+        response = _post_ntfy(
+            url, message,
             headers={"Title": "BillCollector: run needs attention", "Priority": "4",
-                     "Tags": "warning"}, timeout=NTFY_TIMEOUT)
+                     "Tags": "warning"},
+        )
         if response.status_code == 200:
             return True
         logger.warning("ntfy run result push failed: HTTP %s", response.status_code)
@@ -194,10 +203,11 @@ def notify_delivery_failed(db, row, *, dispatch=None):
 
 def _send_delivery_failed(url, message):
     try:
-        response = requests.post(
-            url, data=message.encode("utf-8"),
+        response = _post_ntfy(
+            url, message,
             headers={"Title": "BillCollector: delivery failed", "Priority": "4",
-                     "Tags": "warning"}, timeout=NTFY_TIMEOUT)
+                     "Tags": "warning"},
+        )
         if response.status_code == 200:
             return True
         logger.warning("ntfy delivery push failed: HTTP %s", response.status_code)

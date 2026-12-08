@@ -68,6 +68,7 @@ services:
       # Push server for pause notifications: the public ntfy.sh unless the
       # bundled ntfy profile is in use (see the header).
       NTFY_HOST: ${NTFY_HOST:-https://ntfy.sh}
+      NTFY_TOKEN: ${NTFY_TOKEN:-}
       # Optional user recipe overlay: drop in or update per-service recipes
       # without a rebuild; a same-named file shadows a built-in (see the
       # README / doc/RECIPE_AUTHORING.md).

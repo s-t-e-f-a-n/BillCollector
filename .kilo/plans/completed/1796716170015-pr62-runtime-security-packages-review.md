@@ -1,10 +1,12 @@
 # PR #62 Review: build: refresh inherited Ubuntu runtime security packages
 
-> Status: VALIDATED (2026-12-08) — S5 done: host regression PASS; scratch
-> build + context canary + in-image package read-back + runtime check (incl.
-> full in-image regression) all PASS on the NAS. S6 docs done (CHANGELOG
-> `### Security` entry; no README/CONTRIBUTING changes — no user-visible
-> behavior change). S7 commit + push + close next.
+> Status: DELIVERED (2026-12-08, PR closed 08:27Z) — S7 done: commits
+> `a0680a5` (build: docker) + `99ab98c` (doc: changelog) on Gitea `dev`/`main`
+> (both at `4883704` with the S6 plan-doc commit); GitHub mirror `main` at
+> `5e5769c` (public gate clean — no private paths, integrated content present).
+> PR #62 closed without merge with the publication-routine close comment
+> (`#issuecomment-7510905785`); issue #61 closed as completed
+> (`#issuecomment-7510920731`). Plan moved to `completed/`.
 
 ## PR metadata
 

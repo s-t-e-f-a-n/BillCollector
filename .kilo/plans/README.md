@@ -17,12 +17,13 @@ paths, so a moved file gains the `completed/` prefix.
 
 - `1796565013382-post-v07-community-triage.md` — post-v0.7 triage (notes
    inbox, community PR/issue queue, roadmap refinements); Tasks 1/2/5 done,
-   the GitHub queue (Task 3) in progress 7/9 — PR #65 Freebox, PR #66 Fulli
+   the GitHub queue (Task 3) in progress 8/9 — PR #65 Freebox, PR #66 Fulli
    and PR #67 CC Genevois delivered 2026-12-06, PR #72 NetCologne and PR #60
-   Bourse Direct delivered 2026-12-07, PR #68 ZIP PDF BOM and PR #71 ntfy
-   access tokens delivered 2026-12-08 (all closed without merge, on Gitea
-   `dev`/`main` and the GitHub mirror); Task 4 (#52 reply) awaiting user
-   review; next queue item PR #62 (Dockerfile runtime security packages).
+   Bourse Direct delivered 2026-12-07, PR #68 ZIP PDF BOM, PR #71 ntfy access
+   tokens and PR #62 Dockerfile runtime security packages delivered
+   2026-12-08 (all closed without merge, on Gitea `dev`/`main` and the
+   GitHub mirror); Task 4 (#52 reply) awaiting user review; next queue item
+   PR #64 (noVNC runtime tooling).
 
 ## Roadmap (on hold)
 
@@ -82,7 +83,14 @@ Gitea `dev` (3 byte-identical files + README 3-way merge + manual CHANGELOG
 bullet) with the F2/F3 maintainer-side additions, S5 green with the recorded
 deployment-validation skip, closed without merge with the
 publication-routine close comment; Gitea `143fee4`, mirror `1d42900`;
-issue #70 closed), the closing drive
+issue #70 closed), the PR #62 Dockerfile runtime security packages review
+(delivered 2026-12-08 — the two-line apt-layer hunk applied manually onto
+Gitea `dev` (the dev Dockerfile had diverged since the PR merge base) +
+maintainer-side CHANGELOG Security entry, S5 green with full deployment
+validation on the NAS (scratch build, context canary, in-image package
+read-back PCRE `10.42-4ubuntu2.2`, runtime check incl. in-image regression),
+closed without merge with the publication-routine close comment; Gitea
+`4883704`, mirror `5e5769c`; issue #61 closed), the closing drive
 (Phases 1–5 done 2026-12-03 —
 4.2 kabeldeutschland + 4.1 buhl converted to the phased `login` method,
 runs 57/58 + 59/60; datev/nuernberger/winsim stay legacy per user decision

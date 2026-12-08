@@ -54,6 +54,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - The opt-in `unpack: pdf` ZIP transport accepts a UTF-8 byte order mark
   immediately before the `%PDF-` signature in the single member and
   preserves the original member bytes, including the marker. (issue #69)
+- Protected logins with multiple phases now accept the portal's actual next
+  state after each phase submission: an optional intermediate phase that the
+  portal skips no longer fails the login, and the final session proof is
+  checked after every submission. (PR #73, flowcool)
 
 ### Security
 

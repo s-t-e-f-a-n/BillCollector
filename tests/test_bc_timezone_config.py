@@ -26,6 +26,7 @@ def compose_environment(tmp_path, monkeypatch, contents, exported_zone=None):
     for name in list(os.environ):
         if name.startswith('COMPOSE_') or name in {
             'TZ', 'APP_UID', 'APP_GID', 'BC_UI_PORT', 'NTFY_HOST', 'NTFY_BASE_URL',
+            'NTFY_TOKEN',
         }:
             monkeypatch.delenv(name)
     if exported_zone is not None:

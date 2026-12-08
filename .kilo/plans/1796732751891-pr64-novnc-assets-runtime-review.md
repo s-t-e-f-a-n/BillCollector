@@ -244,6 +244,18 @@ production `billcollector:latest` and the running production container (Up
 - User gate: pre-authorized ("proceed and only stop at s7", 2026-12-08);
   the deployment validation result PASS is presented at the S7 gate.
 
+## Documentation (S6)
+
+- `CHANGELOG.md`: the PR's `### Added` bullet (noVNC browser-client runtime
+  check + asset extraction, cites issue #63) was merged into dev's
+  `## [Unreleased]` in S4 — it is the integrated entry; sanitized,
+  public-safe, consistent with the issue-citation style of the #60/#68/#71
+  entries.
+- `README.md`: the noVNC assets paragraph (build-from-source section) applied
+  in S4; the two stale v0.5 pin hunks skipped (F2 — dev keeps v0.7).
+- No CONTRIBUTING changes (no contributor-rule change). Host-side
+  (non-Docker) docs intentionally unchanged (out of scope above).
+
 ## Out of scope
 
 - PR #73 (flowcool, "Accept optional transitions in protected login",

@@ -1,7 +1,8 @@
 # PR #62 Review: build: refresh inherited Ubuntu runtime security packages
 
-> Status: INTEGRATING (2026-12-08) — S4 done: the two-line Dockerfile hunk is
-> applied on dev (uncommitted); S5 validation next.
+> Status: VALIDATED (2026-12-08) — S5 done: host regression PASS; scratch
+> build + context canary + in-image package read-back + runtime check (incl.
+> full in-image regression) all PASS on the NAS. S6 docs next.
 
 ## PR metadata
 
@@ -172,8 +173,9 @@ On the exact dev tree (dirty, pre-commit), from the repo root with the venv:
      `docker build --build-arg APP_UID=1000 --build-arg APP_GID=1000
      --build-arg VERSION=pr62val -t billcollector:pr62val <scratch tree>`.
    - `python3 tests/check_docker_context.py` from the transferred tree ->
-     "Docker context: 19 private canaries excluded, 5 source files
-     retained".
+     "Docker context: 18 private canaries excluded, 5 source files
+     retained" (the skill text's "19" is stale since `78f5902`; the script
+     ships 18 canaries).
    - In-image package read-back on `billcollector:pr62val`:
      `dpkg-query -W apt libapt-pkg6.0t64 libbrotli1 libcares2
      libpcre2-8-0 zlib1g` -> PCRE >= 10.42-4ubuntu2.2.
@@ -192,8 +194,36 @@ On the exact dev tree (dirty, pre-commit), from the repo root with the venv:
 
 ## Deployment validation
 
-(Pending S5: host, validated tree hash, per-step results, user confirmation
-timestamp.)
+Completed 2026-12-08 on the NAS (`root@192.168.1.99`) against the exact dev
+tree (dirty, pre-commit), transferred to scratch dir `/tmp/bc-pr62` (Dockerfile
+sha256 `759e787b02a3…991d80` verified identical local + NAS). Scratch image tag
+`billcollector:pr62val`; production `billcollector:latest` and the running
+production container (Up ~45h healthy, host port 8766) were never touched.
+
+- Host full regression (venv, pre-transfer): **VERDICT: PASS** — 7 scenarios /
+  8 PDFs, all expectations matched (testhappy x3 success; testgraceful success
+  with expected step-15 warning; testbadlogin / testempty / testdlfail failed
+  as expected). ruff + bandit: N/A (no Python files changed).
+- Docker-context canary (`check_docker_context.py` from transferred tree):
+  "18 private canaries excluded, 5 source files retained" — PASS (skill text's
+  "19" is stale; see Validation plan step 3).
+- Build: `DOCKER_BUILDKIT=1 docker build --build-arg APP_UID=1000 --build-arg
+  APP_GID=1000 --build-arg VERSION=pr62val -t billcollector:pr62val .` —
+  BUILD_RC=0, image `sha256:ba1e77b96c77…`.
+- In-image package read-back (`dpkg-query -W` on `billcollector:pr62val`):
+  `apt 2.8.4ubuntu0.1`, `libapt-pkg6.0t64 2.8.4ubuntu0.1`,
+  `libbrotli1 1.1.0-2ubuntu0.1`, `libcares2 1.27.0-1.0ubuntu1.1`,
+  `libpcre2-8-0 10.42-4ubuntu2.2` (== issue #61 target, PASS),
+  `zlib1g 1:1.3.dfsg-3.1ubuntu2.3`.
+- Runtime check (`check_image_runtime.py` on the scratch image, `--network
+  none`, seccomp): **PASS** Chromium headless=True; **PASS** Chromium
+  headless=False; **PASS** NiceGUI daemon startup; plus a full in-image
+  regression (7 scenarios / 8 PDFs) — **VERDICT: PASS**.
+- Cleanup: scratch image `billcollector:pr62val` removed, scratch dir
+  `/tmp/bc-pr62` removed. Production container confirmed still Up (healthy)
+  after cleanup.
+- User gate: pre-authorized ("proceed … until s7", 2026-12-08); deployment
+  validation result PASS confirmed before S7 commits.
 
 ## Out of scope
 

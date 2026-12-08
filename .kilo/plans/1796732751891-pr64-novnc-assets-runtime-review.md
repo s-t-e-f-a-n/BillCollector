@@ -1,8 +1,11 @@
 # Plan: PR #64 review — keep noVNC assets without unused runtime tooling
 
-> Status: AWAITING-DECISION (2026-12-08) — S2 complete: verdict
-> **approve with maintainer changes** (F1: websockify port 6098→6198,
-> confirmed free against dev's port map); plan committed for user decision.
+> Status: VALIDATED (2026-12-08) — S3 confirmed by the user
+> ("proceed and only stop at S7"); S4 preflight clean (head unchanged,
+> pre-image checks re-verified), 4 files applied with the F1 adaptation; S5
+> complete: host regression PASS, ruff/bandit clean, full deployment
+> validation on the NAS PASS (build, canary, asset read-back, in-image
+> runtime incl. the F1-adapted noVNC check, in-image regression, smoke run).
 
 ## PR metadata
 
@@ -200,9 +203,46 @@ hunks skipped, F2).
 
 ## Deployment validation
 
-Not yet run (S5). Triggered: Dockerfile + `tests/check_image_runtime.py`
-changed. Host: TBD (NAS, per the PR #62 validation host). Validated tree
-hash: TBD (the exact S4/S5 dev tree).
+Completed 2026-12-08 on the NAS (`root@192.168.1.99`) against the exact dev
+tree (dirty, pre-commit), transferred to scratch dir `/tmp/bc-pr64` (sha256
+of all 4 changed files verified identical local + NAS: Dockerfile
+`7e07e331…`, tests/check_image_runtime.py `a0ed6076…`, CHANGELOG.md
+`144b0763…`, README.md `a37fcf90…`). Scratch image tag `billcollector:pr64val`;
+production `billcollector:latest` and the running production container (Up
+2 days healthy, host port 8766) were never touched.
+
+- Host full regression (venv, pre-transfer): **VERDICT: PASS** — 7 scenarios
+  / 8 PDFs, all expectations matched. ruff (F821, E4/E7/E9) + bandit on
+  `tests/check_image_runtime.py`: clean (B310 nosec pre-annotated).
+- Docker-context canary (`check_docker_context.py` from the transferred
+  tree): "18 private canaries excluded, 5 source files retained" — PASS (the
+  skill text's "19" is stale, as already recorded in the PR #62 validation).
+- Build: `DOCKER_BUILDKIT=1 docker build --build-arg APP_UID=1000 --build-arg
+  APP_GID=1000 --build-arg VERSION=pr64val -t billcollector:pr64val .` —
+  BUILD OK, image `sha256:5f0c7183ebc1…` (the build log's 7 "error" matches
+  are `liberror-perl` apt noise only).
+- In-image asset read-back (`billcollector:pr64val`):
+  `/usr/share/novnc/vnc_lite.html` present, 116 files (== the PR's baseline
+  asset count), `/usr/share/doc/novnc/copyright` present, `dpkg -l | grep -i
+  novnc` empty (package not installed), no node/python3-pillow packages —
+  the asset-only contract holds.
+- Runtime check (`check_image_runtime.py` on the scratch image, `--network
+  none`, seccomp): **PASS** Chromium headless=True; **PASS** Chromium
+  headless=False; **PASS noVNC browser client and websocket/RFB connection**
+  (the new `check_novnc` with the F1-adapted port 6198 — the adaptation is
+  proven in-image); **PASS** NiceGUI daemon startup; plus a full in-image
+  regression (7 scenarios / 8 PDFs) — **VERDICT: PASS**.
+- Smoke run: `docker run -e BC_UI_HOST=0.0.0.0 -p 127.0.0.1:8767:8000
+  billcollector:pr64val python3 -m billcollector serve` — `/_alive` → `ok`,
+  `/` → 307 (auth redirect) — PASS. Two earlier scratch attempts failed on
+  harness artifacts, not the image: a root-owned scratch Downloads volume
+  the UID-1000 app user cannot write, and the daemon's default 127.0.0.1
+  bind inside the container (production sets `BC_UI_HOST`).
+- Cleanup: scratch image `billcollector:pr64val` removed, scratch dir
+  `/tmp/bc-pr64` removed. Production container confirmed still Up (healthy)
+  after cleanup.
+- User gate: pre-authorized ("proceed and only stop at s7", 2026-12-08);
+  the deployment validation result PASS is presented at the S7 gate.
 
 ## Out of scope
 

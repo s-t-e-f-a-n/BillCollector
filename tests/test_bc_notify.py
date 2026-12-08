@@ -39,6 +39,37 @@ class NotifyPauseTests(unittest.TestCase):
     def _ok_response(self):
         return mock.Mock(status_code=200)
 
+    def test_optional_bearer_token_for_every_notification(self):
+        delivery = {"task_id": self.task["id"], "filename": "test.pdf"}
+        notifications = {
+            "pause": (notify.notify_pause, (self.db, self.run, self.task)),
+            "login lock": (notify.notify_login_locked, (self.db, {
+                "id": self.task["id"], "login_failures": 2,
+            })),
+            "run result": (notify.notify_run_result, (self.db, "failure")),
+            "delivery failure": (notify.notify_delivery_failed, (self.db, delivery)),
+        }
+        notifications["manual session"] = (
+            notify.notify_manual_ready, (self.db, self.run, self.task),
+        )
+        for name, (send, args) in notifications.items():
+            for token in ("tk_test_only", None, ""):
+                env = {"NTFY_HOST": "https://ntfy.test"}
+                if token is not None:
+                    env["NTFY_TOKEN"] = token
+                with self.subTest(notification=name, token_configured=bool(token)), \
+                        mock.patch.dict(os.environ, env, clear=True), \
+                        mock.patch.object(notify.requests, "post",
+                                          return_value=self._ok_response()) as post:
+                    self.assertTrue(send(*args))
+                    post.assert_called_once()
+                    self.assertEqual(post.call_args.args[0], "https://ntfy.test/bc-topic")
+                    headers = post.call_args.kwargs["headers"]
+                    if token:
+                        self.assertEqual(headers["Authorization"], "Bearer tk_test_only")
+                    else:
+                        self.assertNotIn("Authorization", headers)
+
     def test_no_topic_skips_the_push(self):
         self.db.set_setting("ntfy_topic", "")
         with mock.patch.object(notify.requests, "post") as post:
@@ -102,7 +133,9 @@ class NotifyRunResultTests(unittest.TestCase):
     def setUp(self):
         self.db = mock.Mock()
         self.db.get_setting.return_value = "bc-topic"
-        self.env = mock.patch.dict(os.environ, {"NTFY_HOST": "http://ntfy.test:7979/"})
+        self.env = mock.patch.dict(os.environ, {
+            "NTFY_HOST": "http://ntfy.test:7979/", "NTFY_TOKEN": "",
+        })
         self.env.start()
         self.addCleanup(self.env.stop)
 

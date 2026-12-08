@@ -52,6 +52,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   immediately before the `%PDF-` signature in the single member and
   preserves the original member bytes, including the marker. (issue #69)
 
+### Security
+
+- The Docker image build now explicitly refreshes inherited Ubuntu runtime
+  packages (`apt`, `libapt-pkg6.0t64`, `libbrotli1`, `libcares2`,
+  `libpcre2-8-0`, `zlib1g`) in the existing `apt-get update && apt-get
+  install` layer, so fresh builds pick up Ubuntu security updates (e.g.
+  PCRE 10.42-4ubuntu2.2) instead of the older versions that satisfy the
+  existing dependencies. (issue #61)
+
 ## [v0.7] - 2026-12-06
 
 ### Added

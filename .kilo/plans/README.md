@@ -17,11 +17,12 @@ paths, so a moved file gains the `completed/` prefix.
 
 - `1796565013382-post-v07-community-triage.md` — post-v0.7 triage (notes
    inbox, community PR/issue queue, roadmap refinements); Tasks 1/2/5 done,
-   the GitHub queue (Task 3) in progress 5/9 — PR #65 Freebox, PR #66 Fulli
+   the GitHub queue (Task 3) in progress 6/9 — PR #65 Freebox, PR #66 Fulli
    and PR #67 CC Genevois delivered 2026-12-06, PR #72 NetCologne and PR #60
-   Bourse Direct delivered 2026-12-07 (all closed without merge, on Gitea
-   `dev`/`main` and the GitHub mirror); Task 4 (#52 reply) awaiting user
-   review; next queue item PR #68 (UTF-8 BOM in ZIP PDF members).
+   Bourse Direct delivered 2026-12-07, PR #68 ZIP PDF BOM delivered
+   2026-12-08 (all closed without merge, on Gitea `dev`/`main` and the GitHub
+   mirror); Task 4 (#52 reply) awaiting user review; next queue item PR #71
+   (ntfy access tokens).
 
 ## Roadmap (on hold)
 
@@ -71,7 +72,11 @@ with the publication-routine close comment; Gitea `d8d734d`, mirror
 2026-12-07 — selective 14-file application onto Gitea `dev`, S5 green incl.
 the NAS deployment validation, closed without merge with the
 publication-routine close comment; Gitea `d463b8f`/`4b5a766`/`95c4d57`,
-mirror `0a94544`; issue #59 closed, #51 left open), the closing drive
+mirror `0a94544`; issue #59 closed, #51 left open), the PR #68 ZIP PDF BOM
+review (delivered 2026-12-08 — 3-hunk application onto Gitea `dev` +
+maintainer-side CHANGELOG bullet, S5 green with the recorded deployment
+skip, closed without merge with the publication-routine close comment;
+Gitea `e0f5512`, mirror `75747bc`; issue #69 closed), the closing drive
 (Phases 1–5 done 2026-12-03 —
 4.2 kabeldeutschland + 4.1 buhl converted to the phased `login` method,
 runs 57/58 + 59/60; datev/nuernberger/winsim stay legacy per user decision

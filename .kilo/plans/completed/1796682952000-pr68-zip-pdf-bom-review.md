@@ -1,7 +1,8 @@
 # Plan: PR #68 review — UTF-8 BOM in ZIP PDF members (flowcool)
 
-> Status: VALIDATED (2026-12-08) — S5 validation all green on the exact dev
-> tree; deployment skip user-confirmed; tree still dirty for S6/S7.
+> Status: DELIVERED (2026-12-08) — integrated on Gitea `dev`/`main`
+> (`e0f5512`), mirrored to GitHub (`75747bc`), PR #68 + issue #69 closed
+> (closed without merge, 2026-12-07T23:43:59Z).
 
 ## PR metadata
 
@@ -231,3 +232,14 @@ skip is accepted; no image build / canary check / smoke run required.
   transport") and links to the ZIP transport contract in
   `doc/RECIPE_AUTHORING.md` (updated by the PR) → no README/CONTRIBUTING
   change needed. Validation results + integration details recorded above.
+- S7 (2026-12-08): dev-commits single commit `e0f5512` (4 files, the
+  S3-confirmed message) pushed to `origin/dev`; promoted to Gitea `main`
+  ff-only (`95c4d57` → `e0f5512`, no tag — not a release, CHANGELOG stays
+  under `[Unreleased]`); mirror published (`sync_github.sh`, no tag): GitHub
+  `main` = `75747bc` (sanitized-by-amend), public gate green (tip tree
+  stripped, `.github` public-only, integrated content present). PR #68 close
+  comment posted (pull/68#issuecomment-7499741996) + closed without merge;
+  issue #69 close comment posted
+  (issues/69#issuecomment-7499742791) + closed (reason: completed).
+  Plan archived to `completed/`; plans README + triage queue updated.
+  Status DELIVERED.

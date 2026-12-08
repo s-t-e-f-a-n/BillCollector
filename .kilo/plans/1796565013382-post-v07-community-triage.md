@@ -28,13 +28,13 @@ Note-item triage (evidence-verified against the repo):
 |---|---|---|
 | 1 — Doc fixes | done | commit `41a0ba2`: README quickstart pins `v0.7` (lines 236/250), Vaultwarden sync-cache resync documented (line ~411), CHANGELOG Unreleased bullet present |
 | 2 — Roadmap plan updates | done | commit `2805a63`: trainer disambiguation rung in the roadmap plan (D2 + task 8 test case), plans README roadmap table + recipe-library entry |
-| 3 — GitHub queue | in progress, 5/9 | #65, #66 and #67 delivered 2026-12-06 (reviews `completed/1796583510898-pr65-freebox-recipe-review.md`, `completed/1796589116329-pr66-fulli-recipe-review.md`, `completed/1796594442419-pr67-cc-genevois-recipe-review.md`; all closed without merge, on Gitea `dev`/`main` and the GitHub mirror); #72 NetCologne and #60 Bourse Direct delivered 2026-12-07 (reviews `completed/1796599019358-pr72-netcologne-recipe-review.md`, `completed/1796628453483-pr60-bourse-direct-adapter-boundary-review.md`; closed without merge, on Gitea `dev`/`main` and the GitHub mirror); #62/#64/#68/#71 still open; 6 issues open, #59 closed with the #60 delivery |
+| 3 — GitHub queue | in progress, 6/9 | #65, #66 and #67 delivered 2026-12-06 (reviews `completed/1796583510898-pr65-freebox-recipe-review.md`, `completed/1796589116329-pr66-fulli-recipe-review.md`, `completed/1796594442419-pr67-cc-genevois-recipe-review.md`; all closed without merge, on Gitea `dev`/`main` and the GitHub mirror); #72 NetCologne and #60 Bourse Direct delivered 2026-12-07 (reviews `completed/1796599019358-pr72-netcologne-recipe-review.md`, `completed/1796628453483-pr60-bourse-direct-adapter-boundary-review.md`; closed without merge, on Gitea `dev`/`main` and the GitHub mirror); #68 ZIP PDF BOM delivered 2026-12-08 (review `completed/1796682952000-pr68-zip-pdf-bom-review.md`; closed without merge, on Gitea `dev`/`main` and the GitHub mirror); #62/#64/#71 still open; 5 issues open, #59 and #69 closed with their deliveries |
 | 4 — Issue #52 | draft awaiting user review | reply draft completed in-session 2026-12-06; not posted — posting is a user-gated public action |
 | 5 — Notes inbox cleanup | done | commit `1dea91c`: notes.txt holds only the header comment + the paperpull vision block |
 
 Next actions: (1) user review of the #52 draft, then posting (Task 4);
-(2) next queue pr-review session: PR #68 "Preserve UTF-8 BOM in ZIP PDF
-members" (Task 3, item 6).
+(2) next queue pr-review session: PR #71 "Support access tokens for
+authenticated ntfy servers" (Task 3, item 7).
 
 Note: the plans README Active line was refreshed 2026-12-06 with the
 re-prioritization doc commit (`1796580377488`); refresh it again at the first

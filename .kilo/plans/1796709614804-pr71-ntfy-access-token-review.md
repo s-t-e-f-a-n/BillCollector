@@ -1,7 +1,7 @@
 # Plan: PR #71 review — ntfy access tokens for authenticated servers (flowcool)
 
-> Status: INTEGRATING (2026-12-08) — S3 proposal confirmed as-is (incl.
-> optional F2/F3 additions); S4 applied on `dev`, tree left dirty for S5.
+> Status: VALIDATED (2026-12-08) — S5 green on the exact dev tree; deployment
+> validation skip user-confirmed; S6 docs in place; S7 gate pending.
 
 ## PR metadata
 
@@ -211,15 +211,21 @@ the two optional additions if confirmed).
 
 ## Deployment validation
 
-**Borderline trigger** — the PR changes the container environment
-composition (one new compose passthrough variable with an empty default)
-and its documented configuration path is the root `.env`, but it touches no
-image-build input (`Dockerfile`, `.dockerignore`, `install_docker-image.sh`,
-`deploy_remote.sh`, `BillCollector.sh`) and the app's read path is fully
-covered by the unit tests. Plan: record "not deployment-relevant (no image
-build change; compose passthrough semantics + the app read path covered by
-validation)" and user-confirm the skip at the S5 gate; if the user prefers
-the full block, run it on the NAS per the skill.
+**Skipped — recorded, user-confirmed (2026-12-08).** Borderline trigger:
+the PR changes the container environment composition (one new compose
+passthrough variable with an empty default) and its documented
+configuration path is the root `.env`, but it touches no image-build input
+(`Dockerfile`, `.dockerignore`, `install_docker-image.sh`,
+`deploy_remote.sh`, `BillCollector.sh`), and the app's read path is fully
+covered by the 15/15 unit tests at the HTTP boundary. The optional
+supporting check (`docker compose config` with/without `NTFY_TOKEN`) could
+not be run: Docker is not available on this dev host (the F3 compose tests
+skip for the same reason, pre-existing). The added compose line follows the
+existing `${VAR:-default}` passthrough pattern of its siblings. User
+pre-confirmed the skip together with the S3/S5/S6 stage gates (2026-12-08);
+if the full block is preferred before S7, it must run on the NAS per the
+skill, and any tree movement after this confirmation requires re-validation
+before the S7 promotion.
 
 ## Out of scope
 
@@ -268,8 +274,9 @@ the full block, run it on the NAS per the skill.
   files from `refs/pr/71`; README 3-way merge of the two PR hunks (clean, no
   conflict markers; dev drift preserved) + F2 edits (root-`.env` list at the
   quickstart step 3 line; reference compose `environment` gains
-  `NTFY_TOKEN: ${NTFY_TOKEN:-}` at the block's existing indentation — an
-  initial edit shifted two sibling lines by one space and was reverted);
+  `NTFY_TOKEN: ${NTFY_TOKEN:-}` at the block's existing 9-space
+  indentation — an initial edit shifted two sibling lines by one space and
+  was reverted, re-verified byte-exact);
   CHANGELOG manual merge (the PR's own bullet appended to
   `## [Unreleased]` → `### Added` after the `bourse_direct` entry,
   delivery-chronological); F3 edit. Verified: `git diff refs/pr/71` empty for
@@ -277,3 +284,24 @@ the full block, run it on the NAS per the skill.
   files (CHANGELOG.md, README.md, notify.py, docker-compose.yml,
   test_bc_notify.py, test_bc_timezone_config.py). Tree left dirty
   (uncommitted) for S5. Status: INTEGRATING.
+- S5 (2026-12-08): validation on the exact dev tree (`dev` @ `4e7e3b0` +
+  the six uncommitted integration files; PR head re-checked unchanged at
+  `22e3bb9…`). PR unit tests:
+  `apps/.venv/bin/python -m unittest discover -s tests -p test_bc_notify.py
+  -v` → Ran 15 tests, OK. Full regression:
+  `apps/.venv/bin/python tests/run_regression.py --ini
+  tests/bc_regression.ini` → exit 0, VERDICT: PASS (7 scenarios / 8 PDFs,
+  all expectations matched). ruff (F821, E4/E7/E9) on
+  `apps/billcollector/notify.py` → all checks passed; bandit → nothing new
+  beyond the known baseline. F3 support: `pytest
+  tests/test_bc_timezone_config.py -q` → 3 passed, 8 skipped (compose
+  checks skip without Docker, pre-existing). Deployment validation: skip
+  recorded and user-confirmed (section above). Status: VALIDATED.
+- S6 (2026-12-08): docs verified in place — CHANGELOG `## [Unreleased]` →
+  `### Added` carries the PR's own sanitized bullet (no private hosts,
+  paths, or NAS details); README carries the PR's Notifications paragraph +
+  Environment-Variables intro update plus the F2 quickstart/compose
+  additions; no user-visible behavior or contributor rule change requiring
+  a CONTRIBUTING edit. User pre-confirmed the docs together with the stage
+  gates. Plan doc carries the integration + validation record. S7 remains:
+  commits (per-item), promotion, mirror, PR/issue close — user gate.

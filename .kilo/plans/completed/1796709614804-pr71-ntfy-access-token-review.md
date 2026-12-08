@@ -1,7 +1,9 @@
 # Plan: PR #71 review — ntfy access tokens for authenticated servers (flowcool)
 
-> Status: VALIDATED (2026-12-08) — S5 green on the exact dev tree; deployment
-> validation skip user-confirmed; S6 docs in place; S7 gate pending.
+> Status: DELIVERED (2026-12-08) — integrated on Gitea `dev`
+> (`a7bae15`/`996e0a2`/`143fee4`), promoted to Gitea `main` (`143fee4`),
+> published to the GitHub mirror (`1d42900`); PR #71 closed without merge,
+> issue #70 closed.
 
 ## PR metadata
 
@@ -305,3 +307,22 @@ before the S7 promotion.
   a CONTRIBUTING edit. User pre-confirmed the docs together with the stage
   gates. Plan doc carries the integration + validation record. S7 remains:
   commits (per-item), promotion, mirror, PR/issue close — user gate.
+- S7 (2026-12-08): user confirmed all S7 gates ("confirmed, all").
+  dev-commits per item: `a7bae15` feat (`apps/billcollector/notify.py` +
+  `docker-compose.yml`), `996e0a2` test (`tests/test_bc_notify.py` +
+  `tests/test_bc_timezone_config.py`), `143fee4` doc (`README.md` +
+  `CHANGELOG.md`); pushed to `origin/dev`. Promotion (deploy Stage 2):
+  `main` ff-only `e0f5512..143fee4`, pushed to `origin/main`, `main` ==
+  `dev` verified. Mirror (deploy Stage 3): `sync_github.sh` → `github/main`
+  `75747bc...1d42900` (forced, sanitize-by-amend by design). Public gate:
+  new hash; root listing has no `.kilo`/`.vscode`/`.private`/`openwiki`/
+  `AGENTS.md`/`.openwikiignore`; `.github/workflows` carries only the
+  pre-existing public `publish.yml` (the private `openwiki-update.yml`
+  stripped); integrated content verified on `github/main` (`_post_ntfy` 6
+  references; `NTFY_TOKEN` in README/compose/CHANGELOG/timezone test).
+  PR #71: close comment posted
+  (https://github.com/s-t-e-f-a-n/BillCollector/pull/71#issuecomment-7509197913),
+  closed without merge 2026-12-08 07:11:28Z. Issue #70: close comment posted
+  (https://github.com/s-t-e-f-a-n/BillCollector/issues/70#issuecomment-7509212281),
+  closed 2026-12-08 07:11:57Z. Plan doc moved to `completed/`; plans README
+  + triage queue refreshed (7/9, next item PR #62). Status: DELIVERED.

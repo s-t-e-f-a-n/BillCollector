@@ -22,8 +22,9 @@ paths, so a moved file gains the `completed/` prefix.
    Direct delivered 2026-12-07, PR #68 ZIP PDF BOM, PR #71 ntfy access
    tokens, PR #62 Dockerfile runtime security packages and PR #64 noVNC
    runtime tooling delivered 2026-12-08 (all closed without merge, on Gitea
-   `dev`/`main` and the GitHub mirror); Task 4 (#52 reply) awaiting user
-   review; new PR #73 (opened 2026-12-08) awaits a triage/queue decision.
+    `dev`/`main` and the GitHub mirror); Task 4 done — the #52 reply was
+    posted 2026-12-08 (comment 7529992262); PR #73 triaged 2026-12-08 and
+    queued post-queue before #51.
 
 ## Roadmap (on hold)
 

@@ -28,14 +28,15 @@ Note-item triage (evidence-verified against the repo):
 |---|---|---|
 | 1 — Doc fixes | done | commit `41a0ba2`: README quickstart pins `v0.7` (lines 236/250), Vaultwarden sync-cache resync documented (line ~411), CHANGELOG Unreleased bullet present |
 | 2 — Roadmap plan updates | done | commit `2805a63`: trainer disambiguation rung in the roadmap plan (D2 + task 8 test case), plans README roadmap table + recipe-library entry |
-| 3 — GitHub queue | done, 9/9 | #65, #66 and #67 delivered 2026-12-06 (reviews `completed/1796583510898-pr65-freebox-recipe-review.md`, `completed/1796589116329-pr66-fulli-recipe-review.md`, `completed/1796594442419-pr67-cc-genevois-recipe-review.md`; all closed without merge, on Gitea `dev`/`main` and the GitHub mirror); #72 NetCologne and #60 Bourse Direct delivered 2026-12-07 (reviews `completed/1796599019358-pr72-netcologne-recipe-review.md`, `completed/1796628453483-pr60-bourse-direct-adapter-boundary-review.md`; closed without merge, on Gitea `dev`/`main` and the GitHub mirror); #68 ZIP PDF BOM, #71 ntfy access tokens, #62 Dockerfile runtime security packages and #64 noVNC runtime tooling delivered 2026-12-08 (reviews `completed/1796682952000-pr68-zip-pdf-bom-review.md`, `completed/1796709614804-pr71-ntfy-access-token-review.md`, `completed/1796716170015-pr62-runtime-security-packages-review.md`, `completed/1796732751891-pr64-novnc-assets-runtime-review.md`; closed without merge, on Gitea `dev`/`main` and the GitHub mirror); 2 issues open (#51, #52), #59, #61, #63, #69 and #70 closed with their deliveries; PR #73 (opened 2026-12-08) is new and not yet in the queue |
-| 4 — Issue #52 | draft awaiting user review | reply draft completed in-session 2026-12-06; not posted — posting is a user-gated public action |
+| 3 — GitHub queue | done, 9/9 | #65, #66 and #67 delivered 2026-12-06 (reviews `completed/1796583510898-pr65-freebox-recipe-review.md`, `completed/1796589116329-pr66-fulli-recipe-review.md`, `completed/1796594442419-pr67-cc-genevois-recipe-review.md`; all closed without merge, on Gitea `dev`/`main` and the GitHub mirror); #72 NetCologne and #60 Bourse Direct delivered 2026-12-07 (reviews `completed/1796599019358-pr72-netcologne-recipe-review.md`, `completed/1796628453483-pr60-bourse-direct-adapter-boundary-review.md`; closed without merge, on Gitea `dev`/`main` and the GitHub mirror); #68 ZIP PDF BOM, #71 ntfy access tokens, #62 Dockerfile runtime security packages and #64 noVNC runtime tooling delivered 2026-12-08 (reviews `completed/1796682952000-pr68-zip-pdf-bom-review.md`, `completed/1796709614804-pr71-ntfy-access-token-review.md`, `completed/1796716170015-pr62-runtime-security-packages-review.md`, `completed/1796732751891-pr64-novnc-assets-runtime-review.md`; closed without merge, on Gitea `dev`/`main` and the GitHub mirror); 2 issues open (#51, #52), #59, #61, #63, #69 and #70 closed with their deliveries; PR #73 (opened 2026-12-08) triaged 2026-12-08 and queued post-queue before #51 (see the Post-queue list) |
+| 4 — Issue #52 | posted | draft completed in-session 2026-12-06, user-reviewed 2026-12-08 and posted as-is (comment 7529992262); awaiting flowcool's agreement on the amended contract — the archive-side consumer lane starts on that agreement |
 | 5 — Notes inbox cleanup | done | commit `1dea91c`: notes.txt holds only the header comment + the paperpull vision block |
 
-Next actions: (1) user review of the #52 draft, then posting (Task 4);
-(2) GitHub queue complete 9/9 (2026-12-08) — new PR #73 "Accept optional
-transitions in protected login" (flowcool, opened 2026-12-08) awaits a
-triage/queue decision before a pr-review session starts.
+Next actions: (1) Task 4 done — the #52 reply was posted 2026-12-08
+(comment 7529992262); the archive-side consumer lane starts on flowcool's
+agreement; (2) GitHub queue complete 9/9 (2026-12-08); PR #73 triaged
+2026-12-08 and queued post-queue before #51 — its pr-review S1 session
+("review PR #73") starts when the user kicks it off.
 
 Note: the plans README Active line was refreshed 2026-12-06 with the
 re-prioritization doc commit (`1796580377488`); refresh it again at the first
@@ -162,7 +163,26 @@ if the status has moved.
 
 Post-queue (separate cycles, not part of this plan's queue), in this
 priority order:
-- #51 Bourse Direct provider recipe — only after item 5 (#60) lands.
+- #73 "Accept optional transitions in protected login" (flowcool, opened
+  2026-12-08; head `c3d6259`, base mirror tip `3a2094b`) — triaged
+  2026-12-08. Real contribution: exactly one commit touching
+  `apps/billcollector/runner.py` (+44/-14) and `tests/test_bc_login.py`
+  (+51); the PR diff's ~37.8k-line removals across 148 files are
+  fork-behind-base noise (fork base is mirror tip `1d42900` from the #71
+  delivery; the #64 delivery rewrote the mirror lineage to `3a2094b`).
+  No protected paths, no shared-interface change (login phase-machine
+  behavior only); ports the reviewed fork change flowcool/BillCollector#91;
+  claims 76 passing `tests/test_bc_login.py` (8 new cases: final session,
+  direct TOTP, optional chooser, stored session, immediate/delayed
+  transitions, durable reservation, submission count). Unblocks #51: the PR
+  body states the #51 Bourse Direct catalog candidate reproduces both
+  login-transition failures on public main (issue #51 was updated in the
+  same minute the PR opened). Queue decision: next queue item, before the
+  #51 recipe cycle; #51's re-qualification runs against the post-#73
+  engine. Value: **Reliability** (protected-login robustness) +
+  **Provider coverage** (enabler for #51).
+- #51 Bourse Direct provider recipe — after item 5 (#60, landed 2026-12-07)
+  and after #73 lands.
   Value: **Provider coverage** (first end-user-facing consumer of the #60
   engine).
 - Enforced read-only guarantee (Safety lane) — recipe-contract extension:
@@ -177,16 +197,17 @@ priority order:
   Value: **Reliability** (verifiable archive delivery/receipts for
   Paperless-ngx).
 
-### Task 4 — Issue #52 confirmation (draft done 2026-12-06, awaiting user review)
+### Task 4 — Issue #52 confirmation (posted 2026-12-08, comment 7529992262)
 
 Independent of the queue. **Status:** the reply draft answering the four
 clarifications on the archive-receipt contract was completed in-session on
-2026-12-06 and is awaiting user review. Nothing has been posted (the issue
-still shows only the pre-draft comments) — posting is a user-gated public
-action.
+2026-12-06, user-reviewed 2026-12-08, and posted as-is (comment
+7529992262, https://github.com/s-t-e-f-a-n/BillCollector/issues/52#issuecomment-7529992262).
+Awaiting flowcool's agreement on the amended contract; the archive-side
+consumer then becomes a separate implementation lane (its own plan).
 
-The draft lives in that session (`ses_db434e7bdffeGrVHpGdJCScziG`); resume
-it to review the exact wording, or re-draft from the four contract points
+The posted draft was drafted in session
+(`ses_db434e7bdffeGrVHpGdJCScziG`) from the four contract points
 and the scope note below — they are self-contained.
 
 1. Draft a reply to flowcool's 2026-11-12 ping on issue #52, answering the

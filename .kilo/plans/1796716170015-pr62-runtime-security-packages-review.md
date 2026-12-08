@@ -1,8 +1,8 @@
 # PR #62 Review: build: refresh inherited Ubuntu runtime security packages
 
-> Status: AWAITING-DECISION (2026-12-08) — S1 review complete; verdict: approve
-> with maintainer-side adaptation (rebase the 2-line Dockerfile hunk onto the
-> diverged dev apt layer, add a CHANGELOG entry).
+> Status: AWAITING-DECISION (2026-12-08) — S3 proposal confirmed by the user
+> (2026-12-08, pre-authorized "proceed with pr62 until s7"); S4 integration
+> in progress.
 
 ## PR metadata
 
@@ -110,6 +110,40 @@ the integrated change (the PR ships without one).
 | `doc/RECIPE_AUTHORING.md` | M (ZIP contract section only) | Skip — already in dev (line 185) |
 | `doc/RECIPE_METHODS.md` | M (unpack row + link only) | Skip — already in dev (line 212) |
 | ~100 files under `.kilo/`, `.private/`, `.vscode/`, `openwiki/`, `AGENTS.md`, `.openwikiignore`, `.github/workflows/` | D (fork-side sanitization artifacts) | Skip — never applied from a PR head |
+
+## S3 proposal (confirmed 2026-12-08, user pre-authorized through S7)
+
+- **Applied from the PR head:** none verbatim — the only substantive file
+  (`Dockerfile`) diverged on dev, so its two lines are applied as a manual
+  hunk (exact PR content, exact PR placement):
+  ```diff
+   RUN apt-get update && apt-get install -y --no-install-recommends \
+  +    apt libapt-pkg6.0t64 \
+       fonts-liberation fonts-dejavu-core fonts-dejavu-mono git \
+  +    libbrotli1 libcares2 libpcre2-8-0 zlib1g \
+       libasound2t64 libatk-bridge2.0-0 libatk1.0-0 libatspi2.0-0 \
+  ```
+- **Skipped:** CHANGELOG.md / README.md / doc/RECIPE_AUTHORING.md /
+  doc/RECIPE_METHODS.md (ZIP-transport docs already in dev) and all ~100
+  private-path deletions (comparison artifacts).
+- **Maintainer-side change (authored, not from the PR):** new
+  `### Security` subsection under `## [Unreleased]` in CHANGELOG.md (after
+  `### Fixed`), Keep a Changelog order:
+  ```
+  ### Security
+
+  - The Docker image build now explicitly refreshes inherited Ubuntu runtime
+    packages (`apt`, `libapt-pkg6.0t64`, `libbrotli1`, `libcares2`,
+    `libpcre2-8-0`, `zlib1g`) in the existing `apt-get update && apt-get
+    install` layer, so fresh builds pick up Ubuntu security updates (e.g.
+    PCRE 10.42-4ubuntu2.2) instead of the older versions that satisfy the
+    existing dependencies. (issue #61)
+  ```
+- **Commits to create (S7, one concern each):**
+  1. `build: docker — refresh inherited Ubuntu runtime packages in the APT
+     install layer (PR #62, flowcool)` — Dockerfile.
+  2. `doc: changelog — Security entry for the inherited-package refresh
+     (PR #62, flowcool)` — CHANGELOG.md.
 
 ## Validation plan (S5)
 

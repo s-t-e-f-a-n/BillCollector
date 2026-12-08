@@ -36,6 +36,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
    The legacy batch runner refuses this action. (issue #51)
 - Support authenticated ntfy servers through the optional `NTFY_TOKEN`
   environment variable.
+- The image runtime check opens the actual noVNC browser client and verifies its
+  websocket/RFB connection. The image extracts Ubuntu's noVNC static assets and
+  copyright without installing its unused Node.js/Pillow tooling. (issue #63)
 
 ### Changed
 

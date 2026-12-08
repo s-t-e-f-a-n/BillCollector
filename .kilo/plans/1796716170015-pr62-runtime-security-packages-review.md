@@ -1,8 +1,7 @@
 # PR #62 Review: build: refresh inherited Ubuntu runtime security packages
 
-> Status: AWAITING-DECISION (2026-12-08) — S3 proposal confirmed by the user
-> (2026-12-08, pre-authorized "proceed with pr62 until s7"); S4 integration
-> in progress.
+> Status: INTEGRATING (2026-12-08) — S4 done: the two-line Dockerfile hunk is
+> applied on dev (uncommitted); S5 validation next.
 
 ## PR metadata
 
@@ -144,6 +143,13 @@ the integrated change (the PR ships without one).
      install layer (PR #62, flowcool)` — Dockerfile.
   2. `doc: changelog — Security entry for the inherited-package refresh
      (PR #62, flowcool)` — CHANGELOG.md.
+- **S4 preflight (2026-12-08):** on `dev`, clean tree before the edit;
+  `git ls-remote github refs/pull/62/head` = `5bc5714f…` (unchanged since
+  S1); pre-image re-checked — the dev `Dockerfile` apt layer was unchanged
+  since the review (only plan-doc commits landed in between). Hunk applied;
+  the apt layer of the working tree is now byte-identical to the PR head's
+  (verified by diff: only the pre-existing dev-side VERSION/LABEL/xclip
+  differences remain). Tree left dirty for S5.
 
 ## Validation plan (S5)
 

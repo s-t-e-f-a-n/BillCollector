@@ -17,13 +17,13 @@ paths, so a moved file gains the `completed/` prefix.
 
 - `1796565013382-post-v07-community-triage.md` — post-v0.7 triage (notes
    inbox, community PR/issue queue, roadmap refinements); Tasks 1/2/5 done,
-   the GitHub queue (Task 3) in progress 8/9 — PR #65 Freebox, PR #66 Fulli
-   and PR #67 CC Genevois delivered 2026-12-06, PR #72 NetCologne and PR #60
-   Bourse Direct delivered 2026-12-07, PR #68 ZIP PDF BOM, PR #71 ntfy access
-   tokens and PR #62 Dockerfile runtime security packages delivered
-   2026-12-08 (all closed without merge, on Gitea `dev`/`main` and the
-   GitHub mirror); Task 4 (#52 reply) awaiting user review; next queue item
-   PR #64 (noVNC runtime tooling).
+   the GitHub queue (Task 3) done 9/9 — PR #65 Freebox, PR #66 Fulli and PR
+   #67 CC Genevois delivered 2026-12-06, PR #72 NetCologne and PR #60 Bourse
+   Direct delivered 2026-12-07, PR #68 ZIP PDF BOM, PR #71 ntfy access
+   tokens, PR #62 Dockerfile runtime security packages and PR #64 noVNC
+   runtime tooling delivered 2026-12-08 (all closed without merge, on Gitea
+   `dev`/`main` and the GitHub mirror); Task 4 (#52 reply) awaiting user
+   review; new PR #73 (opened 2026-12-08) awaits a triage/queue decision.
 
 ## Roadmap (on hold)
 
@@ -90,7 +90,17 @@ maintainer-side CHANGELOG Security entry, S5 green with full deployment
 validation on the NAS (scratch build, context canary, in-image package
 read-back PCRE `10.42-4ubuntu2.2`, runtime check incl. in-image regression),
 closed without merge with the publication-routine close comment; Gitea
-`4883704`, mirror `5e5769c`; issue #61 closed), the closing drive
+`4883704`, mirror `5e5769c`; issue #61 closed), the PR #64 noVNC assets
+runtime review (delivered 2026-12-08 — selective 4-file application onto
+Gitea `dev` (manual Dockerfile hunks post-#62, the PR test file with the F1
+port adaptation 6098→6198, manual CHANGELOG merge, README noVNC paragraph;
+the two stale v0.5 pin hunks skipped) with the 109 deleted fork-side
+sanitization files skipped, S5 green with full deployment validation on the
+NAS (scratch build, context canary, in-image asset read-back, in-image
+runtime check incl. the new noVNC websocket/RFB check, in-image regression,
+smoke run), closed without merge with the publication-routine close
+comment; Gitea `add3153`, mirror `3a2094b`; issue #63 closed), the closing
+drive
 (Phases 1–5 done 2026-12-03 —
 4.2 kabeldeutschland + 4.1 buhl converted to the phased `login` method,
 runs 57/58 + 59/60; datev/nuernberger/winsim stay legacy per user decision

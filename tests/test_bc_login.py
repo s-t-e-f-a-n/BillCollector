@@ -1055,3 +1055,54 @@ def test_migrate_prior_candidate_preserves_cleared_limit_one(tmp_path):
         assert settle_attempt(migrated, 1, run)
     finally:
         migrated.close()
+
+
+@pytest.mark.parametrize("path", ["final", "otp", "chooser", "existing"])
+@pytest.mark.parametrize("delay_ms", [0, 150])
+def test_optional_login_phases_follow_actual_session(input_login, path, delay_ms):
+    """A password response may finish login or skip the configured chooser."""
+    ctx, submissions, otp = input_login
+    step = input_triggered_phased_login_step()
+    chooser = {"steps": [], "success": {"selector": "#otp"},
+               "submit": {"step": 24, "methods": [
+                   {"method": "locator", "arguments": [{"selector": "#choose"}]},
+                   {"method": "click"}]}}
+    step["phases"][0]["success"] = {"selector": "#choose"}
+    step["phases"].insert(1, chooser)
+    ctx.page.evaluate("""({path, delay}) => {
+        window.choices = 0;
+        const button = document.createElement('button');
+        button.id = 'choose'; button.textContent = 'Choose'; button.hidden = true;
+        button.onclick = () => {
+            choices++; button.hidden = true;
+            document.querySelector('#otp').hidden = false;
+        };
+        document.body.append(button);
+        const old = document.querySelector('#password');
+        const password = old.cloneNode(true); old.replaceWith(password);
+        password.addEventListener('input', async () => {
+            counts[0]++;
+            await submitted('password');
+            setTimeout(() => {
+                password.hidden = true;
+                document.querySelector(path === 'final' ? '#account' :
+                    path === 'chooser' ? '#choose' : '#otp').hidden = false;
+            }, delay);
+        });
+        if (path === 'existing') document.querySelector('#account').hidden = false;
+    }""", {"path": path, "delay": delay_ms})
+    with mock.patch.object(runner, "pause_loop", return_value="cancel") as pause:
+        runner._execute_login(ctx, step)
+    pause.assert_not_called()
+    expected_otp = int(path in {"otp", "chooser"})
+    assert ctx.page.evaluate("counts") == [int(path != "existing"), expected_otp]
+    assert ctx.page.evaluate("choices") == int(path == "chooser")
+    assert otp.call_count == expected_otp
+    assert submissions == [(phase, 1, ctx.run_id) for phase in
+                           ([] if path == "existing" else ["password"] +
+                            (["otp"] if expected_otp else []))]
+    assert ctx.native_login_proven
+    assert ctx.page.locator("#account").is_visible()
+    task = ctx.db.get_task(ctx.task["id"])
+    assert task["login_failures"] == 0
+    assert task["login_pending_run_id"] is None

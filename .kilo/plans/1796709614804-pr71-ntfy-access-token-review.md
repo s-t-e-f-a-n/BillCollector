@@ -1,7 +1,7 @@
 # Plan: PR #71 review — ntfy access tokens for authenticated servers (flowcool)
 
-> Status: AWAITING-DECISION (2026-12-08) — verdict approve; user decision on
-> the integration proposal pending (S3).
+> Status: INTEGRATING (2026-12-08) — S3 proposal confirmed as-is (incl.
+> optional F2/F3 additions); S4 applied on `dev`, tree left dirty for S5.
 
 ## PR metadata
 
@@ -232,9 +232,10 @@ the full block, run it on the NAS per the skill.
 
 ## Open questions
 
-- None at S2. S3 decides the two optional maintainer-side additions (F2/F3);
-  S5 confirms the deployment-validation skip (or escalates to the full
-  block).
+- None. S3 confirmed the proposal as-is, including both optional
+  maintainer-side additions (F2, F3). S5 records the validation results and
+  the user-confirmed deployment-validation skip (pre-confirmed by the user on
+  2026-12-08 together with the stage gates; the S7 gate remains).
 
 ## Stage log
 
@@ -251,3 +252,28 @@ the full block, run it on the NAS per the skill.
   cross-PR green (#62/#64 no dependency); findings F1–F4; verdict approve.
 - S2 (2026-12-08): plan doc committed to `origin/dev`; verdict approve;
   status AWAITING-DECISION.
+- S3 (2026-12-08): user confirmed the integration proposal as-is, including
+  the two optional maintainer-side additions F2 (README root-`.env` variable
+  list + reference compose `environment` gain `NTFY_TOKEN`) and F3
+  (`tests/test_bc_timezone_config.py` host-env deletion set gains
+  `NTFY_TOKEN`). User pre-confirmed the remaining stage gates (S5 validation
+  incl. the deployment-validation skip, S6 docs); only the S7 gate (commits,
+  promotion, mirror, PR/issue close) still requires explicit confirmation.
+- S4 (2026-12-08): preflight re-verified on `dev` @ `ced8dfd` (clean tree;
+  `dev` moved from the S2 review state `d755678` by the doc-only S2 commit
+  only); PR head unchanged (`git ls-remote github refs/pull/71/head` =
+  `22e3bb9…`); pre-image checks re-run (`notify.py`, `docker-compose.yml`,
+  `tests/test_bc_notify.py` still byte-identical to the PR base; README and
+  CHANGELOG still diverged as planned). Applied: the three byte-identical
+  files from `refs/pr/71`; README 3-way merge of the two PR hunks (clean, no
+  conflict markers; dev drift preserved) + F2 edits (root-`.env` list at the
+  quickstart step 3 line; reference compose `environment` gains
+  `NTFY_TOKEN: ${NTFY_TOKEN:-}` at the block's existing indentation — an
+  initial edit shifted two sibling lines by one space and was reverted);
+  CHANGELOG manual merge (the PR's own bullet appended to
+  `## [Unreleased]` → `### Added` after the `bourse_direct` entry,
+  delivery-chronological); F3 edit. Verified: `git diff refs/pr/71` empty for
+  the three files; working-tree diff vs HEAD touches exactly the six planned
+  files (CHANGELOG.md, README.md, notify.py, docker-compose.yml,
+  test_bc_notify.py, test_bc_timezone_config.py). Tree left dirty
+  (uncommitted) for S5. Status: INTEGRATING.

@@ -1,4 +1,4 @@
-# Consumed items of 2026-12-06 were absorbed by .kilo/plans/1796565013382-post-v07-community-triage.md.
+# Consumed items of 2026-12-06 were absorbed by .kilo/plans/completed/1796565013382-post-v07-community-triage.md.
 
 Transitioning **BillCollector** from a tool built for developers and self-hosters into an accessible platform for end-users and recipe contributors requires bridging the gap between raw Python/Playwright automation and a polished, zero-configuration consumer experience.
 

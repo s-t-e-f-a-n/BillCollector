@@ -15,16 +15,11 @@ paths, so a moved file gains the `completed/` prefix.
 
 ## Active
 
-- `1796565013382-post-v07-community-triage.md` — post-v0.7 triage (notes
-   inbox, community PR/issue queue, roadmap refinements); Tasks 1/2/5 done,
-   the GitHub queue (Task 3) done 9/9 — PR #65 Freebox, PR #66 Fulli and PR
-   #67 CC Genevois delivered 2026-12-06, PR #72 NetCologne and PR #60 Bourse
-   Direct delivered 2026-12-07, PR #68 ZIP PDF BOM, PR #71 ntfy access
-   tokens, PR #62 Dockerfile runtime security packages and PR #64 noVNC
-   runtime tooling delivered 2026-12-08 (all closed without merge, on Gitea
-    `dev`/`main` and the GitHub mirror); Task 4 done — the #52 reply was
-    posted 2026-12-08 (comment 7529992262); PR #73 triaged 2026-12-08 and
-    queued post-queue before #51.
+None — the post-v0.7 triage plan was closed 2026-12-08 (all five tasks
+done; archived in `completed/1796565013382-post-v07-community-triage.md`).
+Its post-queue queue — PR #73 before #51, then the Safety lane, the Recipe
+Library phase 1, and the #52 archive-side consumer — runs as separate
+pr-review/implementation sessions.
 
 ## Roadmap (on hold)
 
@@ -39,7 +34,7 @@ the post-v0.7 triage (D2) — phased variant 1 → 2 → 3 (official
 export-as-template); phase 1 = official repo + `index.json` + in-app
 catalog, to be planned on explicit re-plan. Source: the former
 `.private/notes.txt` section of 2026-12-04 (consumed by
-`1796565013382-post-v07-community-triage.md`).
+`completed/1796565013382-post-v07-community-triage.md`).
 
 Enforced read-only guarantee (roadmap entry, 2026-12-06): Safety &
 non-interference lane per the value-scorecard decision rule (decision B1 of
@@ -48,10 +43,14 @@ read-only guarantee as a recipe-contract extension (control-word blocklist,
 document allowlist, deny-by-default, repo-wide safety test); persona: end
 users + self-hosters who hand over live financial logins; to be planned on
 explicit re-plan after the queue (post-queue bullet in
-`1796565013382-post-v07-community-triage.md`, Task 3).
+`completed/1796565013382-post-v07-community-triage.md`, Task 3).
 
-All other plans are archived: the v0.7 publication and plan closeout plan
-(delivered 2026-12-06 — `roadmap/` reorg, the two remaining plans closed,
+All other plans are archived: the post-v0.7 triage plan (closed 2026-12-08 —
+notes inbox cleanup, roadmap refinements, the 9-PR community queue delivered
+2026-12-06 → 2026-12-08, the #52 archive-receipt reply posted (comment
+7529992262); post-queue: PR #73 before #51, Safety lane, Recipe Library
+phase 1, #52 archive-side consumer), the v0.7 publication and plan closeout
+plan (delivered 2026-12-06 — `roadmap/` reorg, the two remaining plans closed,
 CHANGELOG finalization, and the v0.7 release through deploy-skill Stages
 1–5 incl. the NAS deploy), the recipe-repair locator-validation plan and
 the version-chip plan (both delivered 2026-12-06, archived in the v0.7

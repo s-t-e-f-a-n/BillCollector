@@ -45,7 +45,7 @@ uncommitted scorecard).
    `.private` is in the `STRIP` list of `.private/sync_github.sh` — the file
    stays off the GitHub mirror.
 3. **Apply Edits A–D** to
-   `.kilo/plans/1796565013382-post-v07-community-triage.md`, exactly as
+   `.kilo/plans/completed/1796565013382-post-v07-community-triage.md`, exactly as
    specified in the spec (verify each `oldString` match immediately before
    replacing). Do not touch the status rows, queue table, or #52 draft
    section.

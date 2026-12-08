@@ -2,7 +2,7 @@
 
 ## Context
 
-The remaining plan is `.kilo/plans/1796565013382-post-v07-community-triage.md`:
+The remaining plan is `.kilo/plans/completed/1796565013382-post-v07-community-triage.md`:
 Tasks 1/2/5 done; Task 3 (GitHub queue, 9 PRs) at 0/9; Task 4 (issue #52 reply
 draft) awaiting user review. The new `value-scorecard` skill
 (`.kilo/skills/value-scorecard/SKILL.md`) and its standing artifact

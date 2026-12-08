@@ -2,9 +2,9 @@
 
 Standing, versioned artifact: the current value scorecard for BillCollector
 development decisions. Established in
-`.kilo/plans/1796565013382-post-v07-community-triage.md` (decision D5,
-2026-12-06); migrated here 2026-12-06 so the scorecard survives the plan's
-closeout/archive. Maintained per the `value-scorecard` skill.
+`.kilo/plans/completed/1796565013382-post-v07-community-triage.md`
+(decision D5, 2026-12-06); migrated here 2026-12-06 so the scorecard survives
+the plan's closeout/archive. Maintained per the `value-scorecard` skill.
 
 ## Scale
 
@@ -38,7 +38,42 @@ persona):
 | Foundation | maintainers + future work: enabling architecture; the user-visible benefit lands with the follow-up work |
 | Safety & non-interference | end users + self-hosters who hand over live financial logins: assurance the tool never pays, transfers, deletes, or changes a setting |
 
-## Scores — current: v0.7 snapshot (2026-12-06)
+## Scores — current: post-queue snapshot (2026-12-08)
+
+Queue batch complete (post-v0.7 triage plan Task 3, 9/9 delivered
+2026-12-06 → 2026-12-08; plan closed 2026-12-08). Per decision D's re-score
+cadence: the recipe-sub-batch and full-queue re-scores collapsed into this
+single batch-end re-score (the full queue landed 2026-12-08 before the
+sub-batch re-score ran); the #51 coverage increment lands with the #51
+delivery. Each delta cites the plan responsible for the improvement.
+
+| Value category | Score | Δ | Evidence (post-queue 2026-12-08) | Responsible plan | Position |
+|---|---|---|---|---|---|
+| Onboarding new users | 30 | — | no evidence change (no onboarding work in the queue) | — | **lag** — accepted trade-off stands; revisit at the next re-score |
+| Provider coverage | 45 | **+5** | 11 validated recipes (7 at v0.7 + Freebox, Fulli, CC Genevois, NetCologne); #51 Bourse Direct pending (→12); no discovery mechanism yet | queue Task 3: `completed/1796583510898` (PR65), `completed/1796589116329` (PR66), `completed/1796594442419` (PR67), `completed/1796599019358` (PR72) | **lag** — next increments: #51, then the Recipe Library |
+| End-user UX | 55 | — | no evidence change | — | mid |
+| Recipe contributor UX | 70 | — | no evidence change (trainer rung + Recipe Library still parked/roadmap) | — | **lead** |
+| Foundation | 80 | **+5** | engine adapter boundary delivered: fixed trusted catalog path, literal `CHAINS` parsing, C3-surface validation, reserved actions prohibited, source frozen at run start; unblocks #51 | `completed/1796628453483` (PR60) | **lead** |
+| Security & hardening | 85 | **+5** | prior gaps closed: authenticated ntfy channel (`NTFY_TOKEN`), refreshed Ubuntu runtime security packages, noVNC asset slimming | `completed/1796709614804` (PR71), `completed/1796716170015` (PR62), `completed/1796732751891` (PR64) | **lead** |
+| Reliability | 85 | — (evidence refreshed) | ZIP PDF BOM fix delivered; #52 archive-receipt contract amended + confirmed 2026-12-08 (comment 7529992262); archive-side consumer still a separate lane | `completed/1796682952000` (PR68) + Task 4 of the triage plan | **lead** |
+| Safety & non-interference | 25 | — | no evidence change (lane opened 2026-12-06, re-plan pending) | — | **lag** — largest gap; enforced read-only guarantee re-plan pending |
+
+Focus reading:
+- **Invest** — Provider coverage (45) improved with the four merged recipes
+  but is still the growth constraint: next increment #51 Bourse Direct
+  (→12 recipes), then the Recipe Library (roadmap) for discovery and scale.
+  **Safety (25) remains the largest lag**: the enforced read-only guarantee
+  lane is open but unplanned (explicit re-plan; post-queue bullet in the
+  closed triage plan). Onboarding (30): accepted trade-off stands; revisit
+  at the next re-score.
+- **Keep** — Security (85), Reliability (85), Foundation (80), Contributor
+  UX (70): the queue shored up Security (gaps closed), Foundation (engine
+  boundary landed) and Reliability (BOM fix + #52 contract confirmed).
+- **Caveat** — where no comparable does the job at all, a high score
+  reflects absence of alternatives ("not blindsided"), not absolute
+  excellence.
+
+## Scores — v0.7 snapshot (2026-12-06, demoted 2026-12-08)
 
 | Value category | Score | Evidence (v0.7) | Position |
 |---|---|---|---|
@@ -58,9 +93,10 @@ Focus reading:
   gap** the competitor analysis reveals — the enforced read-only guarantee is
   a marketed trust feature PaperPull has and BC lacks (no control-word
   blocklist / document allowlist / deny-by-default / repo-wide safety test);
-  **lane opened 2026-12-06** — roadmap entry (plans README) + post-queue
-  bullet in `.kilo/plans/1796565013382-post-v07-community-triage.md`,
-  recipe-contract extension to be planned on explicit re-plan after the queue.
+   **lane opened 2026-12-06** — roadmap entry (plans README) + post-queue
+   bullet in
+   `.kilo/plans/completed/1796565013382-post-v07-community-triage.md`,
+   recipe-contract extension to be planned on explicit re-plan after the queue.
   Onboarding (30): **accepted trade-off, recorded 2026-12-06** — no feasible
   lane (paperpull phases 1/4 out of scope); the recipe library's provider
   discovery mitigates partially; revisit at the next re-score.
@@ -75,10 +111,13 @@ Focus reading:
 
 - Cadence: after each queue batch (the post-v0.7 triage plan's GitHub queue)
   and after each release; also when the comparable set changes. The
-  post-v0.7 queue re-scores twice instead of once at batch end: after the
-  recipe sub-batch (#65/#66/#67/#72) and after the full queue + #51
-  (recorded 2026-12-06, re-prioritization decision D —
-  `.kilo/plans/completed/1796580377488-post-v07-triage-reprioritization.md`).
+  post-v0.7 queue was due two re-scores (recipe sub-batch, then full queue
+  + #51; recorded 2026-12-06, re-prioritization decision D —
+  `.kilo/plans/completed/1796580377488-post-v07-triage-reprioritization.md`);
+  they collapsed into one batch-end re-score (2026-12-08, post-queue
+  snapshot) because the full queue landed before the sub-batch re-score ran.
+  Next re-scores: after the #51 delivery (coverage increment) and after the
+  next release.
 - A score changes only when its evidence changed; the Evidence cell must cite
   the commit/PR/release that moved it.
 - Re-scoring is a doc-only change: commit it with the work it follows, or as a

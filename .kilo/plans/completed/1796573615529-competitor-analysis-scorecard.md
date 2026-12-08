@@ -241,10 +241,10 @@ portability:
 - RPA use cases — UiPath community + bank statement download/reconciliation case
   studies; Power Automate; Automation Anywhere; Blue Prism; GenRPA/Jinbay
 - BC baseline — README.md, doc/RECIPE_METHODS.md (C3 method contract),
-  .kilo/plans/1796565013382-post-v07-community-triage.md (scorecard)
+  .kilo/plans/completed/1796565013382-post-v07-community-triage.md (scorecard)
 ```
 
-## Deliverable 2 — scorecard edits in `.kilo/plans/1796565013382-post-v07-community-triage.md`
+## Deliverable 2 — scorecard edits in `.kilo/plans/completed/1796565013382-post-v07-community-triage.md`
 
 Apply **only** the four edits below. Do not touch the plan's Task 1–5 status
 rows, the queue table, or the #52 draft section.
@@ -318,7 +318,7 @@ Replace the first Invest bullet with:
 1. Create `.private/competitor-analysis.md` with the exact content of
    Deliverable 1 (the fenced markdown block above).
 2. Apply Edits A–D to
-   `.kilo/plans/1796565013382-post-v07-community-triage.md` (verify each
+   `.kilo/plans/completed/1796565013382-post-v07-community-triage.md` (verify each
    `oldString` matches before replacing).
 3. Housekeeping: add this plan to the **Active** section of
    `.kilo/plans/README.md` (note: competitor analysis + scorecard re-anchoring;

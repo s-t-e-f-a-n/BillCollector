@@ -1,5 +1,14 @@
 # Plan: post-v0.7 triage — notes, community queue, roadmap refinements
 
+> Status: CLOSED (2026-12-08) — all five tasks done: Task 1 docs `41a0ba2`,
+> Task 2 roadmap `2805a63`, Task 3 queue 9/9 delivered 2026-12-06 →
+> 2026-12-08, Task 4 #52 reply posted (comment 7529992262), Task 5 notes
+> `1dea91c`. The queue-batch value re-score ran 2026-12-08 (scorecard
+> "post-queue" snapshot, deltas + responsible plans cited; the #51 coverage
+> increment lands with the #51 delivery). Plan archived to `completed/`.
+> Post-queue work (PR #73 before #51, Safety lane, Recipe Library phase 1,
+> #52 archive-side consumer) runs as separate sessions.
+
 ## Context
 
 v0.7 shipped 2026-12-06 (public release `v0.7`, GHCR image, NAS deployed and
@@ -247,7 +256,7 @@ Per D1, edit `.private/notes.txt`:
 - Keep: the paperpull 4-phase vision text (the "Transitioning BillCollector…"
   block) as the only remaining item.
 - Leave a one-line header comment at the top: consumed items of 2026-12-06
-  were absorbed by `.kilo/plans/1796565013382-post-v07-community-triage.md`.
+  were absorbed by `.kilo/plans/completed/1796565013382-post-v07-community-triage.md`.
 - Show the user the resulting file diff for confirmation before commit;
   commit with the Task 2 doc commit or as a separate doc commit (the file is
   in `.private/`, versioned with dev work).

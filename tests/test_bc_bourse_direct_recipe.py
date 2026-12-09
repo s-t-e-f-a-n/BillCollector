@@ -1,0 +1,346 @@
+"""Exercise the shipped Bourse Direct recipe against a loopback portal."""
+
+import hashlib
+import io
+import shutil
+import sqlite3
+import threading
+from datetime import UTC, date, datetime
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, urlencode, urlsplit
+
+import pytest
+import yaml
+from pypdf import PdfWriter
+
+from billcollector import config, downloads, recipes, runner
+from billcollector.db import Database
+from billcollector.variables import DateContext
+
+
+def original(generation=0, correction=False):
+    writer = PdfWriter()
+    writer.add_blank_page(200 if correction else 100, 100)
+    writer.add_metadata({'/CreationDate': str(generation)})
+    stream = io.BytesIO()
+    writer.write(stream)
+    return stream.getvalue()
+
+
+@pytest.fixture
+def lab(tmp_path, monkeypatch):
+    shipped = Path(__file__).resolve().parents[1] / "apps" / "recipes_playwright"
+    source = tmp_path / "recipes"
+    source.mkdir()
+    for name in (
+        "bourse_direct_adapter.py",
+        "recipe-pw__bourse_direct.yaml",
+        "recipe-pw-schema.yaml",
+    ):
+        shutil.copyfile(shipped / name, source / name)
+    (source / "bourse_direct_adapter.py").chmod(0o644)
+    monkeypatch.setattr(config, "RECIPE_DIR", source)
+    text = (source / 'recipe-pw__bourse_direct.yaml').read_text()
+    state = {'mode': 'totp', 'posts': [], 'reads': [], 'pdfs': [], 'fault': None,
+             'empty': False, 'generation': 0, 'correction': False, 'months': [],
+             'final_sessions': 0, 'otp_calls': 0, 'results': [], 'reservations': []}
+    db_path = tmp_path / 'proof.db'
+
+    class Portal(BaseHTTPRequestHandler):
+        def log_message(self, *_args):
+            pass
+
+        def respond(self, body, *, cookie=False):
+            self.send_response(200)
+            self.send_header('Content-Type', 'application/pdf' if isinstance(body, bytes) else 'text/html; charset=utf-8')
+            if cookie:
+                self.send_header('Set-Cookie', 'session=synthetic; Path=/; Max-Age=3600')
+            self.end_headers()
+            self.wfile.write(body if isinstance(body, bytes) else body.encode())
+
+        def final(self):
+            state['final_sessions'] += 1
+            return ('<a href="/fr/deconnexion">Logout</a>'
+                    '<a href="/fr/page/avis-operes">Notices</a>')
+
+        def do_POST(self):
+            body = parse_qs(self.rfile.read(int(self.headers['Content-Length'])).decode())
+            state['posts'].append(self.path)
+            with sqlite3.connect(db_path) as conn:
+                state['reservations'].append(conn.execute('SELECT login_pending_run_id FROM Task').fetchone()[0])
+            if self.path == '/password':
+                if body != {'username': ['invented'], 'password': ['invented']}:
+                    self.send_error(403)
+                    return
+                if state['mode'] == 'password':
+                    self.respond(self.final(), cookie=True)
+                elif state['mode'] == 'without_chooser':
+                    self.otp()
+                else:
+                    self.respond('<ul id="list-system"><li><a href="/otp"><img title="TOTP"></a></li></ul>')
+            elif self.path == '/otp-submit':
+                if body != {'otp': ['123456']}:
+                    self.send_error(403)
+                    return
+                if state['fault'] == 'finalization':
+                    self.respond('<p>OTP accepted but final session absent</p>')
+                else:
+                    self.respond(self.final(), cookie=True)
+            else:
+                self.send_error(403)
+
+        def do_GET(self):
+            path = urlsplit(self.path)
+            query = parse_qs(path.query)
+            if path.path == '/fr/login':
+                if state['mode'] == 'session' or 'session=synthetic' in self.headers.get('Cookie', ''):
+                    self.respond(self.final(), cookie=True)
+                elif state['mode'] == 'direct_otp':
+                    self.otp()
+                else:
+                    self.respond('<form action="/password" method="post">'
+                                 '<input name="username" id="bd_auth_login_type_login">'
+                                 '<input name="password" type="password" id="bd_auth_login_type_password">'
+                                 '<button>Sign in</button></form>')
+            elif path.path == '/otp':
+                self.otp()
+            elif 'session=synthetic' not in self.headers.get('Cookie', ''):
+                self.send_error(403)
+            elif path.path == '/fr/page/avis-operes':
+                self.respond(self.final() + '<iframe src="/priv/new/avis-operes.php"></iframe>')
+            elif path.path == '/priv/new/avis-operes.php':
+                year, month = int(query.get('year', ['2026'])[0]), int(query.get('month', ['1'])[0])
+                nc = query.get('nc', ['42'])[0]
+                if state['fault'] == 'account':
+                    nc = '99'
+                state['months'].append((year, month, nc))
+                previous = (year - 1, 12) if month == 1 else (year, month - 1)
+                target = '/priv/new/avis-operes.php?' + urlencode({'nc': nc, 'year': previous[0], 'month': previous[1]})
+                links = ''
+                if state['empty']:
+                    links = "Vous n'avez pas effectué d'opération ce mois-ci."
+                elif state['fault'] != 'missing_empty':
+                    for day in (2, 4):
+                        url = 'releveOpe.php?' + urlencode({'nc': nc, 'type': 'RO', 'year': year, 'month': month, 'day': day, 'trash': '/avis.pdf'})
+                        links += f'<a class="linkE" href="javascript:ouvrePopup(\'{url}\')">{day}</a>'
+                self.respond(f'''<script>function MoisPrecedent(){{location.href={target!r}}}</script>
+                <form method="get"><select id="nc" name="nc">
+                <option value="42" {'selected' if nc == '42' else ''}>Holder (Compte PEA)</option>
+                <option value="43" {'selected' if nc == '43' else ''}>Holder (Compte PEA-PME)</option>
+                </select></form><a title="Mois précédent" href="javascript:MoisPrecedent('RO',{nc},{month},{year})">Previous</a>{links}''')
+            elif path.path == '/priv/new/releveOpe.php':
+                state['reads'].append(self.path)
+                if query.get('pdf') == ['1']:
+                    data = original(state['generation'], state['correction'] and query['day'] == ['2'])
+                    state['pdfs'].append((self.path, data))
+                    self.respond(data)
+                else:
+                    query['pdf'] = ['1']
+                    if state['fault'] == 'pdf_account':
+                        query['nc'] = ['99']
+                    url = '/priv/new/releveOpe.php?' + urlencode({k: v[0] for k, v in query.items()})
+                    self.respond('missing' if state['fault'] == 'pdf_missing' else f'<a href="{url}">Format PDF</a>')
+            else:
+                self.send_error(404)
+
+        def otp(self):
+            self.respond('''<input type="radio" id="distrusted"><div class="code-input react-code-input">
+            <input oninput="if(this.value.length===6 && document.querySelector('#distrusted').checked){
+            const f=document.createElement('form');f.method='post';f.action='/otp-submit';
+            const i=document.createElement('input');i.name='otp';i.value=this.value;f.append(i);
+            document.body.append(f);f.submit();}"></div>''')
+
+    server = ThreadingHTTPServer(('127.0.0.1', 0), Portal)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    origin = f'http://127.0.0.1:{server.server_port}'
+    path = tmp_path / 'candidate.yaml'
+    # Only the public entry origin changes. Adapter source is byte-identical.
+    path.write_text(text.replace('https://www.boursedirect.fr', origin))
+    monkeypatch.setattr(config, 'DB_FILE', db_path)
+    monkeypatch.setattr(config, 'RUN_DIR', tmp_path / 'runs')
+    monkeypatch.setattr(config, 'PROFILE_ROOT', tmp_path / 'profiles')
+    monkeypatch.setattr(config, 'DOWNLOAD_DIR', tmp_path / 'downloads')
+    monkeypatch.setattr(config, 'LOG_DIR', tmp_path / 'logs')
+    monkeypatch.setattr(runner.display, 'allocate_display', lambda *_a: (99, 5999))
+    monkeypatch.setattr(runner.display, 'release_display', lambda *_a: None)
+    monkeypatch.setattr(runner, '_start_display_stack', lambda *_a: [])
+    monkeypatch.setattr(runner.display, 'stop_display_stack', lambda *_a: None)
+    monkeypatch.setattr(runner, '_vault_preflight', lambda *_a: {'user': 'invented', 'password': 'invented', 'otp': None, 'item_id': 'synthetic-item'})
+    monkeypatch.setattr(runner, 'pause_loop', lambda *_a, **_k: 'cancel')
+    monkeypatch.setattr(downloads, 'CONSUMERS', [])
+
+    def totp(*_a):
+        state['otp_calls'] += 1
+        return '{"data":{"data":"123456"}}'
+
+    monkeypatch.setattr(runner, 'get_totp', totp)
+
+    def launch(ctx, p):
+        ctx.context = p.chromium.launch_persistent_context(str(tmp_path / 'profile'), headless=True, service_workers='block')
+        ctx.context.route('**/*', lambda route: route.continue_() if urlsplit(route.request.url).netloc == urlsplit(origin).netloc else route.abort())
+        ctx.page = ctx.context.new_page()
+        ctx.bcs.page = ctx.page
+
+    monkeypatch.setattr(runner, '_launch_browser', launch)
+    db = Database(db_path)
+    db.set_setting('download_dir', str(tmp_path / 'downloads'))
+    task = db.create_task('bourse_direct', 'synthetic', recipe_file=str(path))
+    db.close()
+
+    capture = DateContext.capture
+
+    def run(start=date(2026, 1, 1), **options):
+        data = yaml.safe_load(path.read_text())
+        data['services'][0]['steps'][-1]['methods'][0]['arguments'][0].update(options)
+        path.write_text(yaml.safe_dump(data, sort_keys=False))
+        monkeypatch.setattr(runner.DateContext, 'capture',
+                            lambda window, override: capture(window, override, instant=datetime(2026, 1, 15, tzinfo=UTC)))
+        result = runner.run_task(task, date_from=start.isoformat() if start else None)
+        db = Database(db_path)
+        try:
+            rows = [dict(row) for row in db.conn.execute('SELECT * FROM Download')]
+            runs = [dict(row) for row in db.conn.execute('SELECT * FROM Run')]
+            if result:
+                print('FAILURE', [(r['step_number'], r['error']) for r in db.conn.execute('SELECT * FROM PageStatus')])
+            return result, rows, runs
+        finally:
+            db.close()
+
+    state.update(run=run, path=path, db_path=db_path)
+    try:
+        yield state
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(5)
+
+
+def test_actual_yaml_password_totp_repeat_correction(lab):
+    for generation, correction, expected_new in [(0, False, 2), (1, False, 2), (2, True, 3)]:
+        lab.update(generation=generation, correction=correction)
+        result, rows, runs = lab['run']()
+        assert result == 0
+        assert sum(r['duplicate_of_id'] is None for r in rows) == expected_new
+        assert runs[-1]['result'] == 'success'
+    assert lab['posts'] == ['/password', '/otp-submit']
+    assert lab['otp_calls'] == 1
+    assert all(lab['reservations'])
+    assert len(lab['pdfs']) == 6
+    for row, (_, body) in zip(rows, lab['pdfs'], strict=True):
+        # Duplicates may point at an earlier original; its recorded raw hash stays exact.
+        assert row['sha256'] == hashlib.sha256(body).hexdigest()
+        if row['duplicate_of_id'] is None:
+            assert Path(row['saved_path']).read_bytes() == body
+
+
+def test_actual_yaml_stored_session_needs_no_totp(lab):
+    lab['mode'] = 'session'
+    assert lab['run']()[0] == 0
+    assert lab['posts'] == [] and lab['otp_calls'] == 0
+
+
+def test_actual_yaml_direct_totp_resumes_native_phase(lab):
+    lab['mode'] = 'direct_otp'
+    assert lab['run']()[0] == 0
+    assert lab['posts'] == ['/otp-submit'] and lab['otp_calls'] == 1
+
+
+def test_native_default_and_recovery_share_task_history(lab):
+    lab['mode'] = 'session'
+    result, rows, _ = lab['run'](None)
+    assert result == 0 and len(rows) == 8
+    assert [m[:2] for m in lab['months']] == [(2026, 1), (2025, 12), (2025, 11), (2025, 10)]
+    lab['months'].clear()
+    result, rows, _ = lab['run'](date(2025, 1, 15))
+    assert result == 0 and len(rows) == 34
+    assert len(lab['months']) == 13 and lab['months'][-1][:2] == (2025, 1)
+    assert len({row['task_id'] for row in rows}) == 1
+    assert sum(row['duplicate_of_id'] is not None for row in rows) == 8
+
+
+def test_actual_yaml_selects_offered_pea_pme(lab):
+    lab['mode'] = 'session'
+    result, rows, _ = lab['run'](account_type='PEA-PME')
+    assert result == 0 and len(rows) == 2
+    assert all('nc=43' in url for url, _ in lab['pdfs'])
+
+
+def test_actual_yaml_password_to_final_skips_totp(lab):
+    lab['mode'] = 'password'
+    result, rows, runs = lab['run']()
+    assert result == 0 and len(rows) == 2
+    assert runs[-1]['result'] == 'success'
+    assert lab['final_sessions'] == 2  # Login response, then calendar entry.
+    assert lab['posts'] == ['/password'] and lab['otp_calls'] == 0
+    assert all(lab['reservations'])
+
+
+def test_actual_yaml_password_to_totp_without_chooser(lab):
+    lab['mode'] = 'without_chooser'
+    result, rows, _ = lab['run']()
+    assert result == 0 and len(rows) == 2
+    assert lab['posts'] == ['/password', '/otp-submit']
+    assert lab['otp_calls'] == 1 and all(lab['reservations'])
+
+
+def test_otp_submission_without_final_session_is_not_replayed(lab, monkeypatch):
+    outcomes = iter(("resume", "cancel"))
+    monkeypatch.setattr(runner, "pause_loop", lambda *_a, **_k: next(outcomes))
+    lab['fault'] = 'finalization'
+    result, rows, _ = lab['run']()
+    assert result == 1 and not rows
+    assert lab['posts'] == ['/password', '/otp-submit']
+    assert lab['otp_calls'] == 1
+
+
+def test_actual_yaml_months_cross_year_include_first_partial_month(lab):
+    lab['mode'] = 'session'
+    result, rows, _ = lab['run'](date(2025, 12, 20))
+    assert result == 0 and len(rows) == 4
+    assert [m[:2] for m in lab['months']] == [(2026, 1), (2025, 12)]
+
+
+@pytest.mark.parametrize('fault', ['missing_empty', 'pdf_account', 'pdf_missing', 'account'])
+def test_source_failure_has_no_original_read(lab, fault):
+    lab.update(mode='session', fault=fault)
+    assert lab['run'](timeout_ms=1500)[0] == 1
+    assert not lab['pdfs']
+
+
+def test_explicit_empty_keeps_engine_failure_semantics(lab):
+    lab.update(mode='session', empty=True)
+    result, rows, runs = lab['run']()
+    assert result == 1 and not rows
+    assert runs[-1]['result'] == 'failure'
+
+
+@pytest.mark.parametrize('options', [{'max_months': 1}, {'max_items': 1}, {'timeout_ms': 1}])
+def test_each_traversal_bound(lab, options):
+    lab['mode'] = 'session'
+    assert lab['run'](date(2025, 12, 20), **options)[0] == 1
+    assert not lab['pdfs']
+
+
+def test_actual_candidate_all_c3_gates(lab, tmp_path, monkeypatch):
+    text = lab['path'].read_text()
+    assert recipes.validate_recipe(text)[0]
+    saved = tmp_path / 'save.yaml'
+    assert recipes.save_recipe(saved, text)[0]
+    assert recipes.load_recipe(saved)[0]
+    assert lab['run']()[0] == 0
+    source = config.RECIPE_DIR / 'bourse_direct_adapter.py'
+    before = source.read_bytes()
+    try:
+        source.write_text('CHAINS = {"bad": [{"method": "unknown"}]}\ndef collect(api, options): pass\n')
+        assert not recipes.validate_recipe(text)[0]
+        assert not recipes.save_recipe(saved, text)[0]
+        assert saved.read_text() == text
+        assert not recipes.load_recipe(saved)[0]
+        monkeypatch.setattr(runner.display, 'allocate_display', lambda *_a: pytest.fail('display acquired after invalid C3'))
+        monkeypatch.setattr(runner, '_vault_preflight', lambda *_a: pytest.fail('vault acquired after invalid C3'))
+        monkeypatch.setattr(runner, '_launch_browser', lambda *_a: pytest.fail('browser acquired after invalid C3'))
+        assert lab['run']()[0] == 1
+    finally:
+        source.write_bytes(before)

@@ -139,9 +139,13 @@ def test_shipped_recipes_and_documented_login_candidate_validate():
     import re
     from pathlib import Path
 
+    from tests.scenarios import SERVICE_TO_SITE
+
     root = Path(__file__).resolve().parents[1]
     paths = sorted((root / 'apps/recipes_playwright').glob('recipe-pw__*.yaml'))
-    assert len(paths) == 15
+    expected_fixtures = {f'recipe-pw__{service}.yaml' for service in SERVICE_TO_SITE}
+    missing_fixtures = expected_fixtures - {path.name for path in paths}
+    assert not missing_fixtures, sorted(missing_fixtures)
     for path in paths:
         ok, error, _ = validate_recipe(path.read_text())
         assert ok, (path.name, error)

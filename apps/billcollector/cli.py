@@ -74,6 +74,24 @@ def _build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def seed_recipes_from_catalog(database) -> None:
+    """The D6 startup auto-seed (Recipe Library W2).
+
+    Installs the catalog recipe of every task service whose local recipe
+    file is missing, run in the ``serve`` flow before the UI is
+    registered. Never blocks startup: any failure is logged and
+    swallowed (D6) - the local recipe table renders regardless of the
+    catalog state. ``catalog`` is imported lazily so the ``run`` and
+    ``doctor`` paths stay free of the web/requests stack."""
+    try:
+        from . import catalog
+
+        catalog.seed_missing(database)
+    except Exception:
+        logger.warning("auto-seed at startup failed; continuing",
+                       exc_info=True)
+
+
 def main(argv=None) -> int:
     """CLI entry point; returns the process exit code."""
     config.load_env()
@@ -102,6 +120,10 @@ def main(argv=None) -> int:
         logger.info("serve starting on %s:%d (ini import created %d task(s), "
                     "total %d)", args.host, args.port, created,
                     len(database.list_tasks()))
+        # D6 startup auto-seed (Recipe Library W2): install the catalog
+        # recipe of every task service whose local file is missing, before
+        # the UI is registered. Never blocks startup.
+        seed_recipes_from_catalog(database)
         # Lazy import: NiceGUI is only needed when actually serving.
         from .ui import app as ui_app
 

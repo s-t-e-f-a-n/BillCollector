@@ -191,6 +191,59 @@ async def test_git_commit_switch_round_trips(user, testdb):
     assert testdb.get_setting("git_commit_enabled") == "false"
 
 
+async def test_recipe_catalog_switch_defaults_on(user, testdb):
+    """The catalog switch is on by default (absent Settings row -> on,
+    the D3 default), unlike the git switch (off by default)."""
+    assert testdb.get_setting("recipe_catalog_enabled") is None
+    await _login(user, testdb)
+    await user.open("/settings")
+    (switch,) = user.find(marker="set-recipe_catalog_enabled").elements
+    assert switch.value is True
+
+
+async def test_recipe_catalog_switch_round_trips(user, testdb):
+    """The switch stores ``true``/``false`` via the single Save (read +
+    saved exactly like the git switch) and a reloaded page shows the
+    stored state."""
+    await _login(user, testdb)
+    await user.open("/settings")
+
+    (switch,) = user.find(marker="set-recipe_catalog_enabled").elements
+    assert switch.value is True  # the D3 default (on)
+    switch.value = False
+    user.find(marker="set-save").click()
+    assert testdb.get_setting("recipe_catalog_enabled") == "false"
+
+    await user.open("/settings")
+    (switch,) = user.find(marker="set-recipe_catalog_enabled").elements
+    assert switch.value is False
+    switch.value = True
+    user.find(marker="set-save").click()
+    assert testdb.get_setting("recipe_catalog_enabled") == "true"
+
+
+async def test_recipe_catalog_url_round_trips_and_allows_empty(user, testdb):
+    """The catalog URL field writes its Settings row through the single
+    Save; clearing it is valid (empty = the built-in default URL, the D3
+    default), unlike the required text fields."""
+    await _login(user, testdb)
+    await user.open("/settings")
+
+    assert _field(user, "recipe_catalog_url").value == ""
+    _field(user, "recipe_catalog_url").value = "http://catalog.local/index.json"
+    user.find(marker="set-save").click()
+    assert testdb.get_setting("recipe_catalog_url") \
+        == "http://catalog.local/index.json"
+    assert user.notify.contains("Settings saved")
+
+    _field(user, "recipe_catalog_url").value = "   "
+    user.find(marker="set-save").click()
+    assert testdb.get_setting("recipe_catalog_url") == ""
+
+    await user.open("/settings")  # reload: the value comes from the table
+    assert _field(user, "recipe_catalog_url").value == ""
+
+
 async def test_vault_fields_round_trip_and_allow_empty(user, testdb):
     """The vault fields write their Settings rows through the single
     Save; clearing one is valid (empty = environment fallback), unlike

@@ -23,12 +23,17 @@ subtitle title:
   environment values; an empty field shows the currently effective
   environment value in its hint, re-read on page load only)
 - **Git** - the ``git_commit_enabled`` switch
+- **Recipe catalog** - the ``recipe_catalog_enabled`` switch (on by
+  default; read + saved exactly like the git switch, not a FIELDS entry)
+  + the ``recipe_catalog_url`` field (a FIELDS ``optional_text`` entry;
+  empty = the built-in official-repo URL)
 
 One **Save** button at the bottom (right-aligned, ``save`` icon,
 tooltip) writes all daemon settings at once: every field is validated
-first (``_validate``; the git switch needs no validation) and the save
-is all-or-nothing - all valid writes every value (all ``FIELDS`` keys +
-``git_commit_enabled``) and notifies "Settings saved"; any invalid
+first (``_validate``; the git and catalog switches need no validation)
+and the save is all-or-nothing - all valid writes every value (all
+``FIELDS`` keys + ``git_commit_enabled`` + ``recipe_catalog_enabled``)
+and notifies "Settings saved"; any invalid
 writes nothing and notifies the failing keys' names
 (``invalid: <key>, <key>``). No dirty tracking: Save is always
 available and idempotent. ``ui_password_hash``, ``session_secret`` and
@@ -38,7 +43,7 @@ available and idempotent. ``ui_password_hash``, ``session_secret`` and
 from fastapi import Request
 from nicegui import ui
 
-from .. import config
+from .. import catalog, config
 from ..db import Database
 from .auth import MIN_PASSWORD_LENGTH, hash_password, require_auth, set_password_hash
 from .layout import build_layout
@@ -73,6 +78,8 @@ FIELDS = (
      "Empty: use the BW_API_URL environment value."),
     ("vault_api_host", "Vault API host", "optional_text",
      "Optional Host header override; empty: the URL's host."),
+    ("recipe_catalog_url", "Catalog URL", "optional_text",
+     "Empty: the built-in URL (the official recipes repo)."),
 )
 
 
@@ -243,6 +250,29 @@ def register_settings(db: Database) -> None:
                         ui.label("Auto-commit recipe edits saved in the "
                                  "UI.").classes("text-xs text-slate-400")
 
+            # ---- Recipe catalog --------------------------------------------
+            # The switch is read + saved exactly like git_commit_enabled
+            # (not a FIELDS entry; absent row = on, the D3 default); the
+            # URL is the FIELDS optional_text entry (empty = the built-in
+            # official-repo URL).
+            with ui.card().classes("w-full"):
+                ui.label("Recipe catalog").classes("text-subtitle1")
+                with ui.column().classes("w-full gap-4"):
+                    with ui.row().classes("w-full items-start gap-3"):
+                        ui.label("Enable catalog").classes(
+                            "w-48 shrink-0 pt-3")
+                        with ui.column().classes("gap-1"):
+                            catalog_switch = ui.switch(
+                                value=catalog.catalog_enabled(db)) \
+                                .mark("set-recipe_catalog_enabled")
+                            ui.label("Discover and install community "
+                                     "recipes from the official recipes "
+                                     "repo.").classes(
+                                "text-xs text-slate-400")
+                    k, label, kind, hint = _field_spec("recipe_catalog_url")
+                    controls["recipe_catalog_url"] = field_row(
+                        label, k, kind, hint)
+
             # ---- One Save (all-or-nothing) ---------------------------------
             with ui.row().classes("w-full justify-end"):
                 save_btn = ui.button(icon="save").props("color=primary") \
@@ -268,6 +298,9 @@ def register_settings(db: Database) -> None:
                         db.set_setting(key, stored)
                     db.set_setting("git_commit_enabled",
                                    "true" if commit_switch.value
+                                   else "false")
+                    db.set_setting("recipe_catalog_enabled",
+                                   "true" if catalog_switch.value
                                    else "false")
                     ui.notify("Settings saved", type="positive")
 

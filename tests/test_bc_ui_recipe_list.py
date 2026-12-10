@@ -11,10 +11,30 @@ a success (verified), a broken YAML file with a failure run (invalid +
 failing), a valid recipe with only an interrupted run (unverified -
 interrupted is never evidence), a valid recipe that never ran, and a
 service with tasks but no recipe file (the flagged row).
+
+Recipe Library W4 (the merged catalog table): the page fetches the
+catalog index once per load, so an autouse fixture stubs
+``catalog.fetch_index_full`` for every test in the file - the real
+fetch is impossible in the suite anyway (the conftest socket guard
+allows loopback only) - with the deterministic pre-W7 degraded default
+(the built-in URL 404s until the official repo exists, no cache yet).
+The W4 tests override the stub per test and cover: a catalog key
+without a local file becomes a flagged row (Install offered) whose
+handler writes the sha-pinned file and reloads the page; a
+sha-differing local file offers Update with the overwrite
+confirmation (Cancel keeps the file, Replace overwrites and reloads);
+a disabled catalog renders no catalog column/row/state line and never
+fetches; a failed fetch keeps the local table intact with the degraded
+state line (the fresh-failure and the stale-cache variants); the
+``test*`` service files stay hidden; and no Refresh control exists
+(the page re-fetches on every load).
 """
 
+import asyncio
+import hashlib
 import os
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -22,6 +42,7 @@ from nicegui import ui
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "apps"))
 
+from billcollector import catalog  # noqa: E402
 from billcollector import config  # noqa: E402
 from billcollector.db import Database  # noqa: E402
 from billcollector.ui import auth  # noqa: E402
@@ -126,6 +147,94 @@ def _table_rows(user) -> list[dict]:
     return table.rows
 
 
+# --- Recipe Library W4 (the merged catalog table) --------------------
+
+# The deterministic fetched_at stamp of the W4 stubs (the state line
+# shows its first 10 characters).
+FETCHED_AT = "2026-12-10T08:00:00+00:00"
+
+
+def _entry(key: str, name: str = None, sha: str = None,
+           version: str = "1", origin: str = "community") -> dict:
+    """One catalog index entry (Design contract section 2 of the plan)."""
+    return {
+        "service": key,
+        "name": name or key.replace("_", " "),
+        "sha256": sha or "0" * 64,
+        "version": version,
+        "origin": origin,
+    }
+
+
+def _sha(text: str) -> str:
+    """The entry's sha256 pin of ``text`` (the index pins the raw file
+    bytes; the written file must match it for the row to read as
+    installed)."""
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _stub_fetch(monkeypatch, entries=(), error=None,
+                fetched_at: str = FETCHED_AT,
+                stale: bool = False) -> list:
+    """A deterministic ``catalog.fetch_index_full`` for the page load.
+
+    The real fetch is impossible in the suite (the conftest socket
+    guard allows loopback only) and the page re-fetches on every load,
+    so the autouse fixture below gives every test in the file a stub;
+    the W4 tests override it. Returns the list of requested URLs."""
+    calls: list = []
+
+    def fake(url, timeout=10):
+        calls.append(url)
+        return list(entries), error, fetched_at, stale
+
+    monkeypatch.setattr(catalog, "fetch_index_full", fake)
+    return calls
+
+
+def _stub_file_fetch(monkeypatch, text: str) -> list:
+    """The install gate's file fetch (``catalog.fetch_recipe_file``):
+    returns the given recipe text without a network round trip; the full
+    validation gate and the write still run (the sha256 check lives in
+    the real fetcher - the W1 unit tests' territory - so the entry's pin
+    is set to the text's digest and the written file is asserted to
+    match it). Returns the list of requested URLs."""
+    calls: list = []
+
+    def fake(url, entry, timeout=15):
+        calls.append(url)
+        return text, None
+
+    monkeypatch.setattr(catalog, "fetch_recipe_file", fake)
+    return calls
+
+
+@pytest.fixture(autouse=True)
+def degraded_catalog(monkeypatch):
+    """The pre-W7 state for every test in the file: the built-in URL
+    404s until the official repo exists, no cache yet (the W4 tests
+    override this stub with their own entries)."""
+    return _stub_fetch(monkeypatch, error="fetch failed: HTTP 404")
+
+
+async def _wait(predicate, message: str, timeout: float = 5.0) -> None:
+    """Poll until ``predicate()`` holds: the row-action handlers run
+    async (the install in a worker thread, then a background page
+    reload), so the test yields control until the effect lands (the
+    dashboard's D3.2 pattern)."""
+    deadline = time.monotonic() + timeout
+    while not predicate():
+        if time.monotonic() >= deadline:
+            raise AssertionError(message)
+        await asyncio.sleep(0.01)
+
+
+def _state_line(user) -> str:
+    """The catalog state line's text (the W4 ``catalog-state`` marker)."""
+    (label,) = user.find(marker="catalog-state").elements
+    return label.text
+
+
 async def test_rows_badges_and_evidence(user, testdb, tmp_path, monkeypatch):
     """One row per recipe file (key order) then the file-less service:
     the valid/invalid badges with the first error line, the evidence
@@ -222,6 +331,214 @@ async def test_unauthenticated_request_redirects_to_login(user):
     response = await user.http_client.get("/recipes", follow_redirects=False)
     assert response.status_code == 307
     assert response.headers["location"] == "/login"
+
+
+async def test_catalog_key_without_local_file_offers_install(
+        user, testdb, tmp_path, monkeypatch):
+    """A catalog key with no local file (and no task) becomes a flagged
+    row (the no-recipe-file pattern) that offers Install; the install
+    handler runs the full catalog gate in a worker thread and writes the
+    sha-pinned file."""
+    text = _recipe("svc-f")
+    _stub_fetch(monkeypatch, entries=[_entry("svc-f", sha=_sha(text))])
+    file_calls = _stub_file_fetch(monkeypatch, text)
+    _seed_files(tmp_path, monkeypatch)
+    _seed_tasks(testdb)
+
+    await _login(user, testdb)
+    await user.open("/recipes")
+
+    assert _state_line(user) == \
+        f"Catalog: 1 recipes — updated {FETCHED_AT[:10]}"
+    rows = _table_rows(user)
+    # The local rows are intact; the catalog key is appended as the
+    # flagged row (no link, no tasks, no validation).
+    assert [r["key"] for r in rows] == \
+        ["svc-a", "svc-b", "svc-c", "svc-d", "svc-e", "svc-f"]
+    (row_f,) = (r for r in rows if r["key"] == "svc-f")
+    assert row_f["link"] is None
+    assert row_f["tasks"] == 0
+    assert row_f["valid"] is None
+    assert row_f["origin"] == "community"
+    assert row_f["version"] == "1"
+    assert row_f["state"] == "install"
+
+    # Install routes through the rowaction CustomEvent (the body slot's
+    # button dispatches it; see ROW_BODY).
+    user.find(kind=ui.table).trigger(
+        "rowaction", {"action": "install", "key": "svc-f"})
+    path = config.recipe_save_path_for("svc-f")
+    await _wait(lambda: path.exists(),
+                "install did not write the recipe file")
+    assert path.read_text(encoding="utf-8") == text
+    assert hashlib.sha256(path.read_bytes()).hexdigest() == _sha(text)
+    assert len(file_calls) == 1
+
+    # The page reloads on success (the simulation cannot run the
+    # client-side navigation, so the reload is simulated by re-opening
+    # the page): the key is now a local-file row in the installed state.
+    await user.open("/recipes")
+    (row_f,) = (r for r in _table_rows(user) if r["key"] == "svc-f")
+    assert row_f["link"] == "svc-f"
+    assert row_f["valid"] is True
+    assert row_f["state"] == "installed"
+
+
+async def test_update_confirmation_replaces_the_local_file(
+        user, testdb, tmp_path, monkeypatch):
+    """A local file that differs from the index's sha pin offers Update;
+    the overwrite confirmation (D4) is explicit - Cancel keeps the local
+    file (and fetches nothing), Replace overwrites it with the pinned
+    content."""
+    new_text = _recipe("svc-a").replace("Full happy path.",
+                                        "Full happy path, updated.")
+    _stub_fetch(monkeypatch, entries=[_entry("svc-a", sha=_sha(new_text),
+                                             version="2")])
+    file_calls = _stub_file_fetch(monkeypatch, new_text)
+    recipe_dir = _seed_files(tmp_path, monkeypatch)
+    _seed_tasks(testdb)
+    original = (recipe_dir / config.recipe_filename_for("svc-a")).read_text(
+        encoding="utf-8")
+
+    await _login(user, testdb)
+    await user.open("/recipes")
+
+    (row_a,) = (r for r in _table_rows(user) if r["key"] == "svc-a")
+    assert row_a["origin"] == "community"
+    assert row_a["version"] == "2"
+    assert row_a["state"] == "update_available"
+
+    user.find(kind=ui.table).trigger(
+        "rowaction", {"action": "update", "key": "svc-a", "name": "svc-a"})
+    await user.should_see(marker="recipe-update-message")
+    (message,) = user.find(marker="recipe-update-message").elements
+    assert "Replace the local recipe for svc-a?" in message.text
+
+    # Cancel keeps the local file and does not run the install gate.
+    # (The dialog's close itself is not assertable: Dialog.close sets
+    # value=False, which the browserless ElementFilter does not model as
+    # hidden - the file and the fetch call count are the contract.)
+    user.find(marker="recipe-update-cancel").click()
+    assert (recipe_dir / config.recipe_filename_for("svc-a")).read_text(
+        encoding="utf-8") == original
+    assert file_calls == []
+
+    # Re-offer from a fresh page (the closed dialog's buttons would
+    # still match the marker in the simulation): Replace overwrites,
+    # and the row reads installed after the reload.
+    await user.open("/recipes")
+    user.find(kind=ui.table).trigger(
+        "rowaction", {"action": "update", "key": "svc-a", "name": "svc-a"})
+    await user.should_see(marker="recipe-update-confirm")
+    user.find(marker="recipe-update-confirm").click()
+    path = config.recipe_save_path_for("svc-a")
+    await _wait(lambda: path.read_text(encoding="utf-8") == new_text,
+                "Replace did not overwrite the local recipe file")
+    assert hashlib.sha256(path.read_bytes()).hexdigest() == _sha(new_text)
+    assert len(file_calls) == 1
+
+    await user.open("/recipes")
+    (row_a,) = (r for r in _table_rows(user) if r["key"] == "svc-a")
+    assert row_a["state"] == "installed"
+
+
+async def test_disabled_catalog_hides_the_catalog_columns_and_never_fetches(
+        user, testdb, tmp_path, monkeypatch, degraded_catalog):
+    """A disabled catalog renders the plain local table: no catalog or
+    action columns, no state line, and no index fetch at all."""
+    testdb.set_setting("recipe_catalog_enabled", "0")
+    _seed_files(tmp_path, monkeypatch)
+    _seed_tasks(testdb)
+
+    await _login(user, testdb)
+    await user.open("/recipes")
+
+    from billcollector.ui.recipe_list import BASE_COLUMNS
+    (table,) = user.find(kind=ui.table).elements
+    assert [c["name"] for c in table.columns] == \
+        [c["name"] for c in BASE_COLUMNS]
+    await user.should_not_see(marker="catalog-state")
+    assert degraded_catalog == []
+    for row in _table_rows(user):
+        assert row["origin"] is None
+        assert row["state"] is None
+
+
+async def test_fetch_failure_keeps_the_local_table(
+        user, testdb, tmp_path, monkeypatch, degraded_catalog):
+    """A fresh fetch failure (no cache yet - the pre-W7 default, the
+    autouse stub's 404) keeps the local table intact and shows the
+    degraded state line; the page re-fetches on every load (the reason
+    there is no Refresh control)."""
+    _seed_files(tmp_path, monkeypatch)
+    _seed_tasks(testdb)
+
+    await _login(user, testdb)
+    await user.open("/recipes")
+
+    assert degraded_catalog == [catalog.DEFAULT_CATALOG_URL]
+    assert _state_line(user) == \
+        "Catalog unavailable (fetch failed: HTTP 404)"
+    rows = _table_rows(user)
+    assert [r["key"] for r in rows] == \
+        ["svc-a", "svc-b", "svc-c", "svc-d", "svc-e"]
+    for row in rows:
+        assert row["origin"] is None
+
+    await user.open("/recipes")
+    assert degraded_catalog == [catalog.DEFAULT_CATALOG_URL,
+                                catalog.DEFAULT_CATALOG_URL]
+
+
+async def test_stale_cache_is_served_with_the_note(user, testdb, tmp_path,
+                                                   monkeypatch):
+    """A failed fetch with a cache for the URL serves the stale entries
+    (the table merges them as usual) with the stale-cache note in the
+    state line."""
+    text = _recipe("svc-f")
+    _stub_fetch(monkeypatch, entries=[_entry("svc-f", sha=_sha(text))],
+                error="fetch failed: HTTP 500", stale=True)
+    _seed_files(tmp_path, monkeypatch)
+    _seed_tasks(testdb)
+
+    await _login(user, testdb)
+    await user.open("/recipes")
+
+    assert _state_line(user) == \
+        "Catalog: 1 recipes (stale cache — fetch failed: HTTP 500)"
+    (row_f,) = (r for r in _table_rows(user) if r["key"] == "svc-f")
+    assert row_f["state"] == "install"
+
+
+async def test_test_services_are_hidden_from_the_table(user, testdb,
+                                                       tmp_path,
+                                                       monkeypatch):
+    """The local mock portal's regression recipes (the ``test*``
+    services) stay out of the table (the filter is in the page function,
+    not in ``list_recipe_files``, so the editor routes /recipes/test*
+    keep working by direct URL)."""
+    recipe_dir = _seed_files(tmp_path, monkeypatch)
+    (recipe_dir / config.recipe_filename_for("testfoo")).write_text(
+        _recipe("testfoo"), encoding="utf-8")
+    _seed_tasks(testdb)
+
+    await _login(user, testdb)
+    await user.open("/recipes")
+
+    assert [r["key"] for r in _table_rows(user)] == \
+        ["svc-a", "svc-b", "svc-c", "svc-d", "svc-e"]
+
+
+async def test_no_refresh_control_on_the_page(user, testdb, tmp_path,
+                                              monkeypatch):
+    """The page carries no Refresh control: the index is re-fetched on
+    every load, so a manual refresh would be redundant."""
+    _seed_files(tmp_path, monkeypatch)
+    _seed_tasks(testdb)
+
+    await _login(user, testdb)
+    await user.open("/recipes")
+    await user.should_not_see(content="Refresh")
 
 
 def test_row_links_use_native_anchors():

@@ -13,15 +13,39 @@ evidence** badge: the newest *conclusive* run of any task of the service
 **unverified**. Services that have tasks but no recipe file get a
 flagged row (red **no recipe file** badge, task count, no link).
 
+The community catalog (Recipe Library W4) merges into the same table -
+no new page, no new nav item: the catalog index is fetched once per
+page load (a bounded 10 s fetch in a worker thread; the page re-fetches
+on every load, so there is no Refresh control), and two columns appear
+when the catalog is enabled: **Catalog** (the entry's origin badge
+``community``/``maintainer`` + display version) and **Action**
+(``Install`` when the local file is missing, ``Update`` with an
+overwrite confirmation when it differs from the index's sha256 pin, and
+a **New task** link - catalog rows only - that deep-links to
+``/?new_task=<service>``). A local-file row gains the catalog columns
+when its key is in the index; a catalog key without a local file
+becomes a flagged row (the no-recipe-file pattern, Install offered)
+even when no task exists. A disabled catalog (or the column-less state
+it implies) and a failed fetch both render the local table intact - a
+failed fetch adds the degraded state line
+("Catalog unavailable (…)" / the stale-cache note) instead of the
+"Catalog: N recipes — updated …" line (the D3 hard guarantee). The
+``test*`` services (the local mock portal's regression recipes) are
+hidden from the table; the editor routes ``/recipes/test*`` keep
+working by direct URL.
+
 Polling trade-off: the ~2 s refresh re-reads only the evidence column.
-The file list and the validation state are computed once on page load -
-recipe files change through the editor (which revalidates on save) or
-git, and a page refresh revalidates.
+The file list, the validation state and the catalog index are computed
+once on page load - recipe files change through the editor (which
+revalidates on save) or git, and a page refresh revalidates.
 """
+
+import asyncio
 
 from fastapi import Request
 from nicegui import ui
 
+from .. import catalog
 from ..db import Database
 from ..recipes import list_recipe_files, load_recipe
 from .auth import require_auth
@@ -34,12 +58,19 @@ REFRESH_INTERVAL = 2.0
 # Run results that are conclusive evidence about a recipe.
 CONCLUSIVE_RESULTS = ("success", "failure", "needs_attention")
 
-COLUMNS = [
+BASE_COLUMNS = [
     table_column("recipe", "Recipe"),
     table_column("tasks", "Tasks", align="right", mono=True),
     table_column("overlay", "Overlay"),
     table_column("valid", "Valid"),
     table_column("evidence", "Last evidence"),
+]
+
+# The catalog columns (Recipe Library W4), appended when the catalog is
+# enabled; a disabled catalog renders the table without them.
+CATALOG_COLUMNS = [
+    table_column("catalog", "Catalog"),
+    table_column("action", "Action", align="right"),
 ]
 
 # Custom row body: the cells carry links, badges and a tooltip, so they
@@ -50,6 +81,14 @@ COLUMNS = [
 # UMD build does not export QLink, so a q-link in a runtime-compiled
 # template renders as an inert custom element (no link behavior, no
 # hover affordance).
+#
+# Action cell (Recipe Library W4): the Install/Update buttons are
+# runtime-compiled slot content, so a click cannot call a Python handler
+# directly - the button dispatches a bubbling DOM ``rowaction``
+# CustomEvent (``detail`` = the payload) on itself, and
+# ``table.on("rowaction", ...)`` below lands on the q-table root (the
+# dashboard's ROW_BODY contract). ``.stop`` keeps the click from
+# reaching the row.
 ROW_BODY = """
 <q-tr :props="props">
   <q-td v-for="col in props.cols" :key="col.name" :props="{ ...props, col: col }">
@@ -80,6 +119,25 @@ ROW_BODY = """
       </a>
       <q-badge v-else color="grey" outline>unverified</q-badge>
     </template>
+    <template v-else-if="col.name === 'catalog'">
+      <span v-if="props.row.origin" class="inline-flex items-center gap-1">
+        <q-badge :color="props.row.origin === 'community' ? 'teal' : 'blue'" outline>
+          {{ props.row.origin }}
+        </q-badge>
+        <span v-if="props.row.version" class="text-xs font-mono">v{{ props.row.version }}</span>
+      </span>
+      <span v-else class="text-slate-400">—</span>
+    </template>
+    <template v-else-if="col.name === 'action'">
+      <span v-if="props.row.origin" class="inline-flex items-center gap-2">
+        <q-btn v-if="props.row.state === 'install'" size="sm" color="primary"
+               @click.stop="$event.currentTarget.dispatchEvent(new CustomEvent('rowaction', {detail: {action: 'install', key: props.row.key}, bubbles: true}))">Install</q-btn>
+        <q-btn v-else-if="props.row.state === 'update_available'" size="sm"
+               @click.stop="$event.currentTarget.dispatchEvent(new CustomEvent('rowaction', {detail: {action: 'update', key: props.row.key, name: props.row.name}, bubbles: true}))">Update</q-btn>
+        <a :href="'/?new_task=' + props.row.key" class="no-underline text-sky-400 text-xs">New task</a>
+      </span>
+      <span v-else class="text-slate-400">—</span>
+    </template>
     <span v-else-if="col.name === 'tasks' && props.row.tasks === 0"
           :class="col.mono ? 'font-mono' : ''" class="text-slate-400">0</span>
     <span v-else :class="col.mono ? 'font-mono' : ''">{{ props.row[col.name] }}</span>
@@ -104,6 +162,32 @@ def _display_name(key: str, grouped: dict[str, list[dict]]) -> str:
     if key in grouped:
         return grouped[key][0]["service"]
     return key.replace("_", " ")
+
+
+def _row(key: str, name: str, link, tasks: int, overlay: bool, valid,
+         valid_error: str, entry) -> dict:
+    """One merged table row: the local-file / flagged-task fields plus,
+    when ``entry`` (the catalog entry for the key) is not None, the
+    catalog cell - the entry's origin + display version and the row
+    state against the local file (``install`` / ``installed`` /
+    ``update_available``)."""
+    row = {
+        "key": key,
+        "name": name,
+        "link": link,
+        "tasks": tasks,
+        "overlay": overlay,
+        "valid": valid,
+        "valid_error": valid_error,
+        "origin": None,
+        "version": None,
+        "state": None,
+    }
+    if entry is not None:
+        row["origin"] = entry.get("origin") or "community"
+        row["version"] = str(entry.get("version") or "")
+        row["state"] = catalog.row_state(entry)
+    return row
 
 
 def _validate(path) -> tuple[bool, str]:
@@ -131,7 +215,7 @@ def register_recipe_index(db: Database) -> None:
     """Register the recipe index page (``/recipes``)."""
 
     @ui.page("/recipes", title="Recipes")
-    def recipe_index(request: Request) -> None:
+    async def recipe_index(request: Request) -> None:
         redirect = require_auth(request)
         if redirect is not None:
             return redirect
@@ -139,34 +223,66 @@ def register_recipe_index(db: Database) -> None:
 
         ui.label("Recipes").classes("text-h5 font-bold")
 
-        files = list_recipe_files()
+        # The test* services are the local mock portal's regression
+        # recipes (development-only): they stay out of the table (the
+        # editor routes /recipes/test* keep working by direct URL). The
+        # filter is here, not in list_recipe_files (other callers want
+        # the full list).
+        files = [f for f in list_recipe_files()
+                 if not f[0].startswith("test")]
         grouped = _task_keys(db.list_tasks())
+
+        # The catalog index is fetched once per page load in a worker
+        # thread (the bounded 10 s fetch must not block the event loop);
+        # the page re-fetches on every load, so there is no Refresh
+        # control. A disabled catalog (url None) renders the plain local
+        # table without the catalog columns; a failed fetch renders it
+        # too, plus the degraded state line (the D3 hard guarantee).
+        url = catalog.catalog_url(db)
+        entries: list[dict] = []
+        cat_error: str | None = None
+        fetched_at: str | None = None
+        if url is not None:
+            entries, cat_error, fetched_at, _stale = await asyncio.to_thread(
+                catalog.fetch_index_full, url)
+        by_key = {str(e["service"]): e for e in entries}
+
+        if url is not None:
+            if cat_error is None:
+                state_text = (f"Catalog: {len(entries)} recipes — "
+                              f"updated {fetched_at[:10]}")
+            elif entries:
+                state_text = (f"Catalog: {len(entries)} recipes "
+                              f"(stale cache — {cat_error})")
+            else:
+                state_text = f"Catalog unavailable ({cat_error})"
+            ui.label(state_text).classes("text-slate-400") \
+                .mark("catalog-state")
 
         # File list, display names and validation: once on page load (the
         # polling trade-off, see the module docstring).
         rows = []
         for key, path, overlay in files:
             valid, valid_error = _validate(path)
-            rows.append({
-                "key": key,
-                "name": _display_name(key, grouped),
-                "link": _display_name(key, grouped),
-                "tasks": len(grouped.get(key, [])),
-                "overlay": overlay,
-                "valid": valid,
-                "valid_error": valid_error,
-            })
+            rows.append(_row(
+                key, _display_name(key, grouped), _display_name(key, grouped),
+                len(grouped.get(key, [])), overlay, valid, valid_error,
+                by_key.get(key) if url is not None else None))
         file_keys = {key for key, _p, _o in files}
         for key in sorted(set(grouped) - file_keys):
-            rows.append({
-                "key": key,
-                "name": _display_name(key, grouped),
-                "link": None,
-                "tasks": len(grouped[key]),
-                "overlay": False,
-                "valid": None,
-                "valid_error": "",
-            })
+            rows.append(_row(
+                key, _display_name(key, grouped), None, len(grouped[key]),
+                False, None, "",
+                by_key.get(key) if url is not None else None))
+        # Catalog keys without a local file become flagged rows even when
+        # no task exists (the discovery case: the recipe is offered
+        # before the task).
+        if url is not None:
+            for key in sorted(set(by_key) - file_keys - set(grouped)):
+                entry = by_key[key]
+                rows.append(_row(
+                    key, str(entry.get("name") or key.replace("_", " ")),
+                    None, 0, False, None, "", entry))
 
         def refresh_evidence() -> None:
             """DB poll (~2 s): re-read only the Last evidence column."""
@@ -176,7 +292,49 @@ def register_recipe_index(db: Database) -> None:
                     row["evidence_run_id"] = _evidence(db, task_ids)
             table.rows = rows
 
-        table = ui.table(columns=COLUMNS, rows=rows).classes("w-full")
+        columns = BASE_COLUMNS + (CATALOG_COLUMNS if url is not None else [])
+        table = ui.table(columns=columns, rows=rows).classes("w-full")
         table.add_slot("body", ROW_BODY)
         refresh_evidence()
         ui.timer(REFRESH_INTERVAL, refresh_evidence)
+
+        async def on_row_action(e) -> None:
+            """The Action cell's buttons (the body slot dispatches the
+            bubbling rowaction CustomEvent; see ROW_BODY): Install runs
+            the full catalog install gate in a worker thread and reloads
+            the page on success (failure: the first error line in a
+            notify, nothing written); Update first asks for the
+            overwrite confirmation (D4)."""
+            detail = e.args if isinstance(e.args, dict) else {}
+            action = detail.get("action")
+            key = str(detail.get("key") or "")
+            entry = by_key.get(key)
+            if action not in ("install", "update") or entry is None:
+                return
+
+            async def do_install() -> None:
+                ok, error = await asyncio.to_thread(catalog.install, db, entry)
+                if ok:
+                    ui.navigate.to("/recipes")
+                else:
+                    ui.notify((error or "").split("\n")[0] or "install failed",
+                              type="negative")
+
+            if action == "install":
+                await do_install()
+                return
+            name = str(detail.get("name") or key)
+            with ui.dialog() as confirm, ui.card().classes("w-96"):
+                ui.label(f"Replace the local recipe for {name}? Local "
+                         "edits will be overwritten.").classes("text-h6") \
+                    .mark("recipe-update-message")
+                with ui.row().classes("w-full justify-end gap-2"):
+                    ui.button("Cancel", on_click=confirm.close) \
+                        .props("flat").mark("recipe-update-cancel")
+                    replace_btn = ui.button("Replace") \
+                        .props("color=primary").mark("recipe-update-confirm")
+            confirm.open()
+            replace_btn.on("click", lambda _e: do_install())
+
+        table.on("rowaction", on_row_action,
+                 js_handler="(event) => emit(event.detail)")

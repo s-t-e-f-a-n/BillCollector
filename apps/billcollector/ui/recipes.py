@@ -66,6 +66,21 @@ the vault cannot be reached) and a **Prepend goto** action that
 inserts the goto step at the top of the edited document, renumbers all
 steps (outer + nested, the trainer's convention), re-serializes the
 editor, and re-runs the gate.
+
+Recipe Library W5 (the pre-install preview stage): when the service
+has no local recipe file and the catalog (Recipe Library W1) carries
+an entry for it, the page renders the read-only **detailed view** of
+the catalog recipe instead of the editor: the entry's name,
+description, origin badge, version, ``updated`` and ``source`` link,
+the step summary (what the recipe does, in reading order - D5.1
+``parse_steps``), the trust note (the recipe runs with the task's
+vault credentials - read it before installing), an **Install** action
+(the full catalog gate, D4; success reloads the page into the editor)
+and a **New task** deep link (``/?new_task=<service>``). The
+``?proposal=`` preload is editor-only and never runs for the preview.
+A failed recipe-file fetch renders the error line above the unchanged
+missing-file editor state (the table keeps offering Install); a
+missing entry or a disabled catalog leaves the empty state untouched.
 """
 
 import asyncio
@@ -75,7 +90,7 @@ import yaml
 from fastapi import Request
 from nicegui import ui
 
-from .. import config, gitcommit
+from .. import catalog, config, gitcommit
 from ..control import ControlClient, ControlError
 from ..db import Database
 from ..login import validate_success
@@ -319,11 +334,98 @@ def _render_step(container, entry) -> None:
         _render_step(container, child)
 
 
+def _render_catalog_preview(db: Database, entry: dict, text: str,
+                            service: str, path, tasks) -> None:
+    """The pre-install preview stage (Recipe Library W5): the
+    read-only view of the catalog recipe of a service without a local
+    file - the entry's name, description, origin badge, version,
+    ``updated`` and ``source`` link, the step summary (what the recipe
+    does, in reading order - D5.1 ``parse_steps`` with the editor
+    sidebar's renderer), the trust note, the **Install** action (the
+    full catalog gate, D4; success reloads the page into the editor),
+    and the **New task** deep link (``/?new_task=<service>``)."""
+    with ui.card().classes("w-full border border-slate-800") \
+            .mark("recipe-preview"):
+        with ui.row().classes("w-full items-center gap-3"):
+            ui.label(f"Recipe: {service}").classes("text-h6")
+            ui.label(f"{path.name} (missing)").classes("text-slate-400")
+        ui.label(str(entry.get("name") or service.replace("_", " "))) \
+            .classes("text-h6").mark("recipe-preview-name")
+        description = str(entry.get("description") or "").strip()
+        if description:
+            ui.label(description).classes("text-slate-300") \
+                .mark("recipe-preview-description")
+        with ui.row().classes("w-full items-center gap-2"):
+            origin = str(entry.get("origin") or "community")
+            ui.badge(origin,
+                     color="teal" if origin == "community" else "blue") \
+                .mark("recipe-preview-origin")
+            version = str(entry.get("version") or "")
+            if version:
+                ui.label(f"v{version}").classes("font-mono text-xs") \
+                    .mark("recipe-preview-version")
+            updated = str(entry.get("updated") or "")
+            if updated:
+                ui.label(f"updated {updated}").classes("text-slate-400") \
+                    .mark("recipe-preview-updated")
+            source = str(entry.get("source") or "").strip()
+            if source:
+                ui.link("source", source).classes("text-sky-400") \
+                    .mark("recipe-preview-source")
+        ui.label("What this recipe does:").classes("text-subtitle1")
+        steps_body = ui.column().classes("w-full gap-1 text-sm") \
+            .mark("recipe-preview-steps")
+        with steps_body:
+            try:
+                steps = parse_steps(yaml.safe_load(text))
+            except yaml.YAMLError:
+                steps = None
+            if steps:
+                for step in steps:
+                    _render_step(steps_body, step)
+            else:
+                ui.label("(the recipe file could not be parsed; the "
+                         "install runs the full validation gate)") \
+                    .classes("text-amber-300")
+        if tasks:
+            ui.label("Tasks: " + ", ".join(
+                f"{t['service']} / {t['user'] or '—'}" for t in tasks
+            )).classes("text-slate-400")
+        vault_targets = (", ".join(
+            f"{t['service']} {t['user'] or '—'}" for t in tasks)
+            if tasks else service)
+        ui.label(
+            "Trust note: this recipe runs with the task's vault "
+            f"credentials for {vault_targets} — read it before "
+            "installing."
+        ).classes("text-amber-300").mark("recipe-preview-trust")
+
+        async def on_install(_e=None) -> None:
+            """The preview's **Install** (D4): the full catalog install
+            gate (fetch + validate + write) in a worker thread;
+            success reloads the page into the editor (the file exists
+            now), failure notifies with the first error line (nothing
+            written)."""
+            ok, error = await asyncio.to_thread(catalog.install, db, entry)
+            if ok:
+                ui.navigate.to(f"/recipes/{service}")
+            else:
+                ui.notify((error or "").split("\n")[0] or "install failed",
+                          type="negative")
+
+        with ui.row().classes("w-full items-center gap-2"):
+            install_btn = ui.button("Install", icon="download") \
+                .props("color=primary").mark("recipe-install")
+            ui.link("New task", f"/?new_task={service}") \
+                .classes("text-sky-400").mark("recipe-new-task")
+            install_btn.on("click", on_install)
+
+
 def register_recipe_editor(db: Database, orchestrator: Orchestrator) -> None:
     """Register the recipe editor page (``/recipes/<service>``)."""
 
     @ui.page("/recipes/{service}", title="Recipe editor")
-    def recipe_page(request: Request, service: str) -> None:
+    async def recipe_page(request: Request, service: str) -> None:
         redirect = require_auth(request)
         if redirect is not None:
             return redirect
@@ -336,6 +438,36 @@ def register_recipe_editor(db: Database, orchestrator: Orchestrator) -> None:
         _ok, _error, text, old_data = load_recipe(path)
         state = "" if path.exists() else " (missing)"
         tasks = [t for t in db.list_tasks() if t["service"] == service]
+
+        # ---- Recipe Library W5: the pre-install preview stage ----------
+        # No local file + a catalog entry: render the read-only preview
+        # of the catalog recipe (the detailed view, the pre-install
+        # comprehension stage) and return before the editor (the
+        # proposal preload is editor-only and must not run here). The
+        # fetches run in worker threads (the bounded 10 s index + 15 s
+        # file, user-initiated navigation). A failed file fetch falls
+        # through to the unchanged missing-file editor state plus the
+        # error line (the table keeps offering Install); a missing
+        # entry or a disabled catalog leaves the empty state untouched.
+        preview_error = None
+        if not path.exists():
+            url = catalog.catalog_url(db)
+            if url is not None:
+                entries, _index_error = await asyncio.to_thread(
+                    catalog.fetch_index, url)
+                key = service.lower().replace(" ", "_")
+                entry = next((e for e in entries
+                              if str(e["service"]) == key), None)
+                if entry is not None:
+                    preview_text, preview_error = await asyncio.to_thread(
+                        catalog.fetch_recipe_file, url, entry)
+                    if preview_error is None:
+                        _render_catalog_preview(db, entry, preview_text,
+                                                service, path, tasks)
+                        return
+        if preview_error is not None:
+            ui.label(f"Catalog recipe fetch failed: {preview_error}") \
+                .classes("text-rose-400").mark("recipe-preview-error")
 
         # ---- Proposal preload (?proposal=<run_id>, manual mode 3f) ------
         proposal_param = request.query_params.get("proposal")

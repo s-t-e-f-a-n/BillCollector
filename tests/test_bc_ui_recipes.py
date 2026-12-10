@@ -25,10 +25,26 @@ trainer proposal (``recipe_proposal.yaml`` in the run's data dir) under
 the review banner; a missing run or a run without a proposal file shows
 a hint and the current recipe, and saving the preloaded proposal runs
 through the existing Validate -> Save gate unchanged.
+
+Recipe Library W5 (the pre-install preview stage): when the service has
+no local recipe file and the catalog carries an entry for it, the page
+renders the read-only preview of the catalog recipe instead of the
+editor - the entry's metadata, the step summary (D5.1
+``parse_steps``), the trust note, the **Install** action (the full
+catalog gate, D4; success writes the file and navigates back to the
+editor) and the **New task** deep link. The ``?proposal=`` preload is
+editor-only and never runs for the preview. A failed recipe-file fetch
+falls through to the unchanged missing-file editor state plus the error
+line; a missing entry or a disabled catalog (no fetch at all) leaves
+the empty state untouched. The W5 tests stub ``catalog.fetch_index`` /
+``catalog.fetch_recipe_file`` (the conftest socket guard allows
+loopback only); every earlier test seeds a local file first, so the
+preview branch is never reached by them.
 """
 
 import asyncio
 import base64
+import hashlib
 import json
 import os
 import socket
@@ -43,7 +59,7 @@ import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "apps"))
 
-from billcollector import config, gitcommit  # noqa: E402
+from billcollector import catalog, config, gitcommit  # noqa: E402
 from billcollector.control import ControlError  # noqa: E402
 from billcollector.db import Database  # noqa: E402
 from billcollector.orchestrator import Orchestrator  # noqa: E402
@@ -1261,6 +1277,197 @@ async def test_goto_repair_save_writes_the_repaired_recipe(
     (result,) = user.find(marker="recipe-result").elements
     assert "Saved" in result.text
     await user.should_see(marker="recipe-run-now")
+
+
+# ---- Recipe Library W5 (the pre-install preview stage) -----------------
+
+def _sha(text: str) -> str:
+    """The entry's sha256 pin of ``text`` (the index pins the raw file
+    bytes; the sha check lives in the real fetcher, which the W5 tests
+    stub, so the pin is asserted for consistency only)."""
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _cat_entry(key: str, text: str = None) -> dict:
+    """One catalog index entry (Design contract section 2 of the plan)."""
+    return {
+        "service": key,
+        "name": key.replace("_", " "),
+        "description": "The catalog copy of the recipe.",
+        "sha256": _sha(text) if text else "0" * 64,
+        "version": "2",
+        "origin": "community",
+        "updated": "2026-12-01",
+        "source": ("https://github.com/s-t-e-f-a-n/"
+                   "billcollector-recipes"),
+    }
+
+
+def _stub_index(monkeypatch, entries=(), error=None) -> list:
+    """A deterministic ``catalog.fetch_index`` for the preview's index
+    lookup (W5): the real fetch is impossible in the suite (the conftest
+    socket guard allows loopback only). Returns the list of requested
+    URLs."""
+    calls: list = []
+
+    def fake(url, timeout=10):
+        calls.append(url)
+        return list(entries), error
+
+    monkeypatch.setattr(catalog, "fetch_index", fake)
+    return calls
+
+
+def _stub_file(monkeypatch, text: str = None,
+               error: str = None) -> list:
+    """A deterministic ``catalog.fetch_recipe_file`` (the preview's file
+    fetch and the install gate's fetch): returns the given recipe text
+    without a network round trip; the full validation gate and the write
+    in the install still run for real. Returns the list of requested
+    URLs."""
+    calls: list = []
+
+    def fake(url, entry, timeout=15):
+        calls.append(url)
+        return text, error
+
+    monkeypatch.setattr(catalog, "fetch_recipe_file", fake)
+    return calls
+
+
+def _empty_recipe_dir(tmp_path, monkeypatch) -> Path:
+    """A per-test temp RECIPE_DIR with no recipe files (the W5
+    pre-install state: the service's file is missing)."""
+    recipe_dir = tmp_path / "recipes"
+    recipe_dir.mkdir()
+    monkeypatch.setattr(config, "RECIPE_DIR", recipe_dir)
+    return recipe_dir
+
+
+async def test_preview_renders_and_install_writes_the_file(
+        user, testdb, tmp_path, monkeypatch):
+    """No local file + a catalog entry: the read-only preview renders
+    the entry's metadata, the step summary, and the trust note instead
+    of the editor (the ``?proposal=`` preload is editor-only and did not
+    run); **Install** runs the full catalog gate and writes the file,
+    and the page re-opened after the (client-side) navigation shows the
+    editor with the installed content."""
+    service = "svc_prev"
+    _empty_recipe_dir(tmp_path, monkeypatch)
+    testdb.create_task(service, "user1", enabled=True, cron="0 0 1 * *")
+    text = _recipe(service)
+    entry = _cat_entry(service, text=text)
+    index_calls = _stub_index(monkeypatch, entries=[entry])
+    file_calls = _stub_file(monkeypatch, text=text)
+
+    await _login(user, testdb)
+    await user.open(f"/recipes/{service}?proposal=99999")
+
+    (name,) = user.find(marker="recipe-preview-name").elements
+    assert name.text == "svc prev"
+    await user.should_see(content="The catalog copy of the recipe.")
+    (origin,) = user.find(marker="recipe-preview-origin").elements
+    assert origin.text == "community"
+    (version,) = user.find(marker="recipe-preview-version").elements
+    assert version.text == "v2"
+    (updated,) = user.find(marker="recipe-preview-updated").elements
+    assert updated.text == "updated 2026-12-01"
+    (source,) = user.find(marker="recipe-preview-source").elements
+    assert source.props["href"] == entry["source"]
+    await user.should_see(content="#1 Open the mock site landing page.")
+    await user.should_see(content="goto(url=http://127.0.0.1:8787/happy/)")
+    await user.should_see(content=f"Tasks: {service} / user1")
+    (trust,) = user.find(marker="recipe-preview-trust").elements
+    assert trust.text == ("Trust note: this recipe runs with the task's "
+                          f"vault credentials for {service} user1 — read "
+                          "it before installing.")
+    # The preview replaces the editor; the proposal preload (editor-only)
+    # did not run, and no fetch error is shown.
+    await user.should_not_see(marker="recipe-editor")
+    await user.should_not_see(marker="recipe-proposal-banner")
+    await user.should_not_see(marker="recipe-proposal-hint")
+    await user.should_not_see(marker="recipe-preview-error")
+    assert len(index_calls) == 1
+    assert len(file_calls) == 1
+
+    user.find(marker="recipe-install").click()
+    path = config.recipe_save_path_for(service)
+    await _wait(lambda: path.exists(), "install did not write the file")
+    assert path.read_text(encoding="utf-8") == text
+    assert len(file_calls) == 2  # the preview fetch, then the install's
+
+    # The success navigation is client-side (the simulation cannot run
+    # it): re-open the page - the file exists now, so the editor renders
+    # with the installed content and the preview is gone.
+    await user.open(f"/recipes/{service}")
+    (editor,) = user.find(marker="recipe-editor").elements
+    assert editor.value == text
+    await user.should_not_see(marker="recipe-preview")
+
+
+async def test_preview_fetch_failure_keeps_the_empty_editor_state(
+        user, testdb, tmp_path, monkeypatch):
+    """A failed recipe-file fetch: the unchanged missing-file editor
+    state plus the error line (the preview does not render)."""
+    service = "svc-preva"
+    _empty_recipe_dir(tmp_path, monkeypatch)
+    _stub_index(monkeypatch, entries=[_cat_entry(service)])
+    _stub_file(monkeypatch, error="fetch failed: HTTP 404")
+
+    await _login(user, testdb)
+    await user.open(f"/recipes/{service}")
+
+    (error,) = user.find(marker="recipe-preview-error").elements
+    assert error.text == \
+        "Catalog recipe fetch failed: fetch failed: HTTP 404"
+    await user.should_not_see(marker="recipe-preview")
+    (editor,) = user.find(marker="recipe-editor").elements
+    assert editor.value == ""
+    await user.should_see(
+        content=f"recipe-pw__{service}.yaml (missing)")
+
+
+async def test_preview_without_a_catalog_entry_keeps_the_empty_state(
+        user, testdb, tmp_path, monkeypatch):
+    """The index fetched but carries no entry for the service: the
+    unchanged missing-file editor state, no preview, no error line, and
+    the file fetch is never attempted."""
+    service = "svc-prevb"
+    _empty_recipe_dir(tmp_path, monkeypatch)
+    index_calls = _stub_index(monkeypatch,
+                              entries=[_cat_entry("other-svc")])
+    file_calls = _stub_file(monkeypatch, text=_recipe(service))
+
+    await _login(user, testdb)
+    await user.open(f"/recipes/{service}")
+
+    await user.should_not_see(marker="recipe-preview")
+    await user.should_not_see(marker="recipe-preview-error")
+    (editor,) = user.find(marker="recipe-editor").elements
+    assert editor.value == ""
+    assert len(index_calls) == 1
+    assert file_calls == []
+
+
+async def test_preview_disabled_catalog_keeps_the_empty_state(
+        user, testdb, tmp_path, monkeypatch):
+    """A disabled catalog: no index fetch at all and the unchanged
+    missing-file editor state (the preview is never attempted)."""
+    service = "svc-prevc"
+    _empty_recipe_dir(tmp_path, monkeypatch)
+    testdb.set_setting("recipe_catalog_enabled", "0")
+    index_calls = _stub_index(monkeypatch, entries=[_cat_entry(service)])
+    file_calls = _stub_file(monkeypatch, text=_recipe(service))
+
+    await _login(user, testdb)
+    await user.open(f"/recipes/{service}")
+
+    await user.should_not_see(marker="recipe-preview")
+    await user.should_not_see(marker="recipe-preview-error")
+    (editor,) = user.find(marker="recipe-editor").elements
+    assert editor.value == ""
+    assert index_calls == []
+    assert file_calls == []
 
 
 if __name__ == "__main__":

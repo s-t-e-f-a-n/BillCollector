@@ -78,10 +78,24 @@ vault credentials - read it before installing), an **Install** action
 (the full catalog gate, D4; success reloads the page into the editor)
 and a **New task** deep link (``/?new_task=<service>``). The
 ``?proposal=`` preload is editor-only and never runs for the preview.
-A failed recipe-file fetch renders the error line above the unchanged
-missing-file editor state (the table keeps offering Install); a
-missing entry or a disabled catalog leaves the empty state untouched.
-"""
+ A failed recipe-file fetch renders the error line above the unchanged
+ missing-file editor state (the table keeps offering Install); a
+ missing entry or a disabled catalog leaves the empty state untouched.
+
+ Recipe Library W6 (the catalog card on the editor): when the service
+ has a local recipe file and the catalog carries an entry for it, the
+ editor page renders a small **catalog card** under the header row:
+ the entry's origin badge, display version, ``updated``, ``source``
+ link, and the row state against the local file (``catalog.row_state``
+ - installed / update_available, the file exists in this branch). When
+ ``update_available``, the card offers an **Update** action with the
+ D4 overwrite confirmation (Replace runs the full catalog install gate
+ in a worker thread and reloads the page, so the editor shows the
+ updated file). One bounded index fetch on page load (the same
+ worker-thread trade-off as the /recipes table, W4); a failed fetch, a
+ missing entry, or a disabled catalog leave the editor untouched - the
+ card adds to it, never replaces it.
+ """
 
 import asyncio
 import json
@@ -421,6 +435,85 @@ def _render_catalog_preview(db: Database, entry: dict, text: str,
             install_btn.on("click", on_install)
 
 
+def _render_catalog_card(db: Database, entry: dict, service: str) -> None:
+    """The catalog card on the editor (Recipe Library W6): for a
+    service whose local recipe file exists and which the catalog index
+    carries, a small card under the header row - the entry's origin
+    badge, display version, ``updated``, ``source`` link, and the row
+    state against the local file (``catalog.row_state``; the file
+    exists in this branch, so only ``installed`` /
+    ``update_available`` occur). When ``update_available``, an
+    **Update** action asks the D4 overwrite confirmation first
+    (Replace runs the full catalog install gate in a worker thread and
+    reloads the page, so the editor shows the updated file; a failed
+    install notifies with the first error line, nothing written). The
+    card adds to the editor, never replaces it."""
+    origin = str(entry.get("origin") or "community")
+    state = catalog.row_state(entry)
+    with ui.card().classes("w-full border border-slate-800") \
+            .mark("recipe-catalog-card"):
+        ui.label("Catalog").classes("text-h6")
+        with ui.row().classes("w-full items-center gap-2"):
+            ui.badge(origin,
+                     color="teal" if origin == "community" else "blue") \
+                .mark("recipe-catalog-origin")
+            version = str(entry.get("version") or "")
+            if version:
+                ui.label(f"v{version}").classes("font-mono text-xs") \
+                    .mark("recipe-catalog-version")
+            updated = str(entry.get("updated") or "")
+            if updated:
+                ui.label(f"updated {updated}").classes("text-slate-400") \
+                    .mark("recipe-catalog-updated")
+            source = str(entry.get("source") or "").strip()
+            if source:
+                ui.link("source", source).classes("text-sky-400") \
+                    .mark("recipe-catalog-source")
+            ui.label("Installed" if state == "installed"
+                     else "Update available").classes("text-slate-400") \
+                .mark("recipe-catalog-state")
+
+        if state == "update_available":
+            def on_update(_e=None) -> None:
+                """The **Update** action (D4): the overwrite
+                confirmation first (the app cannot tell an upstream
+                update from a local edit - both show as a sha256
+                mismatch); **Replace** then runs the full catalog
+                install gate in a worker thread and reloads the page
+                on success (the editor shows the updated file), a
+                failure notifies with the first error line (nothing
+                written)."""
+                with ui.dialog() as confirm, ui.card().classes("w-96"):
+                    ui.label(f"Replace the local recipe for {service}? "
+                             "Local edits will be overwritten.") \
+                        .classes("text-h6") \
+                        .mark("recipe-catalog-update-message")
+                    with ui.row().classes("w-full justify-end gap-2"):
+                        ui.button("Cancel", on_click=confirm.close) \
+                            .props("flat") \
+                            .mark("recipe-catalog-update-cancel")
+                        replace_btn = ui.button("Replace") \
+                            .props("color=primary") \
+                            .mark("recipe-catalog-update-confirm")
+
+                async def do_update() -> None:
+                    ok, error = await asyncio.to_thread(
+                        catalog.install, db, entry)
+                    if ok:
+                        ui.navigate.to(f"/recipes/{service}")
+                    else:
+                        ui.notify((error or "").split("\n")[0]
+                                  or "update failed", type="negative")
+
+                replace_btn.on("click", lambda _e: do_update())
+                confirm.open()
+
+            with ui.row().classes("w-full items-center"):
+                ui.button("Update", icon="refresh") \
+                    .props("color=primary").mark("recipe-catalog-update") \
+                    .on("click", on_update)
+
+
 def register_recipe_editor(db: Database, orchestrator: Orchestrator) -> None:
     """Register the recipe editor page (``/recipes/<service>``)."""
 
@@ -511,6 +604,27 @@ def register_recipe_editor(db: Database, orchestrator: Orchestrator) -> None:
                 f"{t['service']} / {t['user'] or '—'}" for t in tasks)
             ui.label(f"Tasks: {task_list}").classes("text-slate-400") \
                 .mark("recipe-tasks")
+
+        # ---- Recipe Library W6: the catalog card (editor flow) ------------
+        # Local file + a catalog entry: the small catalog card under the
+        # header row (the entry's origin badge, version, updated, source
+        # link and the row state; an Update action with the D4 overwrite
+        # confirmation when update_available). One bounded index fetch on
+        # page load in a worker thread (the same trade-off as the
+        # /recipes table, W4); a failed fetch or a missing entry leaves
+        # the editor untouched (the D3 hard guarantee). The preview
+        # branch (W5) owns the no-file state and returns before this.
+        if path.exists():
+            url = catalog.catalog_url(db)
+            if url is not None:
+                entries, _index_error = await asyncio.to_thread(
+                    catalog.fetch_index, url)
+                key = service.lower().replace(" ", "_")
+                entry = next((e for e in entries
+                              if str(e["service"]) == key), None)
+                if entry is not None:
+                    _render_catalog_card(db, entry, service)
+
         if proposal_text is not None:
             ui.label(
                 f"Generated from run {proposal_run_id} — review, then "

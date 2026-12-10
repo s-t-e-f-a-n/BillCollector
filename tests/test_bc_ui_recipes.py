@@ -40,6 +40,20 @@ the empty state untouched. The W5 tests stub ``catalog.fetch_index`` /
 ``catalog.fetch_recipe_file`` (the conftest socket guard allows
 loopback only); every earlier test seeds a local file first, so the
 preview branch is never reached by them.
+
+Recipe Library W6 (the catalog card on the editor): when the service
+has a local recipe file and the catalog carries an entry for it, the
+editor page renders a small catalog card under the header row (the
+entry's origin badge, version, ``updated``, ``source`` link, and the
+row state; an **Update** action with the D4 overwrite confirmation
+when the local file differs from the index's sha256 pin). The card
+branch fetches the index on every page load, so an autouse fixture
+stubs ``catalog.fetch_index`` for every test in the file - the real
+fetch is impossible in the suite (the conftest socket guard allows
+loopback only) - with the deterministic pre-W7 degraded default (the
+built-in URL 404s until the official repo exists, no cache yet); the
+W5/W6 tests override the stub per test. A failed fetch, a missing
+entry, or a disabled catalog leave the editor untouched (no card).
 """
 
 import asyncio
@@ -1468,6 +1482,158 @@ async def test_preview_disabled_catalog_keeps_the_empty_state(
     assert editor.value == ""
     assert index_calls == []
     assert file_calls == []
+
+
+# ---- Recipe Library W6 (the catalog card on the editor) ----------------
+
+@pytest.fixture(autouse=True)
+def degraded_catalog(monkeypatch):
+    """The pre-W7 state for every test in the file: the built-in URL
+    404s until the official repo exists, no cache yet. The card branch
+    (W6) fetches the index on every editor page load (the preview
+    branch, W5, does the same for the no-file state), so the real
+    fetch is stubbed file-wide (the conftest socket guard allows
+    loopback only); the W5/W6 tests override this stub with their own
+    entries. Returns the list of requested URLs (empty by default)."""
+    return _stub_index(monkeypatch, error="fetch failed: HTTP 404")
+
+
+async def test_card_offers_update_when_the_local_file_differs(
+        user, testdb, tmp_path, monkeypatch):
+    """Local file + an entry whose sha256 pin differs from the file
+    (``update_available``): the card renders under the header row with
+    the entry's origin badge, version, ``updated``, ``source`` link and
+    the state, the editor stays unchanged, and **Update** offers the
+    D4 overwrite confirmation - **Cancel** keeps the file (and fetches
+    nothing), **Replace** overwrites it via the full catalog gate."""
+    service = "svc-card"
+    local = _seed_recipe(tmp_path, monkeypatch, testdb, service)
+    updated_text = _edited(service)
+    entry = _cat_entry(service, text=updated_text)
+    _stub_index(monkeypatch, entries=[entry])
+    file_calls = _stub_file(monkeypatch, text=updated_text)
+    await _login(user, testdb)
+    await user.open(f"/recipes/{service}")
+
+    (origin,) = user.find(marker="recipe-catalog-origin").elements
+    assert origin.text == "community"
+    (version,) = user.find(marker="recipe-catalog-version").elements
+    assert version.text == "v2"
+    (updated,) = user.find(marker="recipe-catalog-updated").elements
+    assert updated.text == "updated 2026-12-01"
+    (source,) = user.find(marker="recipe-catalog-source").elements
+    assert source.props["href"] == entry["source"]
+    (state,) = user.find(marker="recipe-catalog-state").elements
+    assert state.text == "Update available"
+    # The card adds to the editor, never replaces it.
+    (editor,) = user.find(marker="recipe-editor").elements
+    assert editor.value == _recipe(service)
+
+    user.find(marker="recipe-catalog-update").click()
+    (message,) = user.find(
+        marker="recipe-catalog-update-message").elements
+    assert message.text == (f"Replace the local recipe for {service}? "
+                            "Local edits will be overwritten.")
+    # Cancel keeps the local file and does not run the install gate.
+    # (The dialog's close itself is not assertable: Dialog.close sets
+    # value=False, which the browserless ElementFilter does not model as
+    # hidden - the file and the fetch call count are the contract.)
+    user.find(marker="recipe-catalog-update-cancel").click()
+    assert local["path"].read_text(encoding="utf-8") == _recipe(service)
+    assert file_calls == []
+
+    # Re-offer from a fresh page (the closed dialog's buttons would
+    # still match the marker in the simulation): Replace overwrites.
+    await user.open(f"/recipes/{service}")
+    user.find(marker="recipe-catalog-update").click()
+    user.find(marker="recipe-catalog-update-confirm").click()
+    await _wait(
+        lambda: local["path"].read_text(encoding="utf-8") == updated_text,
+        "Replace did not overwrite the local recipe file")
+    assert len(file_calls) == 1
+
+    # The success navigation is client-side (the simulation cannot run
+    # it): re-open the page - the editor shows the updated content and
+    # the card now reads installed (no Update).
+    await user.open(f"/recipes/{service}")
+    (editor,) = user.find(marker="recipe-editor").elements
+    assert editor.value == updated_text
+    (state,) = user.find(marker="recipe-catalog-state").elements
+    assert state.text == "Installed"
+    await user.should_not_see(marker="recipe-catalog-update")
+
+
+async def test_card_without_update_when_the_local_file_matches(
+        user, testdb, tmp_path, monkeypatch):
+    """Local file + an entry whose sha256 pin matches the file
+    (``installed``): the card renders with the entry's metadata and the
+    state, without an Update action, and the file is untouched."""
+    service = "svc-carda"
+    local = _seed_recipe(tmp_path, monkeypatch, testdb, service)
+    entry = _cat_entry(service, text=_recipe(service))
+    _stub_index(monkeypatch, entries=[entry])
+    await _login(user, testdb)
+    await user.open(f"/recipes/{service}")
+
+    (origin,) = user.find(marker="recipe-catalog-origin").elements
+    assert origin.text == "community"
+    (state,) = user.find(marker="recipe-catalog-state").elements
+    assert state.text == "Installed"
+    await user.should_not_see(marker="recipe-catalog-update")
+    (editor,) = user.find(marker="recipe-editor").elements
+    assert editor.value == _recipe(service)
+    assert local["path"].read_text(encoding="utf-8") == _recipe(service)
+
+
+async def test_card_absent_without_a_catalog_entry(user, testdb, tmp_path,
+                                                   monkeypatch):
+    """A local file whose service the index does not carry: no card,
+    the editor renders unchanged, and the index fetch ran once on the
+    page load."""
+    service = "svc-cardb"
+    _seed_recipe(tmp_path, monkeypatch, testdb, service)
+    index_calls = _stub_index(monkeypatch,
+                              entries=[_cat_entry("other-svc")])
+    await _login(user, testdb)
+    await user.open(f"/recipes/{service}")
+
+    await user.should_not_see(marker="recipe-catalog-card")
+    (editor,) = user.find(marker="recipe-editor").elements
+    assert editor.value == _recipe(service)
+    assert len(index_calls) == 1
+
+
+async def test_card_absent_when_the_catalog_is_disabled(user, testdb,
+                                                        tmp_path,
+                                                        monkeypatch):
+    """A disabled catalog: no index fetch at all and no card (the W4/W5
+    guarantee holds on the editor page too)."""
+    service = "svc-cardc"
+    _seed_recipe(tmp_path, monkeypatch, testdb, service)
+    testdb.set_setting("recipe_catalog_enabled", "0")
+    index_calls = _stub_index(monkeypatch, entries=[_cat_entry(service)])
+    await _login(user, testdb)
+    await user.open(f"/recipes/{service}")
+
+    await user.should_not_see(marker="recipe-catalog-card")
+    (editor,) = user.find(marker="recipe-editor").elements
+    assert editor.value == _recipe(service)
+    assert index_calls == []
+
+
+async def test_card_absent_on_a_failed_index_fetch(user, testdb, tmp_path,
+                                                   monkeypatch):
+    """A failed index fetch (the pre-W7 default 404, the autouse
+    stub): no card, the editor renders unchanged (the D3 hard
+    guarantee)."""
+    service = "svc-cardd"
+    _seed_recipe(tmp_path, monkeypatch, testdb, service)
+    await _login(user, testdb)
+    await user.open(f"/recipes/{service}")
+
+    await user.should_not_see(marker="recipe-catalog-card")
+    (editor,) = user.find(marker="recipe-editor").elements
+    assert editor.value == _recipe(service)
 
 
 if __name__ == "__main__":

@@ -1,0 +1,552 @@
+# -*- coding: utf-8 -*-
+"""Tests for the recipe catalog core (Recipe Library W1).
+
+No network: ``requests.get`` is stubbed (the repo's boundary-test
+pattern, cf. ``test_bc_notify.py``). Each test gets a fresh temp DB
+(``Database`` against a tmp file) and temp ``RECIPE_DIR`` /
+``DATA_DIR`` dirs (the engine's real recipes are never touched);
+``RECIPE_SCHEMA`` stays bound to the built-in dir, so the full
+``validate_recipe`` gate runs against the real schema.
+"""
+
+import hashlib
+import json
+import sys
+from pathlib import Path
+
+import pytest
+import requests
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "apps"))
+
+from billcollector import catalog, config, gitcommit  # noqa: E402
+from billcollector.db import Database  # noqa: E402
+
+# The editor suite's proven-valid recipe (full gate: schema + the
+# login/variable/method/notice contracts).
+RECIPE = """\
+$schema: "recipe-pw-schema.yaml"
+services:
+- serviceName: "svc-a"
+  description: "Full happy path."
+  steps:
+  - step: 1
+    description: "Open the mock site landing page."
+    methods:
+    - method: "goto"
+      arguments:
+      - url: "http://127.0.0.1:8787/happy/"
+  - step: 2
+    description: "Dismiss the cookie banner."
+    graceful: true
+    methods:
+    - method: "get_by_role"
+      arguments:
+      - role: "button"
+      - name: "Reject"
+    - method: "click"
+"""
+
+BROKEN = "steps: [unclosed\n"
+
+
+def _sha(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _recipe_text(service: str) -> str:
+    return RECIPE.replace('"svc-a"', f'"{service}"')
+
+
+def _entry(service: str = "svc-a", text: str = None) -> dict:
+    """A valid index entry for ``service`` (the sha pins ``text``)."""
+    if text is None:
+        text = _recipe_text(service)
+    return {
+        "service": service,
+        "name": service,
+        "description": "Test recipe",
+        "sha256": _sha(text),
+        "version": "1",
+        "origin": "maintainer",
+        "updated": "2026-12-09",
+    }
+
+
+class _Resp:
+    """The stubbed ``requests`` response (status + raw bytes)."""
+
+    def __init__(self, status_code: int, body: bytes = b""):
+        self.status_code = status_code
+        self.content = body
+        self.text = body.decode("utf-8", errors="replace")
+
+
+@pytest.fixture
+def db(tmp_path):
+    database = Database(path=tmp_path / "catalog.db")
+    yield database
+    database.close()
+
+
+@pytest.fixture
+def dirs(tmp_path, monkeypatch):
+    """Temp RECIPE_DIR + DATA_DIR (the cache home); no overlay."""
+    recipe_dir = tmp_path / "recipes"
+    recipe_dir.mkdir()
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    monkeypatch.setattr(config, "RECIPE_DIR", recipe_dir)
+    monkeypatch.setattr(config, "RECIPE_EXTRA_DIR", None)
+    monkeypatch.setattr(config, "DATA_DIR", data_dir)
+    return recipe_dir
+
+
+def _stub_get(monkeypatch, handler):
+    """Stub ``requests.get`` with ``handler(url)``; returns the call
+    list (url, timeout) pairs."""
+    calls = []
+
+    def fake(url, timeout=None):
+        calls.append((url, timeout))
+        return handler(url)
+
+    monkeypatch.setattr(catalog.requests, "get", fake)
+    return calls
+
+
+def _index_body(entries) -> bytes:
+    return json.dumps({"recipes": entries}).encode("utf-8")
+
+
+def _catalog_handler(url, entries=None):
+    """Dispatch the two catalog URLs (index vs. recipe file)."""
+    if entries is None:
+        entries = [_entry("svc-a")]
+    if url.endswith("index.json"):
+        return _Resp(200, _index_body(entries))
+    return _Resp(200, _recipe_text("svc-a").encode("utf-8"))
+
+
+# ---- URL resolution ----------------------------------------------------
+
+def test_catalog_enabled_absent_row_is_on(db):
+    assert catalog.catalog_enabled(db) is True
+
+
+@pytest.mark.parametrize("value", ["0", "false", "FALSE", "False "])
+def test_catalog_enabled_falsy_rows_are_off(db, value):
+    db.set_setting("recipe_catalog_enabled", value)
+    assert catalog.catalog_enabled(db) is False
+
+
+@pytest.mark.parametrize("value", ["1", "true", "yes"])
+def test_catalog_enabled_truthy_rows_are_on(db, value):
+    db.set_setting("recipe_catalog_enabled", value)
+    assert catalog.catalog_enabled(db) is True
+
+
+def test_catalog_url_disabled_is_none(db):
+    db.set_setting("recipe_catalog_enabled", "0")
+    assert catalog.catalog_url(db) is None
+
+
+def test_catalog_url_absent_row_is_default(db):
+    assert catalog.catalog_url(db) == catalog.DEFAULT_CATALOG_URL
+
+
+def test_catalog_url_empty_row_is_default(db):
+    db.set_setting("recipe_catalog_url", "   ")
+    assert catalog.catalog_url(db) == catalog.DEFAULT_CATALOG_URL
+
+
+def test_catalog_url_custom_row_wins(db):
+    db.set_setting("recipe_catalog_url", "https://host/cat/index.json")
+    assert catalog.catalog_url(db) == "https://host/cat/index.json"
+
+
+# ---- fetch_index -------------------------------------------------------
+
+def test_fetch_index_success_writes_cache(db, dirs, monkeypatch):
+    url = "https://h/index.json"
+    entries = [_entry("svc-a")]
+    _stub_get(monkeypatch, lambda u: _Resp(200, _index_body(entries)))
+    result, error, fetched_at, stale = catalog.fetch_index_full(url)
+    assert error is None
+    assert stale is False
+    assert [e["service"] for e in result] == ["svc-a"]
+    assert fetched_at
+    cache_file = dirs.parent / "data" / "recipe_catalog.json"
+    cache = json.loads(cache_file.read_text(encoding="utf-8"))
+    assert cache["url"] == url
+    assert cache["payload"] == {"recipes": entries}
+    assert cache["fetched_at"] == fetched_at
+
+
+def test_fetch_index_contract_pair(db, dirs, monkeypatch):
+    url = "https://h/index.json"
+    _stub_get(monkeypatch,
+              lambda u: _Resp(200, _index_body([_entry("svc-a")])))
+    entries, error = catalog.fetch_index(url)
+    assert error is None
+    assert [e["service"] for e in entries] == ["svc-a"]
+
+
+@pytest.mark.parametrize("status", [404, 500])
+def test_fetch_index_http_error(db, dirs, monkeypatch, status):
+    _stub_get(monkeypatch, lambda u: _Resp(status, b"nope"))
+    entries, error, fetched_at, stale = catalog.fetch_index_full(
+        "https://h/index.json")
+    assert entries == []
+    assert error is not None
+    assert f"HTTP {status}" in error
+    assert fetched_at is None
+    assert stale is False
+
+
+def test_fetch_index_network_error(db, dirs, monkeypatch):
+    def boom(url, timeout=None):
+        raise requests.ConnectionError("timed out")
+
+    monkeypatch.setattr(catalog.requests, "get", boom)
+    entries, error, fetched_at, stale = catalog.fetch_index_full(
+        "https://h/index.json")
+    assert entries == []
+    assert error is not None
+    assert "ConnectionError" in error
+    assert fetched_at is None
+    assert stale is False
+
+
+def test_fetch_index_bad_json(db, dirs, monkeypatch):
+    _stub_get(monkeypatch, lambda u: _Resp(200, b"not json {"))
+    entries, error, *_ = catalog.fetch_index_full("https://h/index.json")
+    assert entries == []
+    assert "JSON" in error
+
+
+def test_fetch_index_unexpected_shape(db, dirs, monkeypatch):
+    _stub_get(monkeypatch, lambda u: _Resp(200, b"[1, 2, 3]"))
+    entries, error, *_ = catalog.fetch_index_full("https://h/index.json")
+    assert entries == []
+    assert "format" in error
+
+
+def test_fetch_index_drops_entries_without_service_or_sha(
+        db, dirs, monkeypatch):
+    payload = {"recipes": [
+        _entry("svc-a"),
+        {"service": "no-sha"},
+        {"sha256": "no-service"},
+        "junk",
+    ]}
+    _stub_get(monkeypatch,
+              lambda u: _Resp(200, json.dumps(payload).encode("utf-8")))
+    entries, error, *_ = catalog.fetch_index_full("https://h/index.json")
+    assert error is None
+    assert [e["service"] for e in entries] == ["svc-a"]
+
+
+def test_fetch_index_failed_serves_stale_cache(db, dirs, monkeypatch):
+    url = "https://h/index.json"
+    _stub_get(monkeypatch,
+              lambda u: _Resp(200, _index_body([_entry("svc-a")])))
+    _entries, _error, fetched_at, stale = catalog.fetch_index_full(url)
+    assert stale is False
+    monkeypatch.setattr(catalog.requests, "get",
+                        lambda u, timeout=None: _Resp(500, b"down"))
+    entries, error, fetched_at2, stale = catalog.fetch_index_full(url)
+    assert stale is True
+    assert error is not None
+    assert [e["service"] for e in entries] == ["svc-a"]
+    assert fetched_at2 == fetched_at
+
+
+def test_fetch_index_cache_is_url_scoped(db, dirs, monkeypatch):
+    _stub_get(monkeypatch,
+              lambda u: _Resp(200, _index_body([_entry("svc-a")])))
+    catalog.fetch_index_full("https://h/a.json")
+    monkeypatch.setattr(catalog.requests, "get",
+                        lambda u, timeout=None: _Resp(404, b"no"))
+    entries, error, fetched_at, stale = catalog.fetch_index_full(
+        "https://h/b.json")
+    assert entries == []
+    assert error is not None
+    assert fetched_at is None
+    assert stale is False
+
+
+def test_fetch_index_corrupt_cache_is_ignored(db, dirs, monkeypatch):
+    (dirs.parent / "data" / "recipe_catalog.json").write_text(
+        "{broken", encoding="utf-8")
+    monkeypatch.setattr(catalog.requests, "get",
+                        lambda u, timeout=None: _Resp(500, b"down"))
+    entries, error, fetched_at, stale = catalog.fetch_index_full(
+        "https://h/index.json")
+    assert entries == []
+    assert error is not None
+    assert fetched_at is None
+    assert stale is False
+
+
+# ---- raw_url -----------------------------------------------------------
+
+def test_raw_url_strips_index_json_and_uses_convention():
+    url = catalog.raw_url(catalog.DEFAULT_CATALOG_URL, "My Utility")
+    assert url == (
+        "https://raw.githubusercontent.com/s-t-e-f-a-n/"
+        "billcollector-recipes/main/recipe-pw__my_utility.yaml")
+
+
+def test_raw_url_base_without_index_json():
+    assert catalog.raw_url("https://host/cat/", "svc") == \
+        "https://host/cat/recipe-pw__svc.yaml"
+    assert catalog.raw_url("https://host/cat", "svc") == \
+        "https://host/cat/recipe-pw__svc.yaml"
+
+
+# ---- fetch_recipe_file ---------------------------------------------------
+
+def test_fetch_recipe_file_sha_ok(monkeypatch):
+    entry = _entry("svc-a")
+    _stub_get(monkeypatch,
+              lambda u: _Resp(200, _recipe_text("svc-a").encode("utf-8")))
+    text, error = catalog.fetch_recipe_file(catalog.DEFAULT_CATALOG_URL,
+                                            entry)
+    assert error is None
+    assert text == _recipe_text("svc-a")
+
+
+def test_fetch_recipe_file_sha_mismatch(monkeypatch):
+    entry = _entry("svc-a")
+    entry["sha256"] = "0" * 64
+    _stub_get(monkeypatch,
+              lambda u: _Resp(200, _recipe_text("svc-a").encode("utf-8")))
+    text, error = catalog.fetch_recipe_file(catalog.DEFAULT_CATALOG_URL,
+                                            entry)
+    assert text is None
+    assert "sha256 mismatch" in error
+
+
+def test_fetch_recipe_file_http_error(monkeypatch):
+    entry = _entry("svc-a")
+    _stub_get(monkeypatch, lambda u: _Resp(404, b"missing"))
+    text, error = catalog.fetch_recipe_file(catalog.DEFAULT_CATALOG_URL,
+                                            entry)
+    assert text is None
+    assert "HTTP 404" in error
+
+
+def test_fetch_recipe_file_network_error(monkeypatch):
+    entry = _entry("svc-a")
+
+    def boom(url, timeout=None):
+        raise requests.ConnectionError("down")
+
+    monkeypatch.setattr(catalog.requests, "get", boom)
+    text, error = catalog.fetch_recipe_file(catalog.DEFAULT_CATALOG_URL,
+                                            entry)
+    assert text is None
+    assert "ConnectionError" in error
+
+
+# ---- row_state -----------------------------------------------------------
+
+def test_row_state_missing_file_is_install(dirs):
+    assert catalog.row_state(_entry("svc-a")) == "install"
+
+
+def test_row_state_matching_sha_is_installed(dirs):
+    (dirs / config.recipe_filename_for("svc-a")).write_text(
+        _recipe_text("svc-a"), encoding="utf-8")
+    assert catalog.row_state(_entry("svc-a")) == "installed"
+
+
+def test_row_state_differing_sha_is_update_available(dirs):
+    (dirs / config.recipe_filename_for("svc-a")).write_text(
+        _recipe_text("svc-a") + "# local edit\n", encoding="utf-8")
+    assert catalog.row_state(_entry("svc-a")) == "update_available"
+
+
+# ---- install -------------------------------------------------------------
+
+def test_install_writes_overlay_when_configured(db, dirs, tmp_path,
+                                                monkeypatch):
+    overlay = tmp_path / "overlay"
+    overlay.mkdir()
+    monkeypatch.setattr(config, "RECIPE_EXTRA_DIR", overlay)
+    _stub_get(monkeypatch,
+              lambda u: _Resp(200, _recipe_text("svc-a").encode("utf-8")))
+    ok, error = catalog.install(db, _entry("svc-a"))
+    assert ok and error is None
+    written = overlay / config.recipe_filename_for("svc-a")
+    assert written.read_text(encoding="utf-8") == _recipe_text("svc-a")
+    assert not (dirs / config.recipe_filename_for("svc-a")).exists()
+
+
+def test_install_writes_builtin_path_without_overlay(db, dirs, monkeypatch):
+    _stub_get(monkeypatch,
+              lambda u: _Resp(200, _recipe_text("svc-a").encode("utf-8")))
+    ok, error = catalog.install(db, _entry("svc-a"))
+    assert ok and error is None
+    written = dirs / config.recipe_filename_for("svc-a")
+    assert written.read_text(encoding="utf-8") == _recipe_text("svc-a")
+
+
+def test_install_invalid_recipe_writes_nothing(db, dirs, monkeypatch):
+    entry = {"service": "svc-a", "sha256": _sha(BROKEN)}
+    _stub_get(monkeypatch, lambda u: _Resp(200, BROKEN.encode("utf-8")))
+    ok, error = catalog.install(db, entry)
+    assert not ok
+    assert "validation failed" in error
+    assert not (dirs / config.recipe_filename_for("svc-a")).exists()
+
+
+def test_install_git_failure_is_partial_success(db, dirs, monkeypatch):
+    db.set_setting("git_commit_enabled", "true")
+    _stub_get(monkeypatch,
+              lambda u: _Resp(200, _recipe_text("svc-a").encode("utf-8")))
+
+    def commit(paths, message, repo=None):
+        return False, "boom"
+
+    monkeypatch.setattr(gitcommit, "git_commit", commit)
+    ok, error = catalog.install(db, _entry("svc-a"))
+    assert ok
+    assert "git commit failed" in error
+    assert (dirs / config.recipe_filename_for("svc-a")).exists()
+
+
+def test_install_git_disabled_does_not_commit(db, dirs, monkeypatch):
+    calls = []
+
+    def commit(paths, message, repo=None):
+        calls.append(message)
+        return True, "ok"
+
+    _stub_get(monkeypatch,
+              lambda u: _Resp(200, _recipe_text("svc-a").encode("utf-8")))
+    monkeypatch.setattr(gitcommit, "git_commit", commit)
+    ok, error = catalog.install(db, _entry("svc-a"))
+    assert ok and error is None
+    assert calls == []
+
+
+def test_install_commit_message_follows_decision_13(db, dirs, monkeypatch):
+    db.set_setting("git_commit_enabled", "on")
+    calls = []
+
+    def commit(paths, message, repo=None):
+        calls.append(message)
+        return True, "ok"
+
+    _stub_get(monkeypatch,
+              lambda u: _Resp(200, _recipe_text("svc-a").encode("utf-8")))
+    monkeypatch.setattr(gitcommit, "git_commit", commit)
+    ok, error = catalog.install(db, _entry("svc-a"))
+    assert ok and error is None
+    assert calls == ["recipe(svc-a): installed from catalog"]
+
+
+def test_install_disabled_catalog_fetches_nothing(db, dirs, monkeypatch):
+    db.set_setting("recipe_catalog_enabled", "0")
+    calls = _stub_get(monkeypatch,
+                      lambda u: _Resp(200,
+                                      _recipe_text("svc-a").encode("utf-8")))
+    ok, error = catalog.install(db, _entry("svc-a"))
+    assert not ok
+    assert "disabled" in error
+    assert calls == []
+
+
+# ---- seed_missing --------------------------------------------------------
+
+def test_seed_missing_installs_missing_task_recipe(db, dirs, monkeypatch):
+    db.create_task("svc-a", "user1", enabled=True)
+    _stub_get(monkeypatch, lambda u: _catalog_handler(u))
+    assert catalog.seed_missing(db) == 1
+    written = dirs / config.recipe_filename_for("svc-a")
+    assert written.read_text(encoding="utf-8") == _recipe_text("svc-a")
+
+
+def test_seed_missing_leaves_existing_file_untouched(db, dirs, monkeypatch):
+    db.create_task("svc-a", "user1", enabled=True)
+    path = dirs / config.recipe_filename_for("svc-a")
+    path.write_text("# local content\n", encoding="utf-8")
+    _stub_get(monkeypatch, lambda u: _catalog_handler(u))
+    assert catalog.seed_missing(db) == 0
+    assert path.read_text(encoding="utf-8") == "# local content\n"
+
+
+def test_seed_missing_disabled_catalog_seeds_nothing(db, dirs, monkeypatch):
+    db.set_setting("recipe_catalog_enabled", "0")
+    db.create_task("svc-a", "user1", enabled=True)
+    calls = _stub_get(monkeypatch, lambda u: _catalog_handler(u))
+    assert catalog.seed_missing(db) == 0
+    assert calls == []
+    assert not (dirs / config.recipe_filename_for("svc-a")).exists()
+
+
+def test_seed_missing_catalog_down_seeds_nothing(db, dirs, monkeypatch):
+    db.create_task("svc-a", "user1", enabled=True)
+
+    def boom(url, timeout=None):
+        raise requests.ConnectionError("down")
+
+    monkeypatch.setattr(catalog.requests, "get", boom)
+    assert catalog.seed_missing(db) == 0
+    assert not (dirs / config.recipe_filename_for("svc-a")).exists()
+
+
+def test_seed_missing_service_not_in_index(db, dirs, monkeypatch):
+    db.create_task("svc-z", "user1", enabled=True)
+    _stub_get(monkeypatch,
+              lambda u: _catalog_handler(u, entries=[_entry("svc-a")]))
+    assert catalog.seed_missing(db) == 0
+    assert not (dirs / config.recipe_filename_for("svc-z")).exists()
+
+
+def test_seed_missing_dedupes_tasks_of_one_service(db, dirs, monkeypatch):
+    db.create_task("svc-a", "user1", enabled=True)
+    db.create_task("svc-a", "user2", enabled=True)
+    calls = _stub_get(monkeypatch, lambda u: _catalog_handler(u))
+    assert catalog.seed_missing(db) == 1
+    file_calls = [c for c in calls if not c[0].endswith("index.json")]
+    assert len(file_calls) == 1
+
+
+def test_seed_missing_stale_index_cache_file_fetch_down(
+        db, dirs, monkeypatch):
+    db.create_task("svc-a", "user1", enabled=True)
+    _stub_get(monkeypatch, lambda u: _catalog_handler(u))
+    assert catalog.seed_missing(db) == 1
+    (dirs / config.recipe_filename_for("svc-a")).unlink()
+
+    def boom(url, timeout=None):
+        raise requests.ConnectionError("down")
+
+    monkeypatch.setattr(catalog.requests, "get", boom)
+    # The index is served from the stale cache, but the recipe file
+    # fetch still hits the (down) catalog: the entry is logged and
+    # skipped, nothing raises, nothing is written.
+    assert catalog.seed_missing(db) == 0
+    assert not (dirs / config.recipe_filename_for("svc-a")).exists()
+
+
+def test_seed_missing_per_entry_failure_skips_and_continues(
+        db, dirs, monkeypatch):
+    db.create_task("svc-a", "user1", enabled=True)
+    db.create_task("svc-b", "user1", enabled=True)
+
+    def handler(url):
+        if url.endswith("index.json"):
+            return _Resp(200, _index_body(
+                [_entry("svc-a"), _entry("svc-b")]))
+        if url.endswith(config.recipe_filename_for("svc-a")):
+            return _Resp(200, _recipe_text("svc-a").encode("utf-8"))
+        return _Resp(404, b"missing")
+
+    _stub_get(monkeypatch, handler)
+    assert catalog.seed_missing(db) == 1
+    assert (dirs / config.recipe_filename_for("svc-a")).exists()
+    assert not (dirs / config.recipe_filename_for("svc-b")).exists()

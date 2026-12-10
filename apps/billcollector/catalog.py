@@ -1,0 +1,341 @@
+# -*- coding: utf-8 -*-
+"""The community recipe catalog (Recipe Library W1).
+
+The discovery/install layer of the recipe library: the
+``index.json`` of the official ``billcollector-recipes`` repo (or of
+any self-hosted catalog source - recipe file URLs are derived from the
+catalog URL, so a plain directory of files works too) lists the
+available recipes with a sha256 pin each.
+
+API (Design contract section 3 of
+``.kilo/plans/1796796611393-community-recipe-library-phase1.md``):
+
+- :data:`DEFAULT_CATALOG_URL` - the built-in catalog source.
+- :func:`catalog_enabled` / :func:`catalog_url` - the Settings rows
+  (``recipe_catalog_enabled`` / ``recipe_catalog_url``); both keys are
+  deliberately absent from ``config.DEFAULT_SETTINGS`` (absent row =
+  default behavior, the documented vault-key pattern).
+- :func:`fetch_index` / :func:`fetch_index_full` - a bounded (10 s)
+  GET + defensive parse; a failed fetch serves the stale cache
+  (``DATA_DIR/recipe_catalog.json``), flagged stale.
+- :func:`raw_url` / :func:`fetch_recipe_file` - the recipe file URL
+  derived from the catalog base + the engine filename convention; the
+  sha256 pin is verified against the raw file bytes.
+- :func:`install` - fetch + the full ``recipes.validate_recipe`` gate
+  + write via ``config.recipe_save_path_for`` + a best-effort git
+  commit; a validation failure writes nothing.
+- :func:`seed_missing` - the D6 startup auto-seed (missing files
+  only, never overwrites).
+- :func:`row_state` - install / installed / update_available.
+
+Every entry point fails soft: a tuple result, never an exception to
+the caller; the local recipe table renders regardless of the catalog
+state (the D3 hard guarantee).
+"""
+
+import hashlib
+import json
+import logging
+from datetime import datetime, timezone
+from pathlib import Path
+
+import requests
+
+from . import config, gitcommit, recipes
+
+logger = logging.getLogger(__name__)
+
+# The built-in catalog source (D1/D3): the official
+# billcollector-recipes repo, main branch.
+DEFAULT_CATALOG_URL = (
+    "https://raw.githubusercontent.com/s-t-e-f-a-n/"
+    "billcollector-recipes/main/index.json"
+)
+
+# The index fetch is a 10 s bound, the per-file fetch a 15 s bound
+# (page-load-only and worker-thread trade-off, documented in the UI).
+INDEX_TIMEOUT = 10
+FILE_TIMEOUT = 15
+
+# The falsy spellings of the recipe_catalog_enabled setting (TEXT).
+_FALSEY = ("0", "false")
+# The truthy spellings of git_commit_enabled (TEXT; the same set the
+# recipe editor uses).
+_TRUTHY = ("1", "true", "yes", "on")
+
+
+def catalog_enabled(db) -> bool:
+    """Whether the recipe catalog is on (D3: on by default).
+
+    The ``recipe_catalog_enabled`` Settings row is deliberately absent
+    from ``config.DEFAULT_SETTINGS``: absent row -> on; ``"0"`` /
+    ``"false"`` (case-insensitive) -> off; any other value -> on (the
+    ``git_commit_enabled`` switch pattern)."""
+    value = db.get_setting("recipe_catalog_enabled")
+    if value is None:
+        return True
+    return str(value).strip().lower() not in _FALSEY
+
+
+def catalog_url(db):
+    """The effective catalog URL: ``None`` when the catalog is
+    disabled, the ``recipe_catalog_url`` row when it holds a
+    non-empty value, else :data:`DEFAULT_CATALOG_URL`.
+
+    Both catalog keys are deliberately absent from
+    ``config.DEFAULT_SETTINGS`` (absent row = default behavior): the
+    Settings Save writes every FIELDS key, so an empty stored URL must
+    mean "default", not "disabled"."""
+    if not catalog_enabled(db):
+        return None
+    value = db.get_setting("recipe_catalog_url")
+    if value is not None and str(value).strip():
+        return str(value).strip()
+    return DEFAULT_CATALOG_URL
+
+
+def cache_path() -> Path:
+    """The catalog cache file (``DATA_DIR/recipe_catalog.json``)."""
+    return config.DATA_DIR / "recipe_catalog.json"
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _read_cache(url):
+    """The cached ``(payload, fetched_at)`` for exactly ``url``, or
+    ``(None, None)``: a missing or corrupt cache file, or a cache of
+    another source, is no cache."""
+    try:
+        raw = json.loads(cache_path().read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None, None
+    if not isinstance(raw, dict) or raw.get("url") != url:
+        return None, None
+    return raw.get("payload"), raw.get("fetched_at")
+
+
+def _write_cache(url, payload, fetched_at) -> None:
+    try:
+        cache_path().parent.mkdir(parents=True, exist_ok=True)
+        cache_path().write_text(
+            json.dumps({"url": url, "fetched_at": fetched_at,
+                        "payload": payload}),
+            encoding="utf-8")
+    except (OSError, TypeError, ValueError):
+        logger.warning("catalog cache write failed", exc_info=True)
+
+
+def _parse_entries(payload):
+    """The entry list of a fetched index payload, or ``None`` for an
+    unexpected top-level shape (a JSON object with a ``recipes``
+    list).
+
+    An entry is a dict carrying a non-empty ``service`` and a
+    non-empty ``sha256``; entries without both are dropped and unknown
+    extra keys are tolerated (the index is community data, the app's
+    install gate is authoritative)."""
+    if not isinstance(payload, dict):
+        return None
+    items = payload.get("recipes")
+    if not isinstance(items, list):
+        return None
+    entries = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        if (str(item.get("service") or "").strip()
+                and str(item.get("sha256") or "").strip()):
+            entries.append(item)
+    return entries
+
+
+def _fetch_fresh(url, timeout=INDEX_TIMEOUT):
+    """One bounded GET + defensive parse: ``(entries, error,
+    fetched_at)`` - on success ``error`` is None; on any failure the
+    entries are ``[]`` and ``fetched_at`` is None."""
+    try:
+        response = requests.get(url, timeout=timeout)
+    except requests.RequestException as e:
+        return [], f"fetch failed: {type(e).__name__}: {e}", None
+    if response.status_code != 200:
+        return [], f"fetch failed: HTTP {response.status_code}", None
+    try:
+        payload = json.loads(response.text)
+    except ValueError:
+        return [], "index is not valid JSON", None
+    entries = _parse_entries(payload)
+    if entries is None:
+        return [], ("unexpected index format (want an object with a "
+                    "'recipes' list)"), None
+    fetched_at = _now()
+    _write_cache(url, payload, fetched_at)
+    return entries, None, fetched_at
+
+
+def fetch_index_full(url, timeout=INDEX_TIMEOUT):
+    """GET the catalog index at ``url`` and parse it defensively.
+
+    Returns ``(entries, error, fetched_at, stale)``: on a fresh
+    success ``error`` is None and ``stale`` is False; when the fetch
+    fails and a cache for exactly this URL exists, the cached entries
+    are served with ``stale`` True and the fetch ``error``; otherwise
+    the entries are ``[]``. Never raises to the caller."""
+    entries, error, fetched_at = _fetch_fresh(url, timeout)
+    if error is None:
+        return entries, None, fetched_at, False
+    payload, cached_at = _read_cache(url)
+    if payload is not None:
+        cached_entries = _parse_entries(payload)
+        if cached_entries is not None:
+            return cached_entries, error, cached_at, True
+    return [], error, None, False
+
+
+def fetch_index(url, timeout=INDEX_TIMEOUT):
+    """The contract pair of :func:`fetch_index_full`:
+    ``(entries, error)``."""
+    entries, error, _fetched_at, _stale = fetch_index_full(url, timeout)
+    return entries, error
+
+
+def raw_url(catalog_url, service) -> str:
+    """The recipe file URL of ``service`` under the catalog source:
+    the catalog URL's base (a trailing ``index.json`` is stripped) +
+    the engine's conventional filename, so a self-hosted catalog
+    source works, not just GitHub raw."""
+    base = str(catalog_url)
+    if base.endswith("index.json"):
+        base = base[: -len("index.json")]
+    if not base.endswith("/"):
+        base += "/"
+    return base + config.recipe_filename_for(service)
+
+
+def fetch_recipe_file(catalog_url, entry, timeout=FILE_TIMEOUT):
+    """GET the recipe file of ``entry`` and verify its sha256 pin.
+
+    Returns ``(text, error)``; the digest is computed over the raw
+    file bytes (the index pins the bytes). Shared by the install and
+    the detail-view preview. Never raises to the caller."""
+    url = raw_url(catalog_url, str(entry["service"]))
+    try:
+        response = requests.get(url, timeout=timeout)
+    except requests.RequestException as e:
+        return None, f"fetch failed: {type(e).__name__}: {e}"
+    if response.status_code != 200:
+        return None, f"fetch failed: HTTP {response.status_code}"
+    data = response.content
+    digest = hashlib.sha256(data).hexdigest()
+    expected = str(entry.get("sha256") or "").strip()
+    if digest != expected:
+        return None, (f"sha256 mismatch: index {expected[:12] or '<empty>'} "
+                      f"vs file {digest[:12]}")
+    try:
+        return data.decode("utf-8"), None
+    except UnicodeDecodeError as e:
+        return None, f"recipe file is not valid UTF-8: {e}"
+
+
+def install(db, entry):
+    """Fetch + validate + write the recipe of ``entry`` (D4).
+
+    The file is fetched via :func:`fetch_recipe_file`, passed through
+    the full ``recipes.validate_recipe`` gate, and written to
+    ``config.recipe_save_path_for`` (the overlay when configured,
+    else the built-in dir). With ``git_commit_enabled`` a best-effort
+    :func:`gitcommit.git_commit` follows (message
+    ``recipe(<service>): installed from catalog``) - a commit failure
+    is a partial success (the editor's "saved, but git commit failed"
+    pattern). A validation failure writes nothing. Returns
+    ``(ok, error)``; with ``ok`` True, ``error`` is the warning note
+    (the partial-success case) or None."""
+    url = catalog_url(db)
+    if url is None:
+        return False, "catalog disabled"
+    service = str(entry.get("service") or "").strip()
+    if not service:
+        return False, "entry has no service"
+    text, error = fetch_recipe_file(url, entry)
+    if error is not None:
+        return False, error
+    ok, gate_error, _data = recipes.validate_recipe(text)
+    if not ok:
+        return False, f"validation failed: {gate_error}"
+    path = config.recipe_save_path_for(service)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+    except OSError as e:
+        return False, f"cannot write recipe file: {e}"
+    value = str(db.get_setting("git_commit_enabled") or "").strip().lower()
+    if value in _TRUTHY:
+        commit_ok, output = gitcommit.git_commit(
+            [path], f"recipe({service}): installed from catalog")
+        if not commit_ok:
+            return True, f"recipe written; git commit failed: {output}"
+    return True, None
+
+
+def seed_missing(db) -> int:
+    """The D6 startup auto-seed: install the catalog recipe of every
+    task service whose local recipe file is missing.
+
+    Returns the seeded count. A disabled or unreachable catalog seeds
+    nothing; a failed fetch still seeds from the stale cache; every
+    per-entry failure is logged and skipped. Never raises, never
+    blocks startup, never overwrites an existing file."""
+    seeded = 0
+    try:
+        services = []
+        for task in db.list_tasks():
+            key = task["service"].lower().replace(" ", "_")
+            if key not in services:
+                services.append(key)
+        url = catalog_url(db)
+        if url is None:
+            return 0
+        entries, error, _fetched_at, stale = fetch_index_full(url)
+        if error is not None and not entries:
+            logger.info("auto-seed: catalog unavailable (%s)", error)
+            return 0
+        if error is not None:
+            logger.warning("auto-seed: catalog fetch failed, using the "
+                           "stale cache (%s)", error)
+        by_key = {str(e["service"]): e for e in entries}
+        for key in services:
+            entry = by_key.get(key)
+            if entry is None:
+                continue
+            if config.recipe_path_for(key).exists():
+                continue
+            ok, ierror = install(db, entry)
+            if ok:
+                seeded += 1
+                logger.info("auto-seed: installed %s from the catalog%s",
+                            key, " (stale cache)" if stale else "")
+            else:
+                logger.warning("auto-seed: %s skipped (%s)", key, ierror)
+    except Exception:
+        logger.warning("auto-seed aborted", exc_info=True)
+    return seeded
+
+
+def row_state(entry) -> str:
+    """The install state of ``entry`` against the local recipe file:
+    ``install`` (the local ``config.recipe_path_for`` file is
+    missing), ``installed`` (the file's sha256 equals the pin), or
+    ``update_available`` (the file exists but differs - the app cannot
+    tell an upstream update from a local edit; the update
+    confirmation carries the warning)."""
+    path = config.recipe_path_for(str(entry["service"]))
+    if not path.exists():
+        return "install"
+    try:
+        digest = hashlib.sha256(path.read_bytes()).hexdigest()
+    except OSError:
+        return "update_available"
+    if digest == str(entry.get("sha256") or "").strip():
+        return "installed"
+    return "update_available"

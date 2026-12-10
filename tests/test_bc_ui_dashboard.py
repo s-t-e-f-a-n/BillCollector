@@ -852,6 +852,52 @@ async def test_add_task_rejects_an_invalid_cron(user, testdb, tmp_path):
     assert not user.notify.contains("created")
 
 
+async def test_new_task_deep_link_opens_the_create_dialog_prefilled(
+        user, testdb, tmp_path, monkeypatch):
+    """The ?new_task=<service> deep link (the recipe catalog's "New task"
+    action, W3) opens the create dialog with the service input prefilled;
+    the recipe-label auto-update reflects the prefilled service, and
+    saving creates the task."""
+    _seed(testdb, tmp_path)
+    await _login(user, testdb)
+
+    synced = []
+
+    def fake_sync(self, task_id):
+        synced.append(task_id)
+
+    monkeypatch.setattr(TaskScheduler, "sync_task", fake_sync)
+
+    await user.open("/?new_task=svc-c")
+    # The create dialog is open (the service input exists only in the
+    # create dialog, never the edit one) and is prefilled.
+    service = _latest(user, "task-service")
+    assert service.value == "svc-c"
+    # The recipe label auto-updated to the prefilled service (the file is
+    # missing for svc-c, so the "(missing)" suffix shows).
+    await user.should_see("Recipe (shared): recipe-pw__svc-c.yaml (missing)")
+
+    _latest(user, "task-user").value = "user9"
+    user.find(marker="task-save").click()
+    task = testdb.get_task_by_service_user("svc-c", "user9")
+    assert task is not None
+    assert task["service"] == "svc-c"
+    assert task["user"] == "user9"
+    # Every create still goes through the scheduler hook (C7.1).
+    assert synced == [task["id"]]
+    assert user.notify.contains("Task svc-c / user9 created")
+
+
+async def test_dashboard_without_new_task_param_opens_no_dialog(
+        user, testdb, tmp_path):
+    """Without ?new_task the dashboard renders normally and no create
+    dialog is open (the deep link is opt-in, W3)."""
+    _seed(testdb, tmp_path)
+    await _login(user, testdb)
+    await user.open("/")
+    await user.should_not_see(marker="task-service")
+
+
 async def test_edit_dialog_cron_and_enable_flip_the_row(user, testdb, tmp_path):
     """Row Edit: the dialog's cron + enabled toggle update the task, and
     the row's next-run cell flips from — to the live job's fire time

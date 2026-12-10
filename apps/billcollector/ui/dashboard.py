@@ -586,6 +586,16 @@ def register_dashboard(db: Database, orchestrator: Orchestrator,
 
         add_task_btn.on("click", on_add_task)
 
+        # New-task deep link (the recipe catalog's "New task" action, W3):
+        # ?new_task=<service> opens the create dialog with the service
+        # prefilled, read once per page load. The dialog's recipe-label
+        # auto-update covers the rest (the service may have no task yet,
+        # which is the point: the catalog row links here to start one).
+        new_task_service = request.query_params.get("new_task")
+        if new_task_service:
+            open_task_dialog(db, scheduler, refresh,
+                             service=new_task_service)
+
         async def on_row_action(e) -> None:
             """Row action buttons (D3.2/D3.3): Run/Pause/Resume / Stop /
             Edit / View run, routed from the body-slot icon buttons

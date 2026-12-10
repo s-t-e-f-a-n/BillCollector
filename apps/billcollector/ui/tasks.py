@@ -44,14 +44,18 @@ def _valid_cron(cron: str) -> bool:
 
 
 def open_task_dialog(db: Database, scheduler: TaskScheduler, refresh,
-                     task_id: int | None = None) -> None:
+                     task_id: int | None = None,
+                     service: str | None = None) -> None:
     """Open the create dialog (``task_id`` None) or the edit dialog.
 
     The content renders in a fixed-width card: a bare ``q-dialog`` floats
     its children over the darkened backdrop, where the labelled fields
     are barely readable and their widths collapse, so the card gives
     them a solid, roomy surface. ``refresh`` re-renders the dashboard
-    table so the change is visible without waiting for the ~2 s poll."""
+    table so the change is visible without waiting for the ~2 s poll.
+    ``service`` (create dialog only) prefills the service input (the
+    recipe catalog's "New task" deep link); the recipe-label auto-update
+    covers the rest."""
     task = db.get_task(task_id) if task_id is not None else None
 
     with ui.dialog() as dialog, ui.card().classes("w-96"):
@@ -60,8 +64,8 @@ def open_task_dialog(db: Database, scheduler: TaskScheduler, refresh,
             ui.label("New task").classes("text-h6")
             ui.label("The recipe is shared by all tasks of a service "
                      "(per-service recipe file).").classes("text-slate-400")
-            service_input = ui.input(label="Service").classes("w-full") \
-                .mark("task-service")
+            service_input = ui.input(label="Service", value=service) \
+                .classes("w-full").mark("task-service")
             user_input = ui.input(label="User").classes("w-full") \
                 .mark("task-user")
             cron_input = ui.input(label="Cron", value=DEFAULT_CRON) \

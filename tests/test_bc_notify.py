@@ -146,13 +146,19 @@ class NotifyRunResultTests(unittest.TestCase):
             "interrupted": "A collector run was interrupted. Check the BillCollector dashboard.",
             "needs_attention": "A collector run timed out waiting for attention. Check the BillCollector dashboard.",
         }.items():
-            with self.subTest(result=result), mock.patch.object(
-                    notify.requests, "post", return_value=mock.Mock(status_code=200)) as post:
-                self.assertTrue(notify.notify_run_result(self.db, result))
-                post.assert_called_once_with(
-                    "http://ntfy.test:7979/bc-topic", data=message.encode("utf-8"),
-                    headers={"Title": "BillCollector: run needs attention", "Priority": "4",
-                             "Tags": "warning"}, timeout=notify.NTFY_TIMEOUT)
+            if result == "success":
+                headers = {"Title": "BillCollector: run succeeded", "Priority": "3",
+                           "Tags": "white_check_mark"}
+            else:
+                headers = {"Title": "BillCollector: run needs attention", "Priority": "4",
+                           "Tags": "warning"}
+            for dispatch in (None, lambda send, *args: send(*args)):
+                with self.subTest(result=result, dispatched=dispatch is not None), mock.patch.object(
+                        notify.requests, "post", return_value=mock.Mock(status_code=200)) as post:
+                    self.assertTrue(notify.notify_run_result(self.db, result, dispatch=dispatch))
+                    post.assert_called_once_with(
+                        "http://ntfy.test:7979/bc-topic", data=message.encode("utf-8"),
+                        headers=headers, timeout=notify.NTFY_TIMEOUT)
 
     def test_absent_or_blank_topic_never_dispatches(self):
         for topic in (None, "", "  "):

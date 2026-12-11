@@ -39,9 +39,27 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - The image runtime check opens the actual noVNC browser client and verifies its
   websocket/RFB connection. The image extracts Ubuntu's noVNC static assets and
   copyright without installing its unused Node.js/Pillow tooling. (issue #63)
+- Recipe catalog (Community Recipe Library phase 1): the `/recipes` page
+  merges the local recipe files with the official
+  [billcollector-recipes](https://github.com/s-t-e-f-a-n/billcollector-recipes)
+  catalog - each entry shows its origin badge (`community` / `maintainer`) and
+  version and offers **Install** (or **Update** with a confirmation when a
+  local file differs) plus a **New task** deep link; a service page without a
+  local file shows a read-only pre-install view (metadata, step summary, trust
+  note) before installing. Installs and updates run the full validation gate
+  before writing. At startup, the recipes of existing tasks whose local file is
+  missing are re-installed from the catalog (missing files only, sha256-pinned,
+  logged). The catalog is enabled by default and configurable in Settings
+  (enable switch + optional source URL).
 
 ### Changed
 
+- The engine's built-in recipes are slimmed: the 11 real-portal recipes
+  (1und1, buhl, cc_genevois, datev, freebox, freenet_mobilfunk, fulli,
+  kabeldeutschland, netcologne, nuernberger, winsim) move to the official
+  `billcollector-recipes` catalog as its initial seed; the `test*`
+  mock-portal recipes and the schema stay built-in. Existing installs are
+  migrated by the startup auto-seed (see Added).
 - README: the quickstart's published-image references now pin `v0.7` (the
   `docker pull` example and the reference compose `image:` line), and the
   "Vaultwarden and Bitwarden" section documents the Bitwarden API sync-cache

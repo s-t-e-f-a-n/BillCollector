@@ -141,7 +141,11 @@ def test_shipped_recipes_and_documented_login_candidate_validate():
 
     root = Path(__file__).resolve().parents[1]
     paths = sorted((root / 'apps/recipes_playwright').glob('recipe-pw__*.yaml'))
-    assert len(paths) == 15
+    # The engine ships only the test* mock-portal recipes (regression +
+    # onboarding): since the Community Recipe Library phase 1 slimming the
+    # real-portal recipes live in the official billcollector-recipes catalog.
+    assert len(paths) == 8
+    assert all(p.name.startswith('recipe-pw__test') for p in paths)
     for path in paths:
         ok, error, _ = validate_recipe(path.read_text())
         assert ok, (path.name, error)

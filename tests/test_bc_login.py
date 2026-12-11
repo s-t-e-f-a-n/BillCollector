@@ -13,7 +13,6 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from pathlib import Path
 from types import SimpleNamespace
 from urllib.parse import urlsplit
 from unittest import mock
@@ -357,17 +356,99 @@ def test_real_browser_existing_session_skips_and_resets(browser_ctx, portal):
     assert browser_ctx.db.get_task(browser_ctx.task["id"])["login_failures"] == 0
 
 
-# --- Shipped buhl recipe: C7 conversion (no-resubmit, persistent budget) ---
+# --- Buhl recipe: C7 conversion (no-resubmit, persistent budget) ---
 
-BUHL_RECIPE = (Path(__file__).resolve().parents[1] / "apps"
-               / "recipes_playwright" / "recipe-pw__buhl.yaml")
+# Frozen copy of the buhl recipe: since the built-in slimming (Community
+# Recipe Library phase 1) the live recipe lives in the official
+# billcollector-recipes catalog; the tests exercise the C7-converted login
+# block from this copy so the suite does not depend on the repo tree.
+BUHL_RECIPE = """$schema: recipe-pw-schema.yaml
+services:
+- serviceName: buhl
+  description: ''
+  steps:
+  - step: 1
+    description: ''
+    methods:
+    - method: goto
+      arguments:
+      - url: "https://www.buhl.de/mein-buhlkonto/?buhlparam=1010101"
+  - step: 2
+    description: ''
+    graceful: true
+    methods:
+    - method: get_by_label
+      arguments:
+      - text: "Nur technisch notwendige"
+    - method: click
+  - step: 3
+    description: Log in with the vault credentials.
+    methods:
+    - method: login
+      arguments:
+      - success:
+          role: "link"
+          name: "Abmelden"
+    steps:
+    - step: 4
+      description: Fill E-Mail-Adresse for the login.
+      methods:
+      - method: get_by_role
+        arguments:
+        - role: "textbox"
+        - name: "E-Mail-Adresse"
+      - method: fill
+        arguments:
+        - value: "{{USERNAME}}"
+    - step: 5
+      description: Fill Passwort for the login.
+      methods:
+      - method: get_by_role
+        arguments:
+        - role: "textbox"
+        - name: "Passwort"
+      - method: fill
+        arguments:
+        - value: "{{PASSWORD}}"
+    submit:
+      step: 6
+      description: Submit the login form.
+      methods:
+      - method: get_by_role
+        arguments:
+        - role: "button"
+        - name: "Anmelden"
+      - method: click
+  - step: 7
+    description: ''
+    methods:
+    - method: goto
+      arguments:
+      - url: "https://www.buhl.de/kundencenter/dokumente"
+  - step: 8
+    description: ''
+    methods:
+    - method: expect_download
+    steps:
+    - step: 9
+      description: ''
+      methods:
+      - method: get_by_label
+        arguments:
+        - text: "WISO Steuer 2025 herunterladen"
+      - method: click
+  - step: 10
+    description: ''
+    methods:
+    - method: close
+"""
 
 
-def test_buhl_shipped_recipe_is_single_phase_protected():
-    # The shipped buhl recipe (C7 conversion) opts into the phased login
-    # method: one phase, the live-verified logout-link marker, the two
-    # credential fills as preparations and the Anmelden click as submit.
-    ok, error, data = validate_recipe(BUHL_RECIPE.read_text(encoding="utf-8"))
+def test_buhl_recipe_is_single_phase_protected():
+    # The buhl recipe (C7 conversion) opts into the phased login method: one
+    # phase, the live-verified logout-link marker, the two credential fills
+    # as preparations and the Anmelden click as submit.
+    ok, error, data = validate_recipe(BUHL_RECIPE)
     assert ok, error
     validate_login_recipe(data)
     logins = [step for step in data["services"][0]["steps"] if is_login(step)]
@@ -385,9 +466,9 @@ def test_buhl_shipped_recipe_is_single_phase_protected():
 
 
 def buhl_login_step():
-    """The shipped buhl login block (the document's own locators) with
-    short test timeouts so the suite stays fast."""
-    ok, error, data = validate_recipe(BUHL_RECIPE.read_text(encoding="utf-8"))
+    """The buhl login block (the document's own locators) with short test
+    timeouts so the suite stays fast."""
+    ok, error, data = validate_recipe(BUHL_RECIPE)
     assert ok, error
     step = next(s for s in data["services"][0]["steps"] if is_login(s))
     step = copy.deepcopy(step)

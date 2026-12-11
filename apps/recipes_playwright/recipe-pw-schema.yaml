@@ -236,6 +236,8 @@ definitions:
           properties:
             account_type:
               enum: [PEA, PEA-PME]
+            collect_statements:
+              type: boolean
             max_months:
               type: integer
               minimum: 1

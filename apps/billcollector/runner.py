@@ -1754,15 +1754,15 @@ def _collection_actions(ctx, step=None):
     def paginate(locator, options):
         return collection.click_until_absent(ctx.page, locator, options)
 
-    identity_kwargs = ({"identity": step["notice_identity"]}
-                       if step and "notice_identity" in step else {})
+    step_identity = step.get("notice_identity") if step else None
 
-    def save_download(download, *, source_key=None):
+    def save_download(download, *, source_key=None, identity=step_identity):
         filename = str(download.suggested_filename)
-        if filename in collection_filenames and not identity_kwargs:
+        if filename in collection_filenames and identity is None:
             raise collection.CollectionError(
                 "collection produced a duplicate suggested filename"
             )
+        identity_kwargs = {"identity": identity} if identity is not None else {}
         key_kwargs = {"source_key": source_key} if source_key is not None else {}
         record = downloads.track_download(
             download, ctx.run_id, ctx.task, ctx.db, **identity_kwargs, **key_kwargs

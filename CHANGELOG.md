@@ -39,6 +39,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   C3-validated catalog source. The adapter reuses native login, run-start
   dates, authenticated request reads, notice identity and original delivery.
    The legacy batch runner refuses this action. (issue #51)
+- Bourse Direct monthly statements (PR #76, flowcool): opt-in
+  `collect_statements` engine support for statement-capable Bourse
+  Direct adapters (the adapter must declare `SUPPORTS_STATEMENTS = True`);
+  each offered statement period is requested once through a bounded
+  in-page form submission (same-origin, single POST) and the original
+  PDFs are saved under the fixed `nc`/`type`/`dt` statement identity
+  within the shared offered, deadline and read budgets. Notice-only
+  behavior is unchanged.
 - Support authenticated ntfy servers through the optional `NTFY_TOKEN`
   environment variable.
 - The image runtime check opens the actual noVNC browser client and verifies its

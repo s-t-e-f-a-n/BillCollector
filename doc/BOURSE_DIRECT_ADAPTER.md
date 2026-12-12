@@ -86,6 +86,13 @@ Bounds are positive integers: at most 120 months, 200 offered items and
 collection is allowed. The historical locator -> `bourse_direct` YAML must be
 replaced. No invocation options are introduced.
 
+Add `collect_statements: true` to collect monthly statements in the same task
+and session. Omit the option or set it to `false` for notices only. The catalog
+file must declare a single literal `SUPPORTS_STATEMENTS = True` to admit the
+opt-in during preflight. The statement identity fields are fixed in the engine
+as `nc`, `type`, and `dt`. Use the date in the offered document link. See the
+[monthly-statement agreement](https://github.com/s-t-e-f-a-n/BillCollector/issues/51#issuecomment-7569458334).
+
 ## Acquisition interface
 
 | Member | Contract |
@@ -94,9 +101,12 @@ replaced. No invocation options are introduced.
 | `api.months` | Descending `(year, month)` tuples for every complete month intersecting the inclusive date window. Rejects an insufficient month budget before adapter execution. |
 | `api.call(name, **arguments)` | Execute a declared Page-rooted chain. Optional keyword arguments replace the final method's arguments. Validate the resulting chain with C3 before dispatch. No variable expansion occurs here. Return data only, never a raw browser object. |
 | `api.remaining_ms()` | Remaining total acquisition deadline. Raises after expiry. All engine calls check it. Playwright calls with a timeout parameter receive a positive timeout capped to this deadline. |
-| `api.offered(count)` | Count all offered items before reading that month, including repeats. Reject a total above `max_items`. An empty month counts zero and still requires source proof. |
+| `api.offered(count)` | Count all offered notice items before reading that month, including repeats. Reject a combined total above `max_items`. An empty month counts zero and still requires source proof. |
+| `api.offered(count, statements=True)` | Report the verified statement period inventory once when statement collection is enabled, even when it is empty. Charge the count against the same offered-item limit. |
 | `api.read(url)` | Read unchanged notice HTML bytes through the current authenticated context. Require the entry page's origin, no redirects, exact response URL, HTTP 200 and 1 byte..20 MiB. Dispose each response. Total reads, including originals, are at most `2 * max_items`. |
 | `api.save_original(url, filename)` | Read the offered PDF through the same transport. Require `%PDF-` and a plain `.pdf` basename. Pass unchanged bytes and source URL to native `track_download`, with the step's notice identity. Save at most the counted offered items. |
+| `api.submit_statement_period(chain, url, account=…, period=…)` | Execute a declared `frame_locator → locator → select_option` chain for one offered period. The native browser submits exactly one matching form POST from the authenticated frame. Require the exact same-origin action URL, form fields `nc` and `RlvCombo`, HTTP 200 without redirects, and 1 byte..20 MiB within the acquisition deadline. Return the response bytes. |
+| `api.save_statement(url, filename)` | Save an offered original from the verified statement inventory using the same read and publication limits and the fixed statement identity. |
 
 The module must not retain a browser object or implement blocking work outside
 these calls. The time budget is enforced at capability boundaries, not by a
@@ -110,6 +120,15 @@ ambiguous identity or source drift. Count every offered item. Follow notice HTML
 to its unique offered `Format PDF` URL and verify account, type and date before
 `save_original`. Read every original before notice-revision comparison. Do not
 use a daily source key to skip corrections.
+
+For statements, prove the account mapping by the selected account label.
+Declare C3 chains that prove the form, selected account and offered inventory
+before using the submission method. Pass the exact browser action URL.
+Prove the account, expected period and offered document in the returned HTML.
+Each period may submit at most once. Leave the statement PDF URL and parsing
+in the adapter. Notices and statements share the offered-item, deadline and
+authenticated read budgets. A period submission has its own cap inside that
+shared offered-item limit.
 
 The step runs once automatically. A failure enters the existing runner pause;
 an operator resume is an explicit new attempt after inspection. Errors contain

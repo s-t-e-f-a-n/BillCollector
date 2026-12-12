@@ -30,6 +30,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   login flow (cookie-banner dismiss plus optional customer-number/password
   sign-in) precedes a two-step `expect_download` download (open the
   download button, then trigger the invoice PDF link).
+- Bourse Direct recipe (PR #74, flowcool): collects the original
+  operation notices of the offered months for one PEA or PEA-PME
+  account; the engine's trusted `bourse_direct` adapter proves each
+  notice identity from its source URL and saves the original PDFs
+  with native revision tracking.
 - Daemon-only `bourse_direct` adapter boundary for one trusted,
   C3-validated catalog source. The adapter reuses native login, run-start
   dates, authenticated request reads, notice identity and original delivery.

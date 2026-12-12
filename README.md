@@ -487,7 +487,7 @@ The BillCollector configuration for each web service from which you want to retr
 
 #### Where recipes live
 
-- **In the engine** (`apps/recipes_playwright`): only the YAML schema (`recipe-pw-schema.yaml`) and the `test*` mock-portal recipes (the regression suite and the onboarding check run against the bundled mock portal, which never changes); the trusted [Bourse Direct adapter boundary](doc/BOURSE_DIRECT_ADAPTER.md) is engine code as well.
+- **In the engine** (`apps/recipes_playwright`): the YAML schema (`recipe-pw-schema.yaml`), the `test*` mock-portal recipes (the regression suite and the onboarding check run against the bundled mock portal, which never changes), and the Bourse Direct recipe YAML, which ships with the trusted [Bourse Direct adapter boundary](doc/BOURSE_DIRECT_ADAPTER.md) and must version with it.
 - **In the official catalog** ([`s-t-e-f-a-n/billcollector-recipes`](https://github.com/s-t-e-f-a-n/billcollector-recipes), MIT): the real-portal recipes - seeded with the eleven recipes that previously shipped in the engine - each listed in the repo's `index.json` with its sha256, display name, version, origin (`community` / `maintainer`), and source. Community contributions are PRs to `main` (maintainer-reviewed; the repo's CI checks index/file/sha consistency and validates every recipe against the engine's schema).
 - **In the user overlay** (`apps/recipes`): a file of the same name shadows the built-in recipe, and the UI editor saves into it - recipes can be added or updated without a rebuild.
 

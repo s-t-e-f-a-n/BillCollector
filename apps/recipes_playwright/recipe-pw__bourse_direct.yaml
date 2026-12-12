@@ -1,0 +1,98 @@
+$schema: recipe-pw-schema.yaml
+services:
+- serviceName: bourse_direct
+  description: Original operation notices for one PEA account. Native daemon adapter
+    required.
+  steps:
+  - step: 1
+    description: Open the source login page or recover the stored session.
+    methods:
+    - method: goto
+      arguments:
+      - url: https://www.boursedirect.fr/fr/login
+      - wait_until: domcontentloaded
+  - step: 2
+    description: Use native protected password and TOTP phases, or reuse the final
+      session.
+    methods:
+    - method: login
+      arguments:
+      - success: &id001
+          selector: a[href="/fr/deconnexion"]:visible
+        session_timeout_ms: 5000
+        timeout_ms: 5000
+    phases:
+    - success:
+        selector: '.code-input.react-code-input input, #list-system li > a:has(img[title="TOTP"])'
+      steps:
+      - step: 21
+        methods:
+        - method: locator
+          arguments:
+          - selector: '#bd_auth_login_type_login'
+        - method: fill
+          arguments:
+          - value: '{{USERNAME}}'
+      - step: 22
+        methods:
+        - method: locator
+          arguments:
+          - selector: '#bd_auth_login_type_password'
+        - method: fill
+          arguments:
+          - value: '{{PASSWORD}}'
+      submit:
+        step: 23
+        methods:
+        - method: locator
+          arguments:
+          - selector: '#bd_auth_login_type_password'
+        - method: press
+          arguments:
+          - key: Enter
+    - success:
+        selector: .code-input.react-code-input input
+      submit:
+        step: 24
+        methods:
+        - method: locator
+          arguments:
+          - selector: '#list-system li > a:has(img[title="TOTP"])'
+        - method: click
+    - success:
+        selector: '#distrusted:checked'
+      submit:
+        step: 25
+        methods:
+        - method: locator
+          arguments:
+          - selector: '#distrusted'
+        - method: click
+    - success: *id001
+      submit:
+        step: 26
+        methods:
+        - method: locator
+          arguments:
+          - selector: .code-input.react-code-input input
+        - method: first
+        - method: fill
+          arguments:
+          - value: '{{OTP}}'
+  - step: 3
+    description: Collect offered original notices with protected login and revision
+      tracking.
+    notice_identity:
+      query_parameters:
+      - nc
+      - type
+      - year
+      - month
+      - day
+    methods:
+    - method: bourse_direct
+      arguments:
+      - account_type: PEA
+        max_months: 13
+        max_items: 100
+        timeout_ms: 7200000

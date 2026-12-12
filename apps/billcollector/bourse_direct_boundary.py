@@ -1,8 +1,9 @@
 """One agreed catalog adapter, with native login/date/download ownership.
 
-The catalog module is trusted application code, not a sandboxed plugin. Only
-its literal CHAINS declaration is read during preflight. No import, discovery,
-registration, recipe-selected path or alternate credential engine is provided.
+The catalog module is trusted application code, not a sandboxed plugin.
+Preflight reads the literal CHAINS and statement-support declarations without
+executing the module. No import, discovery, registration, recipe-selected path
+or alternate credential engine is provided.
 """
 
 import ast
@@ -13,7 +14,7 @@ import stat
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 from . import config
 from .collection import CollectionError
@@ -21,6 +22,8 @@ from .interrupt import RunInterrupted
 
 ACTION = 'bourse_direct'
 IDENTITY = {'query_parameters': ['nc', 'type', 'year', 'month', 'day']}
+STATEMENT_IDENTITY = {'query_parameters': ['nc', 'type', 'dt']}
+_MAX_BODY = 20 * 1024 * 1024
 
 
 def _document(chains):
@@ -52,7 +55,13 @@ class Candidate:
     chains: dict
 
 
-def candidate():
+def _declarations(tree, name):
+    return [node.value for node in tree.body if isinstance(node, ast.Assign)
+            and any(isinstance(target, ast.Name) and target.id == name
+                    for target in node.targets)]
+
+
+def candidate(*, statements=False):
     """Freeze source without executing catalog code at load/save/run start."""
     try:
         path = config.RECIPE_DIR / 'bourse_direct_adapter.py'
@@ -63,12 +72,10 @@ def candidate():
         if len(source) > 256 * 1024:
             raise ValueError
         tree = ast.parse(source)
-        declarations = [node for node in tree.body if isinstance(node, ast.Assign)
-                        and any(isinstance(target, ast.Name) and target.id == 'CHAINS'
-                                for target in node.targets)]
+        declarations = _declarations(tree, 'CHAINS')
         if len(declarations) != 1:
             raise ValueError
-        chains = ast.literal_eval(declarations[0].value)
+        chains = ast.literal_eval(declarations[0])
         functions = [node for node in tree.body if isinstance(node, ast.FunctionDef)
                      and node.name == 'collect']
         if (len(functions) != 1 or functions[0].decorator_list
@@ -83,6 +90,11 @@ def candidate():
         raise ValueError('fixed catalog adapter source or literal CHAINS is invalid') from None
     except (OSError, SyntaxError, TypeError, RecursionError):
         raise ValueError('fixed catalog adapter source or literal CHAINS is invalid') from None
+    if statements:
+        support = _declarations(tree, 'SUPPORTS_STATEMENTS')
+        if (len(support) != 1 or not isinstance(support[0], ast.Constant)
+                or support[0].value is not True):
+            raise ValueError('fixed catalog adapter does not support monthly statements')
     _validate_chains(chains)
     # These are also installed Playwright calls. Check them before resources.
     _validate_chains({'read': [
@@ -94,9 +106,11 @@ def candidate():
 
 
 def validate_options(options):
+    required = {'account_type', 'max_months', 'max_items', 'timeout_ms'}
     if (not isinstance(options, dict)
-            or set(options) != {'account_type', 'max_months', 'max_items', 'timeout_ms'}
-            or options['account_type'] not in ('PEA', 'PEA-PME')):
+            or set(options) - {'collect_statements'} != required
+            or options['account_type'] not in ('PEA', 'PEA-PME')
+            or type(options.get('collect_statements', False)) is not bool):
         raise ValueError('adapter requires one supported account type and fixed bounds')
     for name, maximum in [('max_months', 120), ('max_items', 200), ('timeout_ms', 7_200_000)]:
         if type(options[name]) is not int or not 1 <= options[name] <= maximum:
@@ -139,7 +153,8 @@ def prepare(recipe):
     before = ordered[:ordered.index(found[0])]
     if sum(is_login(step) for step in ordered) != 1 or not any(is_login(step) for step in before):
         raise ValueError('adapter requires a preceding native login with final-session proof')
-    return candidate()
+    options = found[0]['methods'][0]['arguments'][0]
+    return candidate(statements=options.get('collect_statements', False))
 
 
 class Original:
@@ -174,6 +189,9 @@ class Acquisition:
         self._chains, self._save = copy.deepcopy(spec.chains), save_download
         self._deadline = time.monotonic() + options['timeout_ms'] / 1000
         self._maximum, self._offered, self._saved, self._reads = options['max_items'], 0, 0, 0
+        self._statements_enabled = options.get('collect_statements', False)
+        self._statement_periods = None
+        self._submitted_periods = set()
         self._origin = self._origin_of(ctx.page.url.split('#', 1)[0])
 
     @staticmethod
@@ -194,11 +212,15 @@ class Acquisition:
             raise CollectionError('adapter total deadline expired')
         return remaining
 
-    def offered(self, count):
+    def offered(self, count, *, statements=False):
         """Count every offered item, including repeats, before reading a month."""
         self.remaining_ms()
         if type(count) is not int or count < 0 or self._offered + count > self._maximum:
             raise CollectionError('adapter offered item limit exceeded')
+        if statements:
+            if not self._statements_enabled or self._statement_periods is not None:
+                raise CollectionError('adapter statement inventory is not permitted')
+            self._statement_periods = count
         self._offered += count
 
     def call(self, name, **arguments):
@@ -239,14 +261,129 @@ class Acquisition:
                 raise CollectionError('adapter response is not proven')
             body = response.body()
             self.remaining_ms()
-            if (not body or len(body) > 20 * 1024 * 1024
+            if (not body or len(body) > _MAX_BODY
                     or (pdf and not body.startswith(b'%PDF-'))):
                 raise CollectionError('adapter original response is invalid')
             return body
         finally:
             response.dispose()
 
+    def submit_statement_period(self, chain_name, url, *, account, period):
+        """Submit one proved period in the authenticated iframe and return the response bytes."""
+        chain = self._chains.get(chain_name, ())
+        if any(not isinstance(value, str) or not 1 <= len(value) <= 128
+               for value in (account, period)):
+            raise CollectionError('adapter statement form values are invalid')
+        if (self._statement_periods is None or period in self._submitted_periods
+                or len(self._submitted_periods) >= self._statement_periods
+                or [entry['method'] for entry in chain]
+                != ['frame_locator', 'locator', 'select_option']):
+            raise CollectionError('adapter statement submission is not permitted')
+        if self._origin_of(url) != self._origin or len(url) > 16384:
+            raise CollectionError('adapter statement submission origin changed')
+        selector = chain[0]['arguments'][0]['selector']
+        handle = self._page.locator(selector).element_handle(timeout=self.remaining_ms())
+        try:
+            frame = handle.content_frame()
+        finally:
+            handle.dispose()
+        frame_url = frame.url if frame is not None else ''
+        if frame is None or self._origin_of(frame_url) != self._origin:
+            raise CollectionError('adapter statement frame is not authenticated')
+        locator_args = {key: value for arguments in chain[1]['arguments']
+                        for key, value in arguments.items()}
+        form_control = frame.locator(locator_args.pop('selector_or_locator'), **locator_args)
+
+        expected_fields = {'nc': [account], 'RlvCombo': [period]}
+        sent = rejected = complete = accepting = False
+        session = self._context.new_cdp_session(self._page)
+        try:
+            def frame_ids(tree):
+                node = tree['frame']
+                if node['url'] == frame_url:
+                    yield node['id']
+                for child in tree.get('childFrames', ()):
+                    yield from frame_ids(child)
+
+            owners = list(frame_ids(session.send('Page.getFrameTree')['frameTree']))
+            if len(owners) != 1:
+                raise CollectionError('adapter statement frame is ambiguous')
+            owner = owners[0]
+
+            def continue_submission(event):
+                nonlocal sent, rejected
+                params = {'requestId': event['requestId']}
+                request = event['request']
+                if (event['frameId'] != owner or event['resourceType'] != 'Document'
+                        or request['url'] == 'about:blank'):
+                    session.send('Fetch.continueRequest', params)
+                    return
+                if 'responseStatusCode' in event or 'responseErrorReason' in event:
+                    if event.get('responseStatusCode') == 200 and accepting:
+                        session.send('Fetch.continueRequest', params)
+                        return
+                else:
+                    data = request.get('postData', '')
+                    headers = {key.lower(): value for key, value in request['headers'].items()}
+                    if (accepting and not sent and time.monotonic() < self._deadline
+                            and request['method'] == 'POST' and request['url'] == url
+                            and headers.get('content-type', '').split(';', 1)[0]
+                            == 'application/x-www-form-urlencoded'
+                            and len(data) <= 1024
+                            and parse_qs(data, keep_blank_values=True) == expected_fields):
+                        sent = True
+                        session.send('Fetch.continueRequest', dict(params, interceptResponse=True))
+                        return
+                rejected = True
+                session.send('Fetch.failRequest', dict(params, errorReason='Aborted'))
+
+            # Intercept the Chromium response as well as the request. A route
+            # callback only sees the first URL and cannot prevent a redirect.
+            session.on('Fetch.requestPaused', continue_submission)
+            session.send('Fetch.enable', {'patterns': [{'urlPattern': '*'}]})
+            self._submitted_periods.add(period)
+            timeout = min(30_000, self.remaining_ms())
+            with frame.expect_navigation(wait_until='domcontentloaded', timeout=timeout) as navigation:
+                if frame.url != frame_url:
+                    raise CollectionError('adapter statement frame changed before submission')
+                accepting = True
+                form_control.select_option(value=period, timeout=timeout)
+            response = navigation.value
+            if (rejected or not sent or response is None or response.status != 200
+                    or response.url != url or response.request.redirected_from is not None
+                    or response.request.method != 'POST'):
+                raise CollectionError('adapter statement response is not proven')
+            body = response.body()
+            self.remaining_ms()
+            if not body or len(body) > _MAX_BODY:
+                raise CollectionError('adapter statement response is invalid')
+            complete = True
+            return body
+        finally:
+            action_started, accepting = accepting, False
+            try:
+                if action_started and not complete and not frame.is_detached():
+                    try:
+                        # Keep interception active until the old document and
+                        # its timers are gone. The runner may pause on this page.
+                        frame.goto('about:blank', wait_until='commit', timeout=1000)
+                    except RunInterrupted:
+                        raise
+                    except Exception:
+                        self._page.close()
+            finally:
+                if not self._page.is_closed():
+                    session.detach()
+
     def save_original(self, url, filename):
+        self._save_original(url, filename)
+
+    def save_statement(self, url, filename):
+        if self._statement_periods is None:
+            raise CollectionError('adapter statement inventory was not offered')
+        self._save_original(url, filename, identity=STATEMENT_IDENTITY)
+
+    def _save_original(self, url, filename, **kwargs):
         if self._saved >= self._offered:
             raise CollectionError('adapter original exceeds offered item count')
         if (not isinstance(filename, str) or not filename.endswith('.pdf')
@@ -254,7 +391,7 @@ class Acquisition:
             raise CollectionError('adapter original filename is invalid')
         body = self.read(url, pdf=True)
         self._saved += 1
-        self._save(Original(body, url, filename))
+        self._save(Original(body, url, filename), **kwargs)
         self.remaining_ms()
 
 
@@ -270,6 +407,8 @@ def collect(ctx, spec, options, save_download):
         exec(code, namespace)  # nosec B102
         namespace['collect'](api, copy.deepcopy(options))
         api.remaining_ms()
+        if options.get('collect_statements', False) and api._statement_periods is None:
+            raise CollectionError('adapter did not prove the monthly statement inventory')
     except RunInterrupted:
         raise
     except Exception:

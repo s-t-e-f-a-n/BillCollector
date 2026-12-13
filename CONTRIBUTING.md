@@ -5,7 +5,9 @@ Thank you for your interest in contributing. There are two ways:
 - **Recipes** — the YAML browser automation for a web portal you use. The
   lowest barrier to entry, no code required: see
   [Configure BillCollector](README.md#configure-billcollector) in the README,
-  and share your recipes.
+  and share your recipes. Recipes stay inside the closed safety surface of the
+  [method contract](doc/RECIPE_METHODS.md#2-dispatch-model-the-playwright-surface)
+  (deny-by-default method allowlist, control-word and document gates).
 - **Code** — bug fixes, features, test coverage, and tooling.
 
 ## How development works
@@ -37,6 +39,13 @@ shared interface (see [Shared interfaces](#shared-interfaces) below).
 - The database schema, the control protocol, the recipe contract, and the exit
   codes are shared interfaces. A change to any of them is agreed in an issue
   before code; a PR that touches one references that issue.
+- The recipe contract includes the closed safety surface
+  ([doc/RECIPE_METHODS.md](doc/RECIPE_METHODS.md) section 2): a recipe may
+  name only the allowlisted Playwright methods, `press` sends only
+  `Enter`/`Tab`, locator targets must not name a blocklisted control word,
+  and only `pdf`/`csv`/`xlsx`/`zip` downloads are archived. Expanding any of
+  these sets is a contract change agreed in an issue — there is no
+  per-recipe override.
 
 ### Pull requests
 

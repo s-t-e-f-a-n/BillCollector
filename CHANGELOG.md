@@ -78,7 +78,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   "Vaultwarden and Bitwarden" section documents the Bitwarden API sync-cache
   behavior - credential changes made in the Vaultwarden Web UI can be served
   stale, and a forced resync
-   (`curl -sX POST "$BW_API_URL/sync?force=true"`) picks them up.
+  (`curl -sX POST "$BW_API_URL/sync?force=true"`) picks them up.
+- The recipe method surface is now closed: a recipe naming a Playwright
+  method outside the safety allowlist (e.g. `evaluate`) fails validation on
+  save, load and run start, and `press` accepts only `Enter` and `Tab`.
+  The three official catalog recipes that use `evaluate` to bind invoice
+  keys (`cc_genevois`, `freebox`, `fulli`) are recorded known exceptions; a
+  bounded contract method for invoice-key binding is the planned follow-up.
 
 ### Fixed
 
@@ -98,6 +104,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   install` layer, so fresh builds pick up Ubuntu security updates (e.g.
   PCRE 10.42-4ubuntu2.2) instead of the older versions that satisfy the
   existing dependencies. (issue #61)
+- Recipe safety contract (enforced read-only guarantee, R1): the recipe
+  method surface is closed (deny-by-default allowlist of locator, chain,
+  read-only, `click`/`fill`/`press` — `press` restricted to `Enter`/`Tab` —
+  and page-level methods; `evaluate`, `route`, `keyboard`, `mouse`,
+  `request` and other Playwright methods are rejected), locator targets
+  naming a dangerous control are rejected (DE/EN/FR control-word blocklist,
+  case-insensitive whole-word match), and downloads whose extension is not
+  `pdf`, `csv`, `xlsx` or `zip` are refused at the shared download
+  chokepoint. Enforced in three layers: the schema `playwrightMethod` enum,
+  the `validate_recipe` safety contract (every save, load and run start) and
+  the runtime dispatch + download chokepoint. The guarantee is mechanical —
+  a closed surface, blocklisted control targets and allowlisted document
+  types — not a proof of portal semantics.
 
 ## [v0.7] - 2026-12-06
 

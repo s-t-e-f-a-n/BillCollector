@@ -63,17 +63,35 @@ object (`getattr(previous_result, method_name)`):
   the same object;
 - a non-callable attribute is read as a property (no arguments allowed).
 
-Therefore the supported Playwright surface is the **public API of the
-pinned Playwright version** (`playwright==1.63.0`, `apps/requirements.txt`)
-reachable through the chain that starts on a `Page`: the public
-methods and properties of `playwright.sync_api.Page`, and of every type
-a chain call can return - `Locator`, `Frame`, `FrameLocator` and
-`ElementHandle` - each of whose own calls may continue the chain (the
-shipped test recipes use `locator` -> `content_frame` -> `get_by_label`
--> `click`, which moves the chain onto a `Frame`). This is open by
-design: a locator chain such as `get_by_role` -> `first` -> `filter` ->
-`get_by_label` -> `click` is valid, and new Playwright API added by a
-version bump stays supported automatically.
+The supported Playwright surface is **closed** (R1 safety contract,
+`apps/billcollector/recipe_safety.py`): deny-by-default. A non-reserved
+method a recipe names must be in the allowlist below; everything else
+(`evaluate`, `route`, `keyboard`, `mouse`, `request`, `drag_to`,
+`dblclick`, `tap`, `hover`, `dispatch_event`, `set_checked`, `check`,
+`uncheck`, `select_option`, `type`, `screenshot`, `video`,
+`wait_for_selector`, `set_viewport`, ...) is rejected. The chain still
+starts on a `Page` and moves onto the type a chain call returns
+(`Locator`, `Frame`, `FrameLocator`, `ElementHandle`) - a locator chain
+such as `get_by_role` -> `first` -> `filter` -> `get_by_label` ->
+`click` is valid, as is the shipped test recipe's `locator` ->
+`content_frame` -> `get_by_label` -> `click`, which moves the chain onto
+a `Frame` - but only the allowlisted names of those types are
+reachable. The allowlist is name-based and does not derive from the
+installed package: a Playwright version bump does not auto-expand the
+surface; expanding the contract is an explicit change (section 6). This
+is the deliberate inversion of the former open surface (the public API
+of the pinned `playwright==1.63.0`), where an `Any`-returning call such
+as `evaluate` re-opened the whole sync API.
+
+### The non-reserved allowlist
+
+| Group | Methods |
+|---|---|
+| Locators | `locator`, `get_by_role`, `get_by_label`, `get_by_text`, `get_by_title`, `get_by_placeholder`, `get_by_test_id` |
+| Chain-continuing | `first`, `last`, `nth`, `filter`, `get`, `content_frame`, `frame_locator` |
+| Read-only | `count`, `is_visible`, `inner_text`, `text_content`, `get_attribute`, `input_value` |
+| Actions | `click`, `fill`, `press` (the `press` key is restricted to `Enter` and `Tab`) |
+| Page-level | `goto`, `close` |
 
 Seven method names are **reserved**: the runner intercepts them before
 Playwright dispatch and they are never passed to the browser API:
@@ -83,20 +101,95 @@ in section 3, [Bourse Direct adapter](BOURSE_DIRECT_ADAPTER.md) and
 [Replacement calendars](REPLACEMENT_CALENDARS.md). C3 validates calendar
 options with the same offline validator used by calendar execution.
 
-Validation (F08) rejects unknown attributes before vault and browser access.
-It derives the public surface, signatures and argument types from the installed
-pinned Playwright package. Re-derive the surface when the pin changes.
-Primitive and collection results can end a chain. Their Python methods cannot
-continue a recipe chain. A return annotated `Any` has no known static type;
-validation permits public Playwright continuations, while execution still checks
-the actual runtime result.
+Validation rejects the closed surface, the control-word contract and
+unsupported variables before vault and browser access. C3 still derives
+the argument signatures and types of the allowlisted methods from the
+installed pinned Playwright package - re-derive them when the pin
+changes. Primitive and collection results can end a chain; their Python
+methods cannot continue a recipe chain.
 
-Methods the shipped recipes actually use (compatibility baseline,
-section 5): `click`, `close`, `fill`, `first`, `goto`, `locator`,
-`get_by_role`, `get_by_label`, `get_by_text`, `get_by_title`,
-`get_by_placeholder`, `get_by_test_id`, `press`, `content_frame`,
-`expect_download`, plus `wait_user` (test recipes) and `login` (the
-safe-login candidate).
+### The control-word blocklist
+
+The targeting argument values of the locator methods (the `text`,
+`name`, `label`, `title`, `placeholder`, `test_id` and `selector`
+arguments, anywhere in the recipe - top-level steps, nested
+`expect_download` steps, login phases/submits) are scanned for
+dangerous control words: a locator target must not name a control the
+daemon should not operate. Matching is case-insensitive whole-word
+(word boundaries), so document nouns pass (`Zahlung`, `Überweisung`,
+`payment`) while imperative/commitment controls are caught (`Zahlen`,
+`Überweisen`, `pay`); a selector such as `a[data-action="pay"]` is
+caught (boundaries at the quotes).
+
+Seed list in `recipe_safety.py::CONTROL_WORD_BLOCKLIST` (the provider
+languages DE/EN/FR):
+
+- EN: `pay`, `transfer`, `wire`, `remit`, `delete`, `remove`,
+  `deactivate`, `terminate`
+- DE: `zahlen`, `überweisen`, `löschen`, `entfernen`, `deaktivieren`,
+  `kündigen`
+- FR: `payer`, `virement`, `supprimer`, `résilier`, `désactiver`
+
+NOT scanned: `fill`/`press` values, step `description`s, `wait_user`
+prompts, the `login` `success` locator and the `wait_user` `until`
+locator (observation, not a click target). A hit is a structured
+validation error naming the service, step, method, argument key and the
+matched word - never the full argument value.
+
+There is no per-recipe override: a legitimate collision (a real portal
+control whose label shares a seed word, e.g. a French cookie banner's
+"Supprimer") is resolved by a contract revision of the list, not a
+per-recipe exemption.
+
+### The document allowlist
+
+A downloaded file enters the archive only when the extension of its
+`suggested_filename` is in `recipe_safety.py::DOCUMENT_EXTENSION_
+ALLOWLIST`: `pdf`, `csv`, `xlsx`, `zip` (deny-by-default: a missing or
+unknown extension is refused). Enforcement is at the shared download
+chokepoint `track_download` (`apps/billcollector/downloads.py`) - every
+`expect_download` and `download_all` download goes through it - where
+the refusal raises `download refused: extension '<ext>' not in the
+document allowlist` and the step fails under the existing
+abort/graceful semantics (a silently-missing invoice is impossible).
+Stricter adapter-specific checks stay in place (the ZIP-unpack
+pdf-inside check in `archives.py`, the `bourse_direct` boundary's
+`.pdf` requirement).
+
+### Enforcement (three layers)
+
+| Layer | Where | Catches |
+|---|---|---|
+| Schema | `recipe-pw-schema.yaml`, the closed `playwrightMethod.method` enum | a method name outside the closed surface, at parse time (machine-checkable by the catalog CI) |
+| Python gate | `validate_safety_method_surface` + `validate_control_words` (`recipe_safety.py`), wired into `validate_recipe` (`recipes.py`) as the safety contract, error prefix `invalid safety contract: ` | a non-allowlisted method, a `press` key outside `Enter`/`Tab`, a locator target naming a blocklisted word - on every save, load and run-start (it holds on the doctor path too) |
+| Runtime | the runner dispatch check (`runner.py`, before the `getattr` dispatch) and the `track_download` document-extension chokepoint (`downloads.py`) | a recipe that bypassed validation between gate and execution, and a download with a non-allowlisted extension |
+
+The guarantee these layers give is **mechanical**: a closed method
+surface (no arbitrary JS, no raw keyboard/mouse, no network
+interception), no declared control target matching the blocklist, and
+only allowlisted document types archived. It is not a proof of portal
+semantics - a control whose label avoids the seed words, or a
+state-changing click a recipe makes deliberately (e.g. the bourse
+recipe's device-trust checkbox), is not caught by the mechanical layer.
+The semantic layer stays the review gate (pr-review, the maintainer's
+click audit) and the bounded reserved adapters.
+
+### Known exceptions
+
+Three official catalog recipes use `evaluate` to bind invoice links to
+the `data-bc-invoice-key` attribute that `download_all`'s
+`key_attribute` consumes (freebox also expands an accordion):
+`cc_genevois`, `freebox`, `fulli`. They are recorded known exceptions to
+the closed surface (user decision 2026-12-12); the follow-up is a
+bounded contract method for invoice-key binding, scheduled at R2
+planning and recorded in the plans README roadmap.
+
+The shipped and test recipes use only `click`, `fill`, `first`, `goto`,
+`locator` and `press` outside the reserved names (compatibility
+baseline, section 5) - all in the allowlist. The repo-wide safety test
+(`tests/test_recipe_safety.py`) re-checks that the non-reserved methods
+used across the local recipes stay a subset of the allowlist (drift
+detector).
 
 ## 3. Reserved methods
 
@@ -295,13 +388,13 @@ multi-per-recipe `login`, `submit`/`phases` outside a login block, the
 login locator-chain terminal rules, and all section-3 `login`
 argument violations.
 
-F08 also rejects, before vault/browser access:
+F08 and the R1 safety contract reject, before vault/browser access:
 
-- a `method` name that is not a reserved name (section 3) and not a
-  public attribute of the chain object's type in the pinned Playwright
-  version (allowlist by introspection, section 2) - for ordinary
-  steps; for login chains, a non-terminal method outside the section-3
-  locator set;
+- a `method` name that is not a reserved name (section 3) and not in
+  the closed safety allowlist (section 2) - for ordinary steps; for
+  login chains, a non-terminal method outside the section-3 locator set;
+- `press` with a key outside `Enter`/`Tab`, and a locator-target value
+  naming a control-word blocklist entry (section 2);
 - `wait_user` argument violations: unknown argument names, and an
   `until` that is not a locator dict or has no recognized locator key
   (including unsupported locator arguments);
@@ -325,10 +418,16 @@ recipe.
 
 ## 6. Versioning and change control
 
-- The Playwright surface is pinned by `apps/requirements.txt`
-  (`playwright==1.63.0`); the introspected allowlist is only as valid as
-  the pin. A pin bump is a contract change: re-derive the surface and
-  re-run the compatibility baseline.
+- The Playwright pin (`apps/requirements.txt`, `playwright==1.63.0`)
+  bounds the argument contracts C3 derives for the allowlisted methods;
+  the method surface itself is the name-based allowlist (section 2) and
+  a pin bump does not expand it. A pin bump is still a contract change:
+  re-derive the argument contracts and re-run the compatibility
+  baseline.
+- Expanding any safety set (the method allowlist, the press keys, the
+  control-word blocklist, the document extensions) is a contract
+  change: revise the constants in `recipe_safety.py`, the schema enum,
+  this document and the repo-wide safety test in one change.
 - Adding a reserved method is a contract change: extend this document,
   the schema, the dispatch loop and `validate_recipe` in one change.
 - This document describes the daemon runner only; the historical batch

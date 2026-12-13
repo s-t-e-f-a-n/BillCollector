@@ -74,18 +74,54 @@ services:
     - method: click
 ```
 
-Use the public API of the pinned Playwright package, not a list of method names
-copied from another version. For example, `get_by_label` and
-`get_by_placeholder` take a `text` argument. `press` takes `key`, not `value`.
-A Page-level `click` requires `selector`; a locator's `click` does not.
-The [C3 reference](RECIPE_METHODS.md#2-dispatch-model-the-playwright-surface)
-describes the general surface and the five reserved names.
+Use the closed method surface of the
+[method contract](RECIPE_METHODS.md#2-dispatch-model-the-playwright-surface) -
+the allowlisted methods only, and `press` restricted to `Enter` and `Tab` -
+not the full Playwright API: a version bump does not add methods to the
+surface. For example, `get_by_label` and `get_by_placeholder` take a `text`
+argument. `press` takes `key`, not `value`. A Page-level `click` requires
+`selector`; a locator's `click` does not. The C3 reference describes the
+surface, the reserved names and the safety contract.
 
 `arguments` is a list of option objects merged into keyword arguments. Prefer
 one key per object for ordinary Playwright methods. A collection action uses
 one object containing all its required options. Match argument names and types
 to the installed API; schema validation alone does not catch every typo in the
 current public runner.
+
+## Safety contract (closed surface)
+
+The daemon enforces a mechanically read-only recipe surface (R1). It
+holds on every save, load and run start, plus at runtime (the dispatch
+check and the download chokepoint); a violation is a structured error
+naming the service, step, method and - for control words - the argument
+key and the matched word, never the argument value.
+
+- **Methods.** Only the [allowlisted methods](RECIPE_METHODS.md#2-dispatch-model-the-playwright-surface)
+  run; `press` sends only `Enter` or `Tab`. `evaluate`, `route`,
+  `keyboard`, `mouse`, `request` and the like are rejected - there is no
+  arbitrary JavaScript, raw keyboard/mouse input or network
+  interception.
+- **Locator targets.** The targeting values of the locator methods must
+  not name a dangerous control: the DE/EN/FR control-word blocklist
+  (pay/zahlen/payer, transfer/überweisen/virement, delete/löschen/
+  supprimer, remove/entfernen, deactivate/deaktivieren/désactiver,
+  wire, remit, terminate/kündigen, résilier) is matched case-insensitively
+  on whole words, so `Zahlung` or `payment` (document nouns) pass while
+  `Zahlen` or `pay` (imperative controls) are caught. `fill`/`press`
+  values, step descriptions and `wait_user` prompts are not scanned.
+- **Downloads.** A downloaded file enters the archive only with one of
+  the extensions `pdf`, `csv`, `xlsx`, `zip`; anything else is refused
+  at the shared download chokepoint and the step fails under the normal
+  abort/graceful semantics.
+- **No per-recipe override.** A legitimate collision - a real portal
+  control whose label shares a seed word - is resolved by a contract PR
+  that revises the word or the matching rule, referenced from an issue,
+  not by an exemption in the recipe.
+
+The guarantee is mechanical, not a proof of portal semantics: a control
+whose label avoids the seed words is not caught. Keep the portal
+interaction in your recipe to navigation, reading and downloading.
 
 ## Login, TOTP and variables
 

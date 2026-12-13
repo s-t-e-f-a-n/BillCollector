@@ -65,7 +65,7 @@ from playwright.sync_api import sync_playwright
 from websockets.exceptions import ConnectionClosed as WsConnectionClosed
 from websockets.sync.client import connect as ws_connect
 
-from . import collection, config, display, downloads, notify
+from . import collection, config, display, downloads, notify, recipe_safety
 from .capture import _CAPTURE_CONSOLE_PREFIX, _CAPTURE_INSTALLER_JS
 from .db import Database, now
 from .interrupt import RunInterrupted
@@ -1700,6 +1700,18 @@ def _process_step(bcs, step, collection_actions=None):
             break
         # Standard handling of methods
         else:
+            if (method_name not in recipe_safety.SAFETY_METHOD_ALLOWLIST
+                    and method_name not in recipe_safety.RESERVED_METHODS):
+                # R1 safety contract (layer 3): a recipe that bypassed the
+                # validation gate is refused at dispatch, before any Playwright
+                # attribute is resolved. Reserved methods keep their own
+                # contracts and pass through.
+                fail_step({
+                    "method": method_name,
+                    "message": (f"method '{method_name}' is not in the "
+                                "safety allowlist (refused at dispatch)"),
+                })
+                break
             try:
                 processed_args = [process_argument(arg, bcs) for arg in arguments]
                 method_executor = getattr(previous_result, method_name, None)

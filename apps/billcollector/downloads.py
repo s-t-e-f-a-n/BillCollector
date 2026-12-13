@@ -18,7 +18,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from uuid import uuid4
 
-from . import config, notice, notify
+from . import config, notice, notify, recipe_safety
 from .consumers import CONSUMERS
 from .interrupt import RunInterrupted
 from .redaction import sanitize_url
@@ -222,9 +222,12 @@ def track_download(download, run_id, task, db, *, identity=None, source_key=None
     source_key records the opt-in collection key, independent of content.
     Existing same-task hashes retain an audit row without another publication.
     With a notice identity, a repeated source+revision pair retains an audit
-    row instead of republishing a metadata-only regeneration. Consumer
-    failures remain pending and do not fail the recipe. Filesystem or database
-    errors propagate to the runner; recovery precedes any later save.
+    row instead of republishing a metadata-only regeneration. The R1 document
+    allowlist refuses a non-allowlisted extension before staging (the shared
+    expect_download + download_all chokepoint); the refusal propagates to the
+    runner as a structured ValueError. Consumer failures remain pending and do
+    not fail the recipe. Filesystem or database errors propagate to the runner;
+    recovery precedes any later save.
     """
     target = Path(download_dir(db)).resolve()
     with _publication_lock(target):
@@ -232,6 +235,9 @@ def track_download(download, run_id, task, db, *, identity=None, source_key=None
         filename = str(download.suggested_filename)
         if filename in ("", ".", "..", ".billcollector") or Path(filename).name != filename:
             raise ValueError("Download filename must be a plain basename")
+        # R1 safety contract: only allowlisted document extensions may enter
+        # the archive (the shared expect_download + download_all chokepoint).
+        recipe_safety.check_document_extension(filename)
         source_identity = None
         if identity is not None:
             # Unidentifiable sources fail before staging or publication.

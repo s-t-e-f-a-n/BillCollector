@@ -353,7 +353,7 @@ def test_scheduler_uses_the_date_timezone(tmp_path, monkeypatch):
     db.close()
 
 
-def test_real_browser_fill_and_nested_arguments_keep_credentials_opaque(caplog):
+def test_real_browser_fill_keeps_credentials_opaque(caplog):
     from playwright.sync_api import sync_playwright
 
     secret = 'synthetic-password-{{TODAY}}'
@@ -361,7 +361,7 @@ def test_real_browser_fill_and_nested_arguments_keep_credentials_opaque(caplog):
         browser = pw.chromium.launch(headless=True)
         try:
             page = browser.new_page()
-            page.set_content('<input id="password"><output id="dates"></output>')
+            page.set_content('<input id="password"><input id="dates">')
             bcs = SimpleNamespace(service='synthetic', page=page, pwd=secret,
                                   date_context=DateContext.capture(instant=FIXED))
             fill = {'step': 1, 'methods': [
@@ -370,12 +370,12 @@ def test_real_browser_fill_and_nested_arguments_keep_credentials_opaque(caplog):
             ]}
             state = runner._process_step(bcs, fill)
             assert page.locator('#password').input_value() == secret
-            nested = {'step': 2, 'methods': [{'method': 'evaluate', 'arguments': [
-                {'expression': '(arg) => document.querySelector("#dates").textContent = JSON.stringify(arg)'},
-                {'arg': {'{{TODAY}}': ['{{DATE_FROM}}', {'to': '{{DATE_TO}}'}, 7]}},
-            ]}]}
+            nested = {'step': 2, 'methods': [
+                {'method': 'locator', 'arguments': [{'selector': '#dates'}]},
+                {'method': 'fill', 'arguments': [{'value': '{{DATE_FROM}}-{{DATE_TO}}'}]},
+            ]}
             nested_state = runner._process_step(bcs, nested)
-            assert page.locator('#dates').text_content() == '{"{{TODAY}}":["2026-07-27",{"to":"2026-10-24"},7]}'
+            assert page.locator('#dates').input_value() == '2026-07-27-2026-10-24'
             assert secret not in repr(vars(state)) + repr(vars(nested_state)) + caplog.text
         finally:
             browser.close()

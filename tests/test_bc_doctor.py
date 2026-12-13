@@ -157,6 +157,17 @@ def _canned(tmp_path, fix):
     return path
 
 
+def _buhl_recipe_dir(tmp_path, monkeypatch):
+    # The live buhl recipe no longer ships (Recipe Library W8 slimming),
+    # so every orchestrator test pins the embedded baseline in a
+    # hermetic recipe dir instead of reading the real one.
+    recipe_dir = tmp_path / "recipes"
+    recipe_dir.mkdir()
+    (recipe_dir / "recipe-pw__buhl.yaml").write_text(BUHL_TEXT)
+    monkeypatch.setattr(config, "RECIPE_DIR", recipe_dir)
+    return recipe_dir
+
+
 # --- step replacement in raw text -------------------------------------
 
 def test_replace_step_minimal_diff():
@@ -352,10 +363,7 @@ def test_load_pause_context_from_db(tmp_path, monkeypatch):
 # --- orchestrator: dry run / apply / error paths -------------------------
 
 def test_run_doctor_dry_run(tmp_path, monkeypatch, capsys):
-    recipe_dir = tmp_path / "recipes"
-    recipe_dir.mkdir()
-    (recipe_dir / "recipe-pw__buhl.yaml").write_text(BUHL_TEXT)
-    monkeypatch.setattr(config, "RECIPE_DIR", recipe_dir)
+    recipe_dir = _buhl_recipe_dir(tmp_path, monkeypatch)
     rc = doctor.run_doctor("buhl", pause=str(_pause_file(tmp_path)),
                            llm_response=str(_canned(tmp_path, BUHL_FIX)))
     out = capsys.readouterr().out
@@ -367,10 +375,7 @@ def test_run_doctor_dry_run(tmp_path, monkeypatch, capsys):
 
 
 def test_run_doctor_apply(tmp_path, monkeypatch, capsys):
-    recipe_dir = tmp_path / "recipes"
-    recipe_dir.mkdir()
-    (recipe_dir / "recipe-pw__buhl.yaml").write_text(BUHL_TEXT)
-    monkeypatch.setattr(config, "RECIPE_DIR", recipe_dir)
+    recipe_dir = _buhl_recipe_dir(tmp_path, monkeypatch)
     rc = doctor.run_doctor("buhl", pause=str(_pause_file(tmp_path)),
                            llm_response=str(_canned(tmp_path, BUHL_FIX)),
                            apply=True)
@@ -384,10 +389,7 @@ def test_run_doctor_apply(tmp_path, monkeypatch, capsys):
 
 
 def test_run_doctor_out_file(tmp_path, monkeypatch):
-    recipe_dir = tmp_path / "recipes"
-    recipe_dir.mkdir()
-    (recipe_dir / "recipe-pw__buhl.yaml").write_text(BUHL_TEXT)
-    monkeypatch.setattr(config, "RECIPE_DIR", recipe_dir)
+    recipe_dir = _buhl_recipe_dir(tmp_path, monkeypatch)
     out_file = tmp_path / "proposed.yaml"
     rc = doctor.run_doctor("buhl", pause=str(_pause_file(tmp_path)),
                            llm_response=str(_canned(tmp_path, BUHL_FIX)),
@@ -398,7 +400,8 @@ def test_run_doctor_out_file(tmp_path, monkeypatch):
         encoding="utf-8") == BUHL_TEXT
 
 
-def test_run_doctor_no_in_place_fix(tmp_path, capsys):
+def test_run_doctor_no_in_place_fix(tmp_path, monkeypatch, capsys):
+    _buhl_recipe_dir(tmp_path, monkeypatch)
     fix = {"explanation": "portal flow changed", "fix_type": "none"}
     rc = doctor.run_doctor("buhl", pause=str(_pause_file(tmp_path)),
                            llm_response=str(_canned(tmp_path, fix)))
@@ -406,13 +409,15 @@ def test_run_doctor_no_in_place_fix(tmp_path, capsys):
     assert "no in-place fix" in capsys.readouterr().out
 
 
-def test_run_doctor_no_endpoint(tmp_path):
+def test_run_doctor_no_endpoint(tmp_path, monkeypatch):
+    _buhl_recipe_dir(tmp_path, monkeypatch)
     rc = doctor.run_doctor("buhl", pause=str(_pause_file(tmp_path)),
                            llm_url="", llm_model="")
     assert rc == 2
 
 
-def test_run_doctor_invalid_proposal(tmp_path, capsys):
+def test_run_doctor_invalid_proposal(tmp_path, monkeypatch, capsys):
+    _buhl_recipe_dir(tmp_path, monkeypatch)
     bad = {"explanation": "x", "fix_type": "recipe",
            "fixed_recipe": "services: [unclosed"}
     rc = doctor.run_doctor("buhl", pause=str(_pause_file(tmp_path)),
@@ -421,7 +426,8 @@ def test_run_doctor_invalid_proposal(tmp_path, capsys):
     assert "validation" in capsys.readouterr().out
 
 
-def test_run_doctor_bad_reply(tmp_path, capsys):
+def test_run_doctor_bad_reply(tmp_path, monkeypatch, capsys):
+    _buhl_recipe_dir(tmp_path, monkeypatch)
     path = tmp_path / "reply.txt"
     path.write_text("I cannot help with that.")
     rc = doctor.run_doctor("buhl", pause=str(_pause_file(tmp_path)),
@@ -430,7 +436,8 @@ def test_run_doctor_bad_reply(tmp_path, capsys):
     assert "parse" in capsys.readouterr().out
 
 
-def test_run_doctor_prompt_file(tmp_path):
+def test_run_doctor_prompt_file(tmp_path, monkeypatch):
+    _buhl_recipe_dir(tmp_path, monkeypatch)
     prompt = tmp_path / "prompt.txt"
     rc = doctor.run_doctor("buhl", pause=str(_pause_file(tmp_path)),
                            prompt_file=str(prompt))

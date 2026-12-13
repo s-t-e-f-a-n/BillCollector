@@ -750,8 +750,8 @@ def test_dispatcher_runs_login_and_continues_only_after_success(browser_ctx, por
     ctx.bcs.usr = "synthetic"
     ctx.files_downloaded = []
     portal.accept_submissions = True
-    after_login = {"step": 3, "methods": [{"method": "wait_for_timeout",
-                                            "arguments": [{"timeout": 1}]}]}
+    after_login = {"step": 3, "methods": [{"method": "locator",
+                                            "arguments": [{"selector": "#account"}]}]}
     step = login_step()
     if terminal == "press":
         step["submit"]["methods"][-1] = {"method": "press", "arguments": [{"key": "Enter"}]}

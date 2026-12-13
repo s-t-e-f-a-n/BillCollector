@@ -271,6 +271,19 @@ class DownloadTrackingTests(unittest.TestCase):
             self.assertIsNone(row["duplicate_of_id"])
         self.assertNotEqual(rows[0]["sha256"], rows[1]["sha256"])
 
+    def test_non_allowlisted_document_extension_is_refused_before_staging(self):
+        # R1 safety contract: the shared track_download chokepoint refuses a
+        # non-allowlisted extension (deny-by-default) before any staging or
+        # publication; the refusal is a structured ValueError and leaves no
+        # row behind.
+        for filename in ("photo.jpg", "script.exe", "archive.tar", "noext"):
+            with self.subTest(filename=filename):
+                with self.assertRaises(ValueError) as ctx:
+                    self._track(filename, b"refused bytes", "http://x/" + filename)
+                self.assertIn("download refused: extension ", str(ctx.exception))
+                self.assertIn("not in the document allowlist", str(ctx.exception))
+                self.assertEqual(self.db.list_downloads(task_id=self.tid), [])
+
 
 if __name__ == "__main__":
     unittest.main()

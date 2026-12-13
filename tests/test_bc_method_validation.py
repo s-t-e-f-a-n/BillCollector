@@ -185,17 +185,20 @@ def test_nested_method_errors_have_the_child_step_context(place):
 
 
 @pytest.mark.parametrize('methods', [
-    [{'method': 'context'}, {'method': 'new_page'}, {'method': 'goto',
-      'arguments': [{'url': 'https://invalid.example/{{TODAY}}'}]}],
-    [{'method': 'goto', 'arguments': [{'url': 'https://invalid.example'}]},
-     {'method': 'request'}, {'method': 'method'}],
     [{'method': 'locator', 'arguments': [{'selector': 'iframe'}]},
-     {'method': 'element_handle'}, {'method': 'content_frame'},
+     {'method': 'content_frame'},
      {'method': 'get_by_label', 'arguments': [{'text': 'Name'}]}, {'method': 'click'}],
-    [{'method': 'screenshot', 'arguments': [{'mask_color': '#000'},
-                                         {'clip': {'x': 0, 'y': 0, 'width': 5, 'height': 5}}]}],
+    [{'method': 'frame_locator', 'arguments': [{'selector': 'iframe'}]},
+     {'method': 'locator', 'arguments': [{'selector_or_locator': 'a'}]},
+     {'method': 'click'}],
+    [{'method': 'locator', 'arguments': [{'selector': '#row'}]},
+     {'method': 'click', 'arguments': [
+         {'position': {'x': 0, 'y': 0}}, {'force': True}]}],
 ])
 def test_public_return_types_and_typed_options_remain_supported(methods):
+    # Closed surface (R1): the allowlisted methods keep C3's argument
+    # validation against the installed Playwright - public return types
+    # continue the chain, typed options (incl. nested dicts) are checked.
     ok, error, _ = validate_recipe(yaml.safe_dump(document(methods)))
     assert ok, error
 
@@ -273,7 +276,7 @@ def test_invalid_recipe_is_not_written_and_cannot_start(tmp_path):
 
 
 @pytest.mark.parametrize('result, continuation', [
-    ('all', 'pop'), ('inner_text', 'upper'), ('count', 'bit_length'),
+    ('inner_text', 'first'), ('count', 'last'),
 ])
 def test_non_playwright_results_cannot_continue_a_method_chain(result, continuation):
     methods = [
@@ -281,11 +284,15 @@ def test_non_playwright_results_cannot_continue_a_method_chain(result, continuat
         {'method': result},
     ]
     ok, error, _ = validate_recipe(yaml.safe_dump(document(methods)))
-    assert ok, error  # A primitive or collection result can end a chain.
+    assert ok, error  # A primitive result can end a chain.
     methods.append({'method': continuation})
     ok, error, _ = validate_recipe(yaml.safe_dump(document(methods)))
     assert not ok
     assert continuation in error
+    # The continuation is allowlisted (the closed surface admits it), so
+    # the chain check is C3's: a str/int result has no such Playwright
+    # attribute. (Non-allowlisted continuations are refused by the schema
+    # enum before C3 - test_recipe_safety covers that layer.)
     assert 'unknown public Playwright attribute' in error
 
 

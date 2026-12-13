@@ -12,7 +12,7 @@ bidict==0.24.1
 certifi==2026.10.19
 charset-normalizer==3.5.1
 click==8.5.0
-dnspython==2.8.0
+dnspython==2.9.2
 docutils==0.23
 fastapi==0.141.1
 flatten-json==0.1.14
@@ -38,7 +38,7 @@ propcache==0.5.4
 pydantic==2.13.5
 pydantic_core==2.46.5
 pyee==13.0.1
-pypdf==6.21.2
+pypdf==6.21.4
 Pygments==2.21.0
 python-dotenv==1.2.3
 python-engineio==4.14.0

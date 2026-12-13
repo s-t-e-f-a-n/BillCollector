@@ -192,9 +192,41 @@ definitions:
       - method
     properties:
       method:
+        # Closed safety surface (R1): the non-reserved method allowlist
+        # plus the reserved methods that share this argument shape. The
+        # other reserved methods (click_until_absent, download_all,
+        # replacement_calendar, bourse_direct) have their own definitions
+        # below. Everything else is refused.
         type: string
-        not:
-          enum: [ "click_until_absent", "download_all", "replacement_calendar", "bourse_direct" ]
+        enum:
+          - locator
+          - get_by_role
+          - get_by_label
+          - get_by_text
+          - get_by_title
+          - get_by_placeholder
+          - get_by_test_id
+          - first
+          - last
+          - nth
+          - filter
+          - get
+          - content_frame
+          - frame_locator
+          - count
+          - is_visible
+          - inner_text
+          - text_content
+          - get_attribute
+          - input_value
+          - click
+          - fill
+          - press
+          - goto
+          - close
+          - login
+          - wait_user
+          - expect_download
       arguments:
         oneOf:
           - type: array

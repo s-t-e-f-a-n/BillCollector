@@ -25,6 +25,7 @@ from . import config
 from .login import recipe_uses_login, validate_login_recipe
 from .methods import validate_method_recipe
 from .notice import validate_notice_recipe
+from .recipe_safety import validate_control_words, validate_safety_method_surface
 from .variables import validate_variable_recipe
 
 
@@ -52,6 +53,10 @@ def _error_location(data, path):
 # The gate error prefix of the goto-first contract check (the recipe
 # editor's repair offer matches on it).
 GOTO_CONTRACT_ERROR = "invalid goto contract: "
+
+# The gate error prefix of the R1 safety contract (closed method
+# surface, control words, press keys).
+SAFETY_CONTRACT_ERROR = "invalid safety contract: "
 
 
 def is_goto_contract_error(error) -> bool:
@@ -138,6 +143,14 @@ def validate_recipe(text: str, schema_path=None, *, check_methods=True) -> tuple
             validate_method_recipe(data)
     except ValueError as e:
         return False, f"invalid method contract: {e}", None
+    try:
+        # The R1 safety contract (closed method surface + control words):
+        # independent of the method-chain validity, so it also holds on
+        # the check_methods=False doctor path.
+        validate_safety_method_surface(data)
+        validate_control_words(data)
+    except ValueError as e:
+        return False, f"{SAFETY_CONTRACT_ERROR}{e}", None
     try:
         validate_notice_recipe(data)
     except ValueError as e:

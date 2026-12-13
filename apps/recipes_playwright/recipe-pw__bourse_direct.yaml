@@ -19,6 +19,7 @@ services:
       arguments:
       - success: &id001
           selector: a[href="/fr/deconnexion"]:visible
+        max_failures: 1
         session_timeout_ms: 5000
         timeout_ms: 5000
     phases:

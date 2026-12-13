@@ -146,20 +146,23 @@ def notify_run_result(db, result, *, outcome=None, date_from=None, dispatch=None
             return False
         url = f"{_ntfy_host()}/{topic}"
         if dispatch is not None:
-            return dispatch(_send_run_result, url, message)
-        return _send_run_result(url, message)
+            return dispatch(_send_run_result, url, message, result)
+        return _send_run_result(url, message, result)
     except Exception as e:
         # Settings/dispatch failures must not affect finalization either.
         logger.warning("ntfy run result push failed: %s", type(e).__name__)
         return False
 
 
-def _send_run_result(url, message):
+def _send_run_result(url, message, result):
+    if result == "success":
+        title, priority, tag = "BillCollector: run succeeded", "3", "white_check_mark"
+    else:
+        title, priority, tag = "BillCollector: run needs attention", "4", "warning"
     try:
         response = _post_ntfy(
             url, message,
-            headers={"Title": "BillCollector: run needs attention", "Priority": "4",
-                     "Tags": "warning"},
+            headers={"Title": title, "Priority": priority, "Tags": tag},
         )
         if response.status_code == 200:
             return True

@@ -44,7 +44,8 @@ def lab(tmp_path, monkeypatch):
     text = (source / 'recipe-pw__bourse_direct.yaml').read_text()
     state = {'mode': 'totp', 'posts': [], 'reads': [], 'pdfs': [], 'fault': None,
              'empty': False, 'generation': 0, 'correction': False, 'months': [],
-             'final_sessions': 0, 'otp_calls': 0, 'results': [], 'reservations': []}
+             'final_sessions': 0, 'otp_calls': 0, 'results': [], 'reservations': [],
+             'periods': ['20251231', '20251128'], 'statement_posts': [], 'statement_pdfs': []}
     db_path = tmp_path / 'proof.db'
 
     class Portal(BaseHTTPRequestHandler):
@@ -62,10 +63,39 @@ def lab(tmp_path, monkeypatch):
         def final(self):
             state['final_sessions'] += 1
             return ('<a href="/fr/deconnexion">Logout</a>'
-                    '<a href="/fr/page/avis-operes">Notices</a>')
+                    '<a href="/fr/page/avis-operes">Notices</a>'
+                    '<a href="/fr/page/releves">Statements</a>')
+
+        def statement_list(self, account, selected):
+            labels = {'20251231': 'Décembre 2025', '20251128': 'Novembre 2025', '20251031': 'Octobre 2025'}
+            options = ''.join(
+                f'<option value="{index}" {"selected" if index == selected else ""}>{labels[day]}</option>'
+                for index, day in enumerate(state['periods'], 1))
+            day = state['periods'][selected - 1]
+            if state['fault'] == 'statement_period':
+                day = state['periods'][0]
+            url = urlencode({'nc': account, 'dt': day, 'type': 'RE'})
+            popup = f'<a href="javascript:ouvrePopup(\'releveCompte.php?{url}\',\'encours\')">Relevé de compte</a>'
+            if state['fault'] == 'statement_link_ambiguous':
+                popup *= 2
+            return f'''<form id="frmCompte" method="get"><select id="nc" name="nc">
+              <option value="51" {'selected' if account == '51' else ''}>Holder (Compte PEA)</option>
+              <option value="52" {'selected' if account == '52' else ''}>Holder (Compte PEA-PME)</option>
+              </select></form>
+              <form id="frmRlv" name="frmRlv" action="?" method="post"><input type="hidden" name="nc" value="{account}">
+              <select name="RlvCombo" onchange="document.frmRlv.submit();">{options}</select></form>
+              {popup}
+              <a href="javascript:ouvrePopup('releveTitres.php?{url}','encours')">Relevé de titres</a>'''
 
         def do_POST(self):
             body = parse_qs(self.rfile.read(int(self.headers['Content-Length'])).decode())
+            if urlsplit(self.path).path == '/priv/new/releves.php':
+                state['statement_posts'].append(body)
+                if 'session=synthetic' not in self.headers.get('Cookie', ''):
+                    self.send_error(403)
+                    return
+                self.respond(self.statement_list(body['nc'][0], int(body['RlvCombo'][0])))
+                return
             state['posts'].append(self.path)
             with sqlite3.connect(db_path) as conn:
                 state['reservations'].append(conn.execute('SELECT login_pending_run_id FROM Task').fetchone()[0])
@@ -109,6 +139,23 @@ def lab(tmp_path, monkeypatch):
                 self.send_error(403)
             elif path.path == '/fr/page/avis-operes':
                 self.respond(self.final() + '<iframe src="/priv/new/avis-operes.php"></iframe>')
+            elif path.path == '/fr/page/releves':
+                self.respond('<iframe src="/priv/new/releves.php"></iframe>')
+            elif path.path == '/priv/new/releves.php':
+                self.respond(self.statement_list(query.get('nc', ['51'])[0], 1))
+            elif path.path == '/priv/new/releveCompte.php':
+                if query.get('pdf') == ['1']:
+                    data = original(state['generation'], state['correction'] and query['dt'] == ['20251128'])
+                    state['statement_pdfs'].append((self.path, data))
+                    self.respond(data)
+                else:
+                    query.update(trash=['/avis.pdf'], pdf=['1'])
+                    if state['fault'] == 'statement_pdf_account':
+                        query['nc'] = ['99']
+                    if state['fault'] == 'statement_pdf_family':
+                        query['type'] = ['RT']
+                    url = 'releveCompte.php?' + urlencode({k: v[0] for k, v in query.items()})
+                    self.respond(f'<a href="{url}">Format PDF</a>')
             elif path.path == '/priv/new/avis-operes.php':
                 year, month = int(query.get('year', ['2026'])[0]), int(query.get('month', ['1'])[0])
                 nc = query.get('nc', ['42'])[0]
@@ -157,7 +204,8 @@ def lab(tmp_path, monkeypatch):
     origin = f'http://127.0.0.1:{server.server_port}'
     path = tmp_path / 'candidate.yaml'
     # Only the public entry origin changes. Adapter source is byte-identical.
-    path.write_text(text.replace('https://www.boursedirect.fr', origin))
+    source_text = text.replace('https://www.boursedirect.fr', origin)
+    path.write_text(source_text)
     monkeypatch.setattr(config, 'DB_FILE', db_path)
     monkeypatch.setattr(config, 'RUN_DIR', tmp_path / 'runs')
     monkeypatch.setattr(config, 'PROFILE_ROOT', tmp_path / 'profiles')
@@ -191,10 +239,15 @@ def lab(tmp_path, monkeypatch):
 
     capture = DateContext.capture
 
-    def run(start=date(2026, 1, 1), **options):
-        data = yaml.safe_load(path.read_text())
-        data['services'][0]['steps'][-1]['methods'][0]['arguments'][0].update(options)
-        path.write_text(yaml.safe_dump(data, sort_keys=False))
+    def run(start=date(2026, 1, 1), *, collect_statements=False, **options):
+        if collect_statements is not None:
+            options['collect_statements'] = collect_statements
+        if options:
+            data = yaml.safe_load(source_text)
+            data['services'][0]['steps'][-1]['methods'][0]['arguments'][0].update(options)
+            path.write_text(yaml.safe_dump(data, sort_keys=False))
+        else:
+            path.write_text(source_text)
         monkeypatch.setattr(runner.DateContext, 'capture',
                             lambda window, override: capture(window, override, instant=datetime(2026, 1, 15, tzinfo=UTC)))
         result = runner.run_task(task, date_from=start.isoformat() if start else None)
@@ -233,6 +286,49 @@ def test_actual_yaml_password_totp_repeat_correction(lab):
         assert row['sha256'] == hashlib.sha256(body).hexdigest()
         if row['duplicate_of_id'] is None:
             assert Path(row['saved_path']).read_bytes() == body
+
+
+def test_actual_yaml_offers_full_statement_history_and_preserves_notices(lab):
+    data = yaml.safe_load(lab['path'].read_text())
+    assert data['services'][0]['steps'][-1]['methods'][0]['arguments'][0]['collect_statements']
+    assert lab['run']()[0] == 0
+    notices = lab['pdfs'].copy()
+
+    for generation, correction, total in [(0, False, 2), (1, False, 2), (2, True, 4)]:
+        if correction:
+            lab['periods'].append('20251031')
+        lab.update(generation=generation, correction=correction)
+        result, rows, runs = lab['run'](collect_statements=None)
+        assert result == 0 and runs[-1]['result'] == 'success'
+        statements = [row for row in rows if row['filename'].startswith('BourseDirect_Statement_')]
+        assert sum(row['duplicate_of_id'] is None for row in statements) == total
+        assert len({row['task_id'] for row in rows}) == 1
+        for row, (_, body) in zip(statements, lab['statement_pdfs'], strict=True):
+            assert row['sha256'] == hashlib.sha256(body).hexdigest()
+            if row['duplicate_of_id'] is None:
+                assert Path(row['saved_path']).read_bytes() == body
+
+    assert lab['pdfs'][2:4] == notices
+    assert lab['posts'] == ['/password', '/otp-submit']
+    assert lab['statement_posts'] == [
+        {'nc': ['51'], 'RlvCombo': [position]} for position in ('2', '2', '2', '3')]
+    assert any('2025-11_2025-11-28.pdf' in row['filename'] for row in statements)
+
+
+@pytest.mark.parametrize('fault', [
+    'statement_period', 'statement_pdf_account', 'statement_pdf_family', 'statement_link_ambiguous',
+])
+def test_actual_yaml_rejects_unproven_statement(fault, lab):
+    lab.update(mode='session', fault=fault)
+    assert lab['run'](collect_statements=True)[0] == 1
+    assert len(lab['statement_pdfs']) == (1 if fault == 'statement_period' else 0)
+
+
+def test_actual_yaml_maps_statement_account_separately(lab):
+    lab['mode'] = 'session'
+    assert lab['run'](account_type='PEA-PME', collect_statements=True)[0] == 0
+    assert all('nc=43' in url for url, _ in lab['pdfs'])
+    assert all('nc=52' in url for url, _ in lab['statement_pdfs'])
 
 
 def test_actual_yaml_stored_session_needs_no_totp(lab):

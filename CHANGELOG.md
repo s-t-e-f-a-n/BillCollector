@@ -104,19 +104,34 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   install` layer, so fresh builds pick up Ubuntu security updates (e.g.
   PCRE 10.42-4ubuntu2.2) instead of the older versions that satisfy the
   existing dependencies. (issue #61)
-- Recipe safety contract (enforced read-only guarantee, R1): the recipe
-  method surface is closed (deny-by-default allowlist of locator, chain,
-  read-only, `click`/`fill`/`press` — `press` restricted to `Enter`/`Tab` —
-  and page-level methods; `evaluate`, `route`, `keyboard`, `mouse`,
-  `request` and other Playwright methods are rejected), locator targets
-  naming a dangerous control are rejected (DE/EN/FR control-word blocklist,
-  case-insensitive whole-word match), and downloads whose extension is not
-  `pdf`, `csv`, `xlsx` or `zip` are refused at the shared download
-  chokepoint. Enforced in three layers: the schema `playwrightMethod` enum,
-  the `validate_recipe` safety contract (every save, load and run start) and
-  the runtime dispatch + download chokepoint. The guarantee is mechanical —
-  a closed surface, blocklisted control targets and allowlisted document
-  types — not a proof of portal semantics.
+ - Recipe safety contract (enforced read-only guarantee, R1): the recipe
+   method surface is closed (deny-by-default allowlist of locator, chain,
+   read-only, `click`/`fill`/`press` — `press` restricted to `Enter`/`Tab` —
+   and page-level methods; `evaluate`, `route`, `keyboard`, `mouse`,
+   `request` and other Playwright methods are rejected), locator targets
+   naming a dangerous control are rejected (DE/EN/FR control-word blocklist,
+   case-insensitive whole-word match), and downloads whose extension is not
+   `pdf`, `csv`, `xlsx` or `zip` are refused at the shared download
+   chokepoint. Enforced in three layers: the schema `playwrightMethod` enum,
+   the `validate_recipe` safety contract (every save, load and run start) and
+   the runtime dispatch + download chokepoint. The guarantee is mechanical —
+   a closed surface, blocklisted control targets and allowlisted document
+   types — not a proof of portal semantics.
+ - Bounded `bind_invoice_keys` reserved method (R2): the fixed-core
+   replacement for the recipe-side `evaluate` invoice-key binding. A
+   standalone step derives one stable invoice key per control of its
+   `locator` (the Nth cell of the closest row, or the first descendant
+   matching a selector within the closest list item; `raw` or French
+   `month_year` format), optionally expands collapsed accordions before
+   binding, fails closed on zero controls or an `incomplete_if`
+   pagination-guard match, and re-binds on listing changes via a page-level
+   observer. The derived keys are untrusted portal data: validated in Python
+   (string, non-empty, length <= 200) before they reach the `key_attribute`
+   DOM attribute and the `source_key` DB identity, and never a file path; a
+   dangling bind (no following `download_all` on the same `key_attribute`)
+   is a validation error. The three official catalog recipes that used
+   `evaluate` for this (`cc_genevois`, `freebox`, `fulli`) are rewritten to
+   the method once the mirror sync carries it.
 
 ## [v0.7] - 2026-12-06
 

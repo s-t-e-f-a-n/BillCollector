@@ -93,13 +93,14 @@ as `evaluate` re-opened the whole sync API.
 | Actions | `click`, `fill`, `press` (the `press` key is restricted to `Enter` and `Tab`) |
 | Page-level | `goto`, `close` |
 
-Seven method names are **reserved**: the runner intercepts them before
+Eight method names are **reserved**: the runner intercepts them before
 Playwright dispatch and they are never passed to the browser API:
 `login`, `wait_user`, `expect_download`, `click_until_absent`,
-`download_all`, `replacement_calendar`, `bourse_direct`. Their exact contracts are
-in section 3, [Bourse Direct adapter](BOURSE_DIRECT_ADAPTER.md) and
-[Replacement calendars](REPLACEMENT_CALENDARS.md). C3 validates calendar
-options with the same offline validator used by calendar execution.
+`download_all`, `replacement_calendar`, `bourse_direct`,
+`bind_invoice_keys`. Their exact contracts are in section 3, [Bourse Direct
+adapter](BOURSE_DIRECT_ADAPTER.md) and [Replacement
+calendars](REPLACEMENT_CALENDARS.md). C3 validates calendar options with the
+same offline validator used by calendar execution.
 
 Validation rejects the closed surface, the control-word contract and
 unsupported variables before vault and browser access. C3 still derives
@@ -113,9 +114,11 @@ methods cannot continue a recipe chain.
 The targeting argument values of the locator methods (the `text`,
 `name`, `label`, `title`, `placeholder`, `test_id` and `selector`
 arguments, anywhere in the recipe - top-level steps, nested
-`expect_download` steps, login phases/submits) are scanned for
-dangerous control words: a locator target must not name a control the
-daemon should not operate. Matching is case-insensitive whole-word
+`expect_download` steps, login phases/submits) and the
+`bind_invoice_keys` step's `locator.selector` (a targeting string nested
+in its argument object - the closed-surface guarantee scans all targeting
+selectors) are scanned for dangerous control words: a locator target
+must not name a control the daemon should not operate. Matching is case-insensitive whole-word
 (word boundaries), so document nouns pass (`Zahlung`, `Überweisung`,
 `payment`) while imperative/commitment controls are caught (`Zahlen`,
 `Überweisen`, `pay`); a selector such as `a[data-action="pay"]` is
@@ -178,11 +181,19 @@ click audit) and the bounded reserved adapters.
 
 Three official catalog recipes use `evaluate` to bind invoice links to
 the `data-bc-invoice-key` attribute that `download_all`'s
-`key_attribute` consumes (freebox also expands an accordion):
-`cc_genevois`, `freebox`, `fulli`. They are recorded known exceptions to
-the closed surface (user decision 2026-12-12); the follow-up is a
-bounded contract method for invoice-key binding, scheduled at R2
-planning and recorded in the plans README roadmap.
+`key_attribute` consumes (freebox also expands an accordion; cc_genevois
+re-binds on listing changes; fulli guards against an incomplete
+pagination): `cc_genevois`, `freebox`, `fulli`. They are recorded known
+exceptions to the closed surface (user decision 2026-12-12). The bounded
+replacement is the reserved `bind_invoice_keys` method (section 3),
+delivered in this change: its fixed core covers all three derivations -
+row-cell key, month-year key, list-cell text-node join, accordion
+expansion, dynamic re-bind and the pagination guard - with no
+recipe-side JavaScript. The catalog recipes are rewritten to it in the
+official `billcollector-recipes` repository once the mirror sync carries
+this engine; until then the recipes-repo CI gate keeps a temporary,
+per-entry exemption for exactly these three (each with its removal
+trigger) and the exemption is deleted when the rewrite lands.
 
 The shipped and test recipes use only `click`, `fill`, `first`, `goto`,
 `locator` and `press` outside the reserved names (compatibility
@@ -316,6 +327,77 @@ for the run outcome; without the option the fail-closed error is
 unchanged. Non-graceful, single attempt, cannot be nested. See the
 [ZIP transport contract](RECIPE_AUTHORING.md#pagination-empty-lists-and-downloads)
 for the size limits, rejected archive types and supported scope.
+
+### `bind_invoice_keys` (bounded collection, R2)
+
+Standalone: a step whose single method is `bind_invoice_keys` (the
+`bourse_direct` shape), non-graceful, top-level only (not nested under
+`expect_download`, not in login phases). The step resolves its own
+`locator` via `page.locator`; it is not a page-locator + action chain.
+
+Arguments: exactly one object:
+
+| key | type / constraint | required |
+|---|---|---|
+| `locator` | `{selector: <non-empty CSS string>}` - the invoice controls; resolved via `page.locator`, never a user-supplied JS | yes |
+| `key_from` | exactly one of `{row_cell: <int >= 0>}` or `{cell_selector: <non-empty CSS string>}` | yes |
+| `key_format` | enum `raw` (default) / `month_year` | no |
+| `key_attribute` | non-empty string; default `data-bc-invoice-key`; must match the following `download_all`'s `key_attribute` | no |
+| `require_key` | boolean (default `true`) | no |
+| `require_unique` | boolean (default `true`) | no |
+| `rebind_on_change` | boolean (default `false`) | no |
+| `expand` | `{selector, class_from, class_to}` - all non-empty strings | no |
+| `incomplete_if` | `{selector: <non-empty string>}` | no |
+
+Semantics: the fixed-core JS (hardcoded in `collection.py`; the YAML
+values reach the page only as evaluate *arguments*, never interpolated)
+first applies the optional `expand` (`classList.replace(class_from,
+class_to)` over all matches), then fails closed on zero matched controls
+(a bind with nothing to bind is meaningless) or an `incomplete_if` match
+(a pagination-incomplete guard); it derives one key per control -
+`row_cell`: the trimmed text of the Nth cell of the closest `tr`/`li`
+row (`tr` via `row.cells[N]`, `li` via its direct `span.col` children);
+`cell_selector`: the concatenation of the direct text-node children of
+the first descendant matching the selector within the closest `li` - and
+formats it (`raw`: trimmed text; `month_year`: NFD accent-strip + trim +
+lowercase + the accent-free French month-name table -> `YYYY-MM`, a
+missing/unknown month is no key), sets it as the `key_attribute` DOM
+attribute (idempotent - set only when different), and returns one entry
+per control: the derived key or `null` when no key is derivable (the JS
+never throws on a missing key). The Python side then validates every
+non-null entry (untrusted-input contract below) and fails the step on a
+`null` entry when `require_key` is true (a control without a derivable
+key never binds empty) or on a duplicate bound key when `require_unique`
+is true (a duplicate invoice number is a portal data error - fail
+loudly). `rebind_on_change` installs a page-level MutationObserver on
+`document.body` (childList + subtree) that re-derives and re-sets the
+keys when the listing mutates (the previous observer is disconnected;
+the re-bind does not re-check zero controls - a no-op on an empty set;
+re-bound keys are validated downstream by `download_all`'s snapshot
+validation). The method returns the bound keys only.
+
+Cross-step rule: a `bind_invoice_keys` step with no subsequent
+`download_all` in the same service carrying the same effective
+`key_attribute` (the bind's, defaulting to `data-bc-invoice-key` when
+omitted) is a structured validation error (a dangling bind). The bind's
+`locator` must cover every element the following `download_all` clicks
+(bind's set is a superset); a mismatch fails closed via
+`download_all`'s snapshot validation (an unkeyed element -> "empty item
+key").
+
+Untrusted-input contract: the bound key is portal-DOM data derived
+in-page. It is validated in Python after the JS returns the keys (str,
+non-empty after trim, length <= 200; a violation is a structured
+`CollectionError`) and is used only for (a) the `key_attribute` DOM
+attribute (set by the JS) and (b) the `source_key` DB identity
+(`f"{key_attribute}={key}"`); it is never raw into a file path (the
+`track_download` chokepoint's basename check covers filenames). The key
+is a derived value, never an input - it is never interpolated into the
+fixed JS.
+
+The step is non-graceful, single attempt, and cannot be nested. It is
+daemon-only: the legacy batch runner does not dispatch it (a recipe
+carrying it fails closed at batch dispatch).
 
 ## 4. Variables
 

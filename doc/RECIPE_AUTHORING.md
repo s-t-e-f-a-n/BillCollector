@@ -215,6 +215,7 @@ carries the login across runs.
 |---|---|
 | Expand a growing list | `click_until_absent`: exactly one supported page locator then the action; require visible-row count growth through `progress_selector`, `max_clicks` and `timeout_ms`. A visible disabled button is not completion. |
 | Download a fixed list | `download_all`: exactly one page locator then the action. Supply a stable non-empty unique `key_attribute`, `max_items`, `timeout_ms` and `event_window_ms`. Prove stable ordering and exactly one download per click. |
+| Bind invoice keys first | `bind_invoice_keys`: a standalone step whose own `locator` covers every control the following `download_all` clicks; one derived key per control. See [Bounded invoice-key binding](#bounded-invoice-key-binding). |
 | Download one known document | `expect_download` with nested steps that trigger the click. Files pass through download tracking and per-task SHA-256 deduplication. |
 | Handle an empty list | Prove the portal's explicit empty state in a synthetic fixture. A collection with no downloads can still finish as `failure` under current run-result semantics. |
 
@@ -270,6 +271,65 @@ invalid lists still fail. No new control-protocol or result field is added.
 
 The schema change is additive. Reverting this feature leaves the nullable
 column and existing rows intact; older code can ignore them.
+
+### Bounded invoice-key binding
+
+Some portals render the invoice download controls without a stable HTML
+attribute. The reserved `bind_invoice_keys` step binds a derived key to
+each control before a `download_all` reads it:
+
+```yaml
+services:
+- serviceName: example
+  steps:
+  - description: Bind every download control to its invoice number.
+    methods:
+    - method: bind_invoice_keys
+      arguments:
+      - locator:
+          selector: div.svg-link__block[title="Télécharger"]
+        key_from:
+          row_cell: 1
+        rebind_on_change: true
+    step: 8
+  - description: Download every listed invoice PDF.
+    methods:
+    - method: locator
+      arguments:
+      - selector: div.svg-link__block[title="Télécharger"]
+    - method: download_all
+      arguments:
+      - key_attribute: data-bc-invoice-key
+        max_items: 200
+        timeout_ms: 600000
+        event_window_ms: 10000
+        incremental: true
+    step: 9
+```
+
+- The step is standalone (one method, `graceful: false`, top-level); it
+  resolves its own `locator` - it is not a locator + action chain.
+- `key_from` is exactly one of `row_cell` (the Nth cell of the closest
+  `tr`/`li` row) or `cell_selector` (the first descendant matching the
+  selector within the closest `li`, direct text nodes concatenated).
+  `key_format` is `raw` (default, trimmed text) or `month_year` (a French
+  month label such as `juin 2026` -> `2026-06`).
+- The step must be followed by a `download_all` in the same service
+  carrying the same `key_attribute` (default `data-bc-invoice-key`); a
+  dangling bind is a validation error. The bind's `locator` must cover
+  every control the `download_all` clicks.
+- Optional: `expand` (a `classList.replace` over all matches before
+  binding - e.g. opening collapsed accordions), `incomplete_if` (fail
+  when any element matches - a pagination-incomplete guard),
+  `rebind_on_change` (re-derive and re-set the keys when the listing
+  mutates), `require_key` / `require_unique` (default `true`; a control
+  without a derivable key or a duplicate bound key fails the step).
+- The derived key is untrusted portal data: it is validated (string,
+  non-empty after trim, at most 200 characters) before it reaches the
+  `key_attribute` DOM attribute and the `source_key` identity, and it is
+  never a file path. There is no recipe-side JavaScript for this - a
+  derivation the parameter space cannot express is a contract change,
+  not a recipe workaround.
 
 ## Test without a real account
 

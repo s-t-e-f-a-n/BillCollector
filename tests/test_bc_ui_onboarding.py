@@ -9,12 +9,27 @@ the wizard for a test by removing the completed flag. Covers decision 1
 (wizard gating: middleware redirect, first-start login target, the
 auto-complete rule) and decision 2 (vault check/save, INI re-import,
 manual task creation, task toggle, finish).
+
+Re-plan C2 (O2 + O9): the page fetches the catalog index once per load,
+so an autouse fixture stubs ``catalog.fetch_index_full`` for every test
+in the file (the real fetch is impossible in the suite - the conftest
+socket guard allows loopback only) with the deterministic degraded
+default (the built-in URL 404s, no cache yet); the O2 tests override it.
+Covers O2 (the catalog state line, the per-task Install offer running
+the full ``catalog.install`` gate, the manual-mode hint for services
+with no catalog entry, the soft degradation when the catalog is
+unreachable or disabled, and the auto-only rule for manual-mode tasks)
+and O9 (the New-task form's Mode + Start URL parity with the dashboard
+dialog: the Start URL shows only in manual mode, manual tasks persist
+their start URL and skip the missing-recipe warning).
 """
 
+import asyncio
 import configparser
 import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -24,6 +39,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "apps"))
 import nicegui  # noqa: E402
 from nicegui import ui  # noqa: E402
 
+from billcollector import catalog  # noqa: E402
 from billcollector import config  # noqa: E402
 from billcollector.db import Database  # noqa: E402
 from billcollector.scheduler import TaskScheduler  # noqa: E402
@@ -64,6 +80,104 @@ async def _login(user, testdb) -> None:
         "/login", data={"password": GOOD_PASSWORD}, follow_redirects=False)
     assert response.status_code == 303
     assert response.headers["location"] == "/"
+
+
+# ---- O2: catalog install + manual-mode hint (Tasks step) -------------------
+
+# The deterministic fetched_at stamp of the O2 stubs (the state line
+# shows its first 10 characters).
+FETCHED_AT = "2026-12-10T08:00:00+00:00"
+
+
+def _entry(key: str, name: str = None, sha: str = None) -> dict:
+    """One catalog index entry (the same shape as the recipe index
+    page's stubs)."""
+    return {
+        "service": key,
+        "name": name or key.replace("_", " "),
+        "sha256": sha or "0" * 64,
+        "version": "1",
+        "origin": "community",
+    }
+
+
+def _stub_fetch(monkeypatch, entries=(), error=None,
+                fetched_at: str = FETCHED_AT, stale: bool = False) -> list:
+    """A deterministic ``catalog.fetch_index_full`` for the page load.
+
+    The real fetch is impossible in the suite (the conftest socket guard
+    allows loopback only) and the page re-fetches on every load, so the
+    autouse fixture below gives every test in the file a stub; the O2
+    tests override it. Returns the list of requested URLs."""
+    calls: list = []
+
+    def fake(url, timeout=10):
+        calls.append(url)
+        return list(entries), error, fetched_at, stale
+
+    monkeypatch.setattr(catalog, "fetch_index_full", fake)
+    return calls
+
+
+@pytest.fixture(autouse=True)
+def degraded_catalog(monkeypatch):
+    """The page fetches the catalog index once per load; every test gets
+    a deterministic stub with the pre-W7 degraded default (the built-in
+    URL 404s until the official repo exists, no cache yet). The O2
+    tests override this stub with their own entries."""
+    return _stub_fetch(monkeypatch, error="fetch failed: HTTP 404")
+
+
+async def _wait(predicate, message: str, timeout: float = 5.0) -> None:
+    """Poll until ``predicate()`` holds: the Install handler runs async
+    (the install in a worker thread, then the row re-render), so the
+    test yields control until the effect lands (the recipe index page's
+    pattern)."""
+    deadline = time.monotonic() + timeout
+    while not predicate():
+        if time.monotonic() >= deadline:
+            raise AssertionError(message)
+        await asyncio.sleep(0.01)
+
+
+def _marker_absent(user, marker: str) -> bool:
+    """True once no visible element carries ``marker`` (``user.find``
+    raises for an absent element)."""
+    try:
+        user.find(marker=marker)
+        return False
+    except AssertionError:
+        return True
+
+
+def _empty_recipe_dir(tmp_path, monkeypatch) -> Path:
+    """Point the recipe dir at an empty temp dir (the O2 install tests
+    write there; the repo's recipes are never touched)."""
+    recipe_dir = tmp_path / "recipes"
+    recipe_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(config, "RECIPE_DIR", recipe_dir)
+    monkeypatch.setattr(config, "RECIPE_EXTRA_DIR", None)
+    return recipe_dir
+
+
+def _fake_install(monkeypatch, ok: bool = True,
+                  error: str = None) -> list:
+    """A deterministic ``catalog.install``: the ok case writes the
+    recipe file to the overlay-aware save path (so the row re-render
+    sees it), the failure case writes nothing. Returns the list of
+    entries the gate was called with."""
+    calls: list = []
+
+    def fake(db, entry):
+        calls.append(entry)
+        if ok:
+            path = config.recipe_save_path_for(str(entry["service"]))
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("services: []\n", encoding="utf-8")
+        return ok, error
+
+    monkeypatch.setattr(catalog, "install", fake)
+    return calls
 
 
 # ---- decision 1: wizard gating ---------------------------------------------
@@ -593,6 +707,240 @@ async def test_check_all_restores_the_environment(user, onboarding, testdb,
 
     assert os.environ["BW_API_URL"] == "http://env:6100"
     assert os.environ["BW_API_HOST"] == "env-host"
+
+
+# ---- O2: catalog install + manual-mode hint (Tasks step) -------------------
+
+async def test_missing_recipe_with_catalog_entry_offers_install(
+        user, onboarding, testdb, tmp_path, monkeypatch):
+    """An auto-mode task whose recipe file is missing and whose service
+    the index lists offers the Install action; the click runs the full
+    catalog.install gate in a worker thread and the row re-renders once
+    the file exists (the D3 hard guarantee: the local row was there all
+    along)."""
+    _empty_recipe_dir(tmp_path, monkeypatch)
+    install_calls = _fake_install(monkeypatch)
+    fetch_calls = _stub_fetch(monkeypatch, entries=[_entry("onb-inst")])
+    task_id = testdb.create_task("onb-inst", "u1", enabled=True)
+
+    await _login(user, testdb)
+    await user.open("/onboarding")
+
+    (state,) = user.find(marker="onb-catalog-state").elements
+    assert state.text == f"Catalog: 1 recipes — updated {FETCHED_AT[:10]}"
+    assert fetch_calls == [catalog.DEFAULT_CATALOG_URL]
+    assert not _marker_absent(user, f"onb-install-{task_id}")
+    assert _marker_absent(user, f"onb-recipe-hint-{task_id}")
+
+    user.find(marker=f"onb-install-{task_id}").click()
+    path = config.recipe_save_path_for("onb-inst")
+    await _wait(lambda: path.exists(),
+                "install did not write the recipe file")
+    assert [e["service"] for e in install_calls] == ["onb-inst"]
+    # The row re-renders: no (missing) label, no Install button.
+    await _wait(lambda: _marker_absent(user, f"onb-install-{task_id}"),
+                "the row did not re-render after the install")
+    await user.should_not_see(content="recipe-pw__onb-inst.yaml (missing)")
+    assert user.notify.contains("Recipe installed from the catalog")
+
+
+async def test_missing_recipe_without_catalog_entry_shows_the_manual_hint(
+        user, onboarding, testdb, tmp_path, monkeypatch):
+    """A successful fetch whose index lists no entry for the service
+    (and no other entry at all) shows the manual-mode hint instead of
+    an Install offer."""
+    _empty_recipe_dir(tmp_path, monkeypatch)
+    _stub_fetch(monkeypatch, entries=())
+    task_id = testdb.create_task("onb-noent", "u1", enabled=True)
+
+    await _login(user, testdb)
+    await user.open("/onboarding")
+
+    assert _marker_absent(user, f"onb-install-{task_id}")
+    (hint,) = user.find(marker=f"onb-recipe-hint-{task_id}").elements
+    assert hint.text == ("no catalog recipe for onb-noent: create it as "
+                         "a manual task (Mode = manual, Start URL) or "
+                         "author a recipe")
+
+
+async def test_catalog_unavailable_shows_the_state_and_the_hint(
+        user, onboarding, testdb, tmp_path, monkeypatch, degraded_catalog):
+    """A fresh fetch failure (the autouse stub's 404) shows the
+    degraded state line and the unavailable-prefixed hint for a
+    missing-recipe task; the local row still renders."""
+    _empty_recipe_dir(tmp_path, monkeypatch)
+    task_id = testdb.create_task("onb-unavail", "u1", enabled=True)
+
+    await _login(user, testdb)
+    await user.open("/onboarding")
+
+    (state,) = user.find(marker="onb-catalog-state").elements
+    assert state.text == "Catalog unavailable (fetch failed: HTTP 404)"
+    assert degraded_catalog == [catalog.DEFAULT_CATALOG_URL]
+    assert _marker_absent(user, f"onb-install-{task_id}")
+    (hint,) = user.find(marker=f"onb-recipe-hint-{task_id}").elements
+    assert hint.text == ("catalog unavailable: create it as a manual task "
+                         "(Mode = manual, Start URL) or author a recipe")
+    (label,) = user.find(marker=f"onb-readiness-{task_id}").elements
+    assert label.text == "vault: not checked"
+
+
+async def test_catalog_fetch_failure_with_stale_cache_offers_install(
+        user, onboarding, testdb, tmp_path, monkeypatch):
+    """A failed fetch served from the stale cache (entries present)
+    keeps offering the Install of the cached entry, with the stale
+    note in the state line."""
+    _empty_recipe_dir(tmp_path, monkeypatch)
+    install_calls = _fake_install(monkeypatch)
+    _stub_fetch(monkeypatch, entries=[_entry("onb-stale")],
+                error="fetch failed: HTTP 500", stale=True)
+    task_id = testdb.create_task("onb-stale", "u1", enabled=True)
+
+    await _login(user, testdb)
+    await user.open("/onboarding")
+
+    (state,) = user.find(marker="onb-catalog-state").elements
+    assert state.text == \
+        "Catalog: 1 recipes (stale cache — fetch failed: HTTP 500)"
+    user.find(marker=f"onb-install-{task_id}").click()
+    await _wait(lambda: config.recipe_save_path_for("onb-stale").exists(),
+                "stale-cache install did not write the recipe file")
+    assert [e["service"] for e in install_calls] == ["onb-stale"]
+
+
+async def test_disabled_catalog_degrades_soft(
+        user, onboarding, testdb, tmp_path, monkeypatch, degraded_catalog):
+    """A disabled catalog renders no state line, no Install offer, and
+    no hint, and never fetches; the local row still renders (the D3
+    hard guarantee)."""
+    _empty_recipe_dir(tmp_path, monkeypatch)
+    testdb.set_setting("recipe_catalog_enabled", "0")
+    task_id = testdb.create_task("onb-dis", "u1", enabled=True)
+
+    await _login(user, testdb)
+    await user.open("/onboarding")
+
+    await user.should_not_see(marker="onb-catalog-state")
+    assert _marker_absent(user, f"onb-install-{task_id}")
+    assert _marker_absent(user, f"onb-recipe-hint-{task_id}")
+    assert degraded_catalog == []
+    (label,) = user.find(marker=f"onb-readiness-{task_id}").elements
+    assert label.text == "vault: not checked"
+
+
+async def test_catalog_install_failure_notifies_and_keeps_the_row(
+        user, onboarding, testdb, tmp_path, monkeypatch):
+    """A failed install gate (validation failure: nothing written)
+    notifies the first error line and the row still offers Install."""
+    _empty_recipe_dir(tmp_path, monkeypatch)
+    install_calls = _fake_install(
+        monkeypatch, ok=False,
+        error="validation failed: steps are missing\nsecond line")
+    _stub_fetch(monkeypatch, entries=[_entry("onb-fail")])
+    task_id = testdb.create_task("onb-fail", "u1", enabled=True)
+
+    await _login(user, testdb)
+    await user.open("/onboarding")
+
+    user.find(marker=f"onb-install-{task_id}").click()
+    await _wait(lambda: user.notify.contains(
+        "validation failed: steps are missing"),
+        "the install failure did not notify")
+    assert len(install_calls) == 1
+    assert not config.recipe_save_path_for("onb-fail").exists()
+    assert not _marker_absent(user, f"onb-install-{task_id}")
+
+
+async def test_manual_task_gets_no_recipe_affordances(
+        user, onboarding, testdb, tmp_path, monkeypatch):
+    """A manual-mode task runs without a recipe, so its row offers
+    neither the catalog Install nor the manual-mode hint (the same
+    auto-only rule as the missing-recipe warning in the New-task
+    form)."""
+    _empty_recipe_dir(tmp_path, monkeypatch)
+    _stub_fetch(monkeypatch, entries=[_entry("onb-man")])
+    task_id = testdb.create_task(
+        "onb-man", "u1", enabled=True, mode="manual",
+        start_url="http://127.0.0.1:9/portal")
+
+    await _login(user, testdb)
+    await user.open("/onboarding")
+
+    assert _marker_absent(user, f"onb-install-{task_id}")
+    assert _marker_absent(user, f"onb-recipe-hint-{task_id}")
+
+
+# ---- O9: New-task form parity (Mode + Start URL) ---------------------------
+
+async def test_new_task_form_mode_toggle_reveals_the_start_url(
+        user, onboarding, testdb):
+    """The New-task form defaults to auto mode with the Start URL
+    hidden; switching to manual reveals it (parity with the dashboard
+    dialog's update_manual_fields)."""
+    await _login(user, testdb)
+    await user.open("/onboarding")
+
+    (mode,) = user.find(marker="onb-task-mode").elements
+    assert mode.value == "auto"
+    await user.should_not_see(marker="onb-task-start-url")
+
+    mode.value = "manual"
+    await user.should_see(marker="onb-task-start-url")
+
+    mode.value = "auto"
+    await user.should_not_see(marker="onb-task-start-url")
+
+
+async def test_add_manual_task_persists_mode_and_start_url_without_warning(
+        user, onboarding, testdb, monkeypatch):
+    """A manual task persists mode + start_url, the inputs reset, and
+    the missing-recipe warning is auto-only (a manual task runs
+    without a recipe)."""
+    synced = []
+    monkeypatch.setattr(TaskScheduler, "sync_task",
+                        lambda self, task_id: synced.append(task_id))
+    await _login(user, testdb)
+    await user.open("/onboarding")
+
+    (service_input,) = user.find(marker="onb-task-service").elements
+    service_input.value = "onb-manual"
+    (user_input,) = user.find(marker="onb-task-user").elements
+    user_input.value = "u1"
+    (mode,) = user.find(marker="onb-task-mode").elements
+    mode.value = "manual"
+    (start,) = user.find(marker="onb-task-start-url").elements
+    start.value = "http://127.0.0.1:9999/portal"
+    user.find(marker="onb-add-task").click()
+
+    task = testdb.get_task_by_service_user("onb-manual", "u1")
+    assert task is not None
+    assert task["mode"] == "manual"
+    assert task["start_url"] == "http://127.0.0.1:9999/portal"
+    assert synced == [task["id"]]
+    assert user.notify.contains("Task onb-manual / u1 added")
+    assert not user.notify.contains("is missing")
+    (start_after,) = user.find(marker="onb-task-start-url").elements
+    assert start_after.value == ""
+
+
+async def test_add_auto_task_without_start_url_keeps_it_none(
+        user, onboarding, testdb, monkeypatch):
+    """The auto default persists start_url None (an empty Start URL in
+    auto mode is never stored)."""
+    monkeypatch.setattr(TaskScheduler, "sync_task", lambda self, task_id: None)
+    await _login(user, testdb)
+    await user.open("/onboarding")
+
+    (service_input,) = user.find(marker="onb-task-service").elements
+    service_input.value = "onb-auto"
+    (user_input,) = user.find(marker="onb-task-user").elements
+    user_input.value = "u1"
+    user.find(marker="onb-add-task").click()
+
+    task = testdb.get_task_by_service_user("onb-auto", "u1")
+    assert task is not None
+    assert task["mode"] == "auto"
+    assert task["start_url"] is None
 
 
 # ---- decision 2, step 3: finish ---------------------------------------------

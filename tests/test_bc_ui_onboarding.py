@@ -22,6 +22,14 @@ unreachable or disabled, and the auto-only rule for manual-mode tasks)
 and O9 (the New-task form's Mode + Start URL parity with the dashboard
 dialog: the Start URL shows only in manual mode, manual tasks persist
 their start URL and skip the missing-recipe warning).
+
+Re-plan C3 (O3): the First run step picks an enabled task (default: the
+first enabled) and runs it via the dashboard's enqueue path
+(``orchestrator.start_run``, stubbed at the class level like the
+dashboard tests); the run row is created by the runner itself, so the
+live-session link appears once the row exists (bounded poll, the
+fallback status when the bound is exhausted) and **Skip and run later**
+keeps the wizard completable without a run.
 """
 
 import asyncio
@@ -42,6 +50,7 @@ from nicegui import ui  # noqa: E402
 from billcollector import catalog  # noqa: E402
 from billcollector import config  # noqa: E402
 from billcollector.db import Database  # noqa: E402
+from billcollector.orchestrator import Orchestrator  # noqa: E402
 from billcollector.scheduler import TaskScheduler  # noqa: E402
 from billcollector.ui import auth  # noqa: E402
 from billcollector.ui import onboarding as onb  # noqa: E402
@@ -226,7 +235,8 @@ async def test_the_wizard_page_is_reachable_while_active(
 async def test_wizard_navigation_moves_between_steps(
         user, onboarding, testdb):
     """Continue/Back must move between the wizard's steps: the exit pass
-    found the steps had no navigation at all (M4 exit pass, 2026-10-21)."""
+    found the steps had no navigation at all (M4 exit pass, 2026-10-21);
+    O3 inserted the First run step between Tasks and Finish."""
     await _login(user, testdb)
     await user.open("/onboarding")
 
@@ -241,10 +251,17 @@ async def test_wizard_navigation_moves_between_steps(
 
     user.find(marker="onb-continue-vault").click()
     user.find(marker="onb-continue-tasks").click()
+    assert stepper.value == "First run"
+
+    user.find(marker="onb-back-first-run").click()
+    assert stepper.value == "Tasks"
+
+    user.find(marker="onb-continue-tasks").click()
+    user.find(marker="onb-skip-run").click()
     assert stepper.value == "Finish"
 
     user.find(marker="onb-back-finish").click()
-    assert stepper.value == "Tasks"
+    assert stepper.value == "First run"
 
 
 async def test_first_start_password_targets_the_wizard(
@@ -941,6 +958,135 @@ async def test_add_auto_task_without_start_url_keeps_it_none(
     assert task is not None
     assert task["mode"] == "auto"
     assert task["start_url"] is None
+
+
+# ---- O3: First run step -----------------------------------------------------
+
+
+def _to_first_run(user) -> None:
+    """Navigate from the default Vault step to the First run step."""
+    user.find(marker="onb-continue-vault").click()
+    user.find(marker="onb-continue-tasks").click()
+
+
+async def test_first_run_step_offers_the_enabled_tasks_with_the_first_as_default(
+        user, onboarding, testdb):
+    """The step lists exactly the enabled tasks and the picker defaults
+    to the first enabled one (O3)."""
+    testdb.create_task("onb-run-a", "u1", enabled=True)
+    testdb.create_task("onb-run-b", "u2", enabled=True)
+    testdb.create_task("onb-run-off", "u3", enabled=False)
+    await _login(user, testdb)
+    await user.open("/onboarding")
+    _to_first_run(user)
+
+    (select,) = user.find(marker="onb-run-task").elements
+    assert select.options == ["onb-run-a / u1", "onb-run-b / u2"]
+    assert select.value == "onb-run-a / u1"
+    assert _marker_absent(user, "onb-run-none")
+    assert not _marker_absent(user, "onb-run-expect")
+
+
+async def test_first_run_without_enabled_tasks_stays_completable(
+        user, onboarding, testdb):
+    """No enabled task: the step degrades soft (the hint, Run now
+    disabled) and Skip and run later still completes onboarding without
+    a run (the wizard's skippable contract, O3)."""
+    await _login(user, testdb)
+    await user.open("/onboarding")
+    _to_first_run(user)
+
+    assert not _marker_absent(user, "onb-run-none")
+    assert _marker_absent(user, "onb-run-task")
+    (btn,) = user.find(marker="onb-run-now").elements
+    assert btn.enabled is False
+
+    user.find(marker="onb-skip-run").click()
+    user.find(marker="onb-finish").click()
+    assert testdb.get_setting("onboarding_done") == "1"
+
+
+async def test_run_now_enqueues_and_links_the_session_page(
+        user, onboarding, testdb, monkeypatch):
+    """Run now uses the dashboard's enqueue path (``start_run``, D3.2,
+    stubbed at the class level like the dashboard tests); the fake
+    creates the Run row the runner would, and the live-session link
+    appears once the row exists (O3)."""
+    started, created = [], []
+
+    async def fake_start(self, task_id, *, date_from=None):
+        started.append(task_id)
+        created.append(testdb.create_run(task_id))
+        return True
+
+    monkeypatch.setattr(Orchestrator, "start_run", fake_start)
+    task_id = testdb.create_task("onb-run", "u1", enabled=True)
+    await _login(user, testdb)
+    await user.open("/onboarding")
+    _to_first_run(user)
+
+    user.find(marker="onb-run-now").click()
+    await _wait(lambda: not _marker_absent(user, "onb-run-link"),
+                "the session-page link did not appear")
+
+    assert started == [task_id]
+    assert user.notify.contains("Run enqueued")
+    (link,) = user.find(marker="onb-run-link").elements
+    assert link.props["href"] == f"/runs/{created[0]}"
+
+
+async def test_run_now_falls_back_when_the_run_row_never_appears(
+        user, onboarding, testdb, monkeypatch):
+    """A started run whose row never appears (the runner died before the
+    display claim) falls back to the dashboard pointer; the bounded poll
+    keeps the wizard from blocking (O3)."""
+    started = []
+
+    async def fake_start(self, task_id, *, date_from=None):
+        started.append(task_id)
+        return True
+
+    monkeypatch.setattr(Orchestrator, "start_run", fake_start)
+    monkeypatch.setattr(onb, "RUN_ROW_WAIT", 0.3)
+    monkeypatch.setattr(onb, "RUN_ROW_POLL", 0.05)
+    task_id = testdb.create_task("onb-run-late", "u1", enabled=True)
+    await _login(user, testdb)
+    await user.open("/onboarding")
+    _to_first_run(user)
+
+    user.find(marker="onb-run-now").click()
+    (status,) = user.find(marker="onb-run-status").elements
+    await _wait(lambda: "dashboard" in status.text,
+                "the fallback status did not appear")
+
+    assert started == [task_id]
+    assert user.notify.contains("Run enqueued")
+    assert _marker_absent(user, "onb-run-link")
+
+
+async def test_run_now_rejects_a_task_that_is_already_running(
+        user, onboarding, testdb, monkeypatch):
+    """``start_run`` returning falsy (the claim guard: the task is
+    already running/waiting) notifies and links nothing (O3)."""
+    started = []
+
+    async def fake_start(self, task_id, *, date_from=None):
+        started.append(task_id)
+        return None
+
+    monkeypatch.setattr(Orchestrator, "start_run", fake_start)
+    task_id = testdb.create_task("onb-run-busy", "u1", enabled=True)
+    await _login(user, testdb)
+    await user.open("/onboarding")
+    _to_first_run(user)
+
+    user.find(marker="onb-run-now").click()
+    await _wait(lambda: user.notify.contains(
+        "Not started: the task is already running or waiting"),
+        "the not-started warning did not appear")
+
+    assert started == [task_id]
+    assert _marker_absent(user, "onb-run-link")
 
 
 # ---- decision 2, step 3: finish ---------------------------------------------

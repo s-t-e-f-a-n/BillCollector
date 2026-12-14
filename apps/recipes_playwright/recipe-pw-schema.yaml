@@ -121,6 +121,22 @@ definitions:
               const: false
           not:
             required: [ steps ]
+      - if:
+          required: [ methods ]
+          properties:
+            methods:
+              contains:
+                type: object
+                properties:
+                  method:
+                    const: bind_invoice_keys
+                required: [ method ]
+        then:
+          properties:
+            graceful:
+              const: false
+          not:
+            required: [ steps ]
   nestedStep:
     type: object
     required: [ step ]
@@ -152,7 +168,7 @@ definitions:
                 required: [ method ]
                 properties:
                   method:
-                    enum: [ "click_until_absent", "download_all", "replacement_calendar", "bourse_direct" ]
+                    enum: [ "click_until_absent", "download_all", "replacement_calendar", "bourse_direct", "bind_invoice_keys" ]
 
   method:
     oneOf:
@@ -161,6 +177,7 @@ definitions:
       - $ref: "#/definitions/downloadAllMethod"
       - $ref: "#/definitions/replacementCalendarMethod"
       - $ref: "#/definitions/bourseDirectMethod"
+      - $ref: "#/definitions/bindInvoiceKeysMethod"
   collectionLocatorMethod:
     type: object
     required: [ method ]
@@ -250,6 +267,86 @@ definitions:
           properties:
             method:
               const: "press"
+  bindInvoiceKeysMethod:
+    type: object
+    required: [method, arguments]
+    additionalProperties: false
+    properties:
+      method:
+        const: bind_invoice_keys
+      arguments:
+        type: array
+        minItems: 1
+        maxItems: 1
+        items:
+          type: object
+          required: [locator, key_from]
+          additionalProperties: false
+          properties:
+            locator:
+              type: object
+              required: [selector]
+              additionalProperties: false
+              properties:
+                selector:
+                  type: string
+                  minLength: 1
+                  pattern: ".*\\S.*"
+            key_from:
+              oneOf:
+                - type: object
+                  required: [row_cell]
+                  additionalProperties: false
+                  properties:
+                    row_cell:
+                      type: integer
+                      minimum: 0
+                - type: object
+                  required: [cell_selector]
+                  additionalProperties: false
+                  properties:
+                    cell_selector:
+                      type: string
+                      minLength: 1
+                      pattern: ".*\\S.*"
+            key_format:
+              enum: [raw, month_year]
+            key_attribute:
+              type: string
+              minLength: 1
+              pattern: ".*\\S.*"
+            require_key:
+              type: boolean
+            require_unique:
+              type: boolean
+            rebind_on_change:
+              type: boolean
+            expand:
+              type: object
+              required: [selector, class_from, class_to]
+              additionalProperties: false
+              properties:
+                selector:
+                  type: string
+                  minLength: 1
+                  pattern: ".*\\S.*"
+                class_from:
+                  type: string
+                  minLength: 1
+                  pattern: ".*\\S.*"
+                class_to:
+                  type: string
+                  minLength: 1
+                  pattern: ".*\\S.*"
+            incomplete_if:
+              type: object
+              required: [selector]
+              additionalProperties: false
+              properties:
+                selector:
+                  type: string
+                  minLength: 1
+                  pattern: ".*\\S.*"
   bourseDirectMethod:
     type: object
     required: [method, arguments]

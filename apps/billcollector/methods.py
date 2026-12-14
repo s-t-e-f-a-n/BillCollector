@@ -13,11 +13,11 @@ from typing import Any, Literal, Union, get_args, get_origin, get_type_hints, is
 from playwright import sync_api
 from playwright.sync_api import Page
 
-from .collection import CollectionError
+from .collection import CollectionError, DEFAULT_BIND_KEY_ATTRIBUTE
 
 _RESERVED = frozenset({'login', 'wait_user', 'expect_download',
                        'click_until_absent', 'download_all', 'replacement_calendar',
-                       'bourse_direct'})
+                       'bourse_direct', 'bind_invoice_keys'})
 _UNTIL = (('role', 'get_by_role'), ('test_id', 'get_by_test_id'),
           ('placeholder', 'get_by_placeholder'), ('label', 'get_by_label'),
           ('text', 'get_by_text'), ('selector', 'locator'))
@@ -147,6 +147,113 @@ def locator_arguments(until):
     raise ValueError('until requires a recognized locator key')
 
 
+def _bind_text(value, field):
+    """One non-empty string field of the bind_invoice_keys option object."""
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f'bind_invoice_keys {field} must be a non-empty string')
+
+
+def _validate_bind_invoice_keys(arguments):
+    """The bind_invoice_keys argument contract (C3a): exactly one option
+    object with every parameter typed; the diagnostics carry the
+    structured location, never the option values."""
+    if not isinstance(arguments, list) or len(arguments) != 1 \
+            or not isinstance(arguments[0], dict):
+        raise ValueError('bind_invoice_keys requires exactly one argument object')
+    options = arguments[0]
+    if options.keys() - {'locator', 'key_from', 'key_format', 'key_attribute',
+                         'require_key', 'require_unique', 'rebind_on_change',
+                         'expand', 'incomplete_if'}:
+        raise ValueError('bind_invoice_keys argument has an unknown key')
+    locator = options.get('locator')
+    if not isinstance(locator, dict) or locator.keys() - {'selector'}:
+        raise ValueError('bind_invoice_keys locator must be a selector object')
+    _bind_text(locator.get('selector'), 'locator.selector')
+    key_from = options.get('key_from')
+    if not isinstance(key_from, dict) \
+            or sum(key in key_from for key in ('row_cell', 'cell_selector')) != 1:
+        raise ValueError('bind_invoice_keys key_from requires exactly one of '
+                         'row_cell or cell_selector')
+    if 'row_cell' in key_from:
+        index = key_from['row_cell']
+        if not isinstance(index, int) or isinstance(index, bool) or index < 0:
+            raise ValueError('bind_invoice_keys row_cell must be a non-negative integer')
+    else:
+        _bind_text(key_from.get('cell_selector'), 'key_from.cell_selector')
+    if 'key_format' in options and options['key_format'] not in ('raw', 'month_year'):
+        raise ValueError('bind_invoice_keys key_format must be raw or month_year')
+    if 'key_attribute' in options:
+        _bind_text(options['key_attribute'], 'key_attribute')
+    for flag in ('require_key', 'require_unique', 'rebind_on_change'):
+        if flag in options and not isinstance(options[flag], bool):
+            raise ValueError(f'bind_invoice_keys {flag} must be a boolean')
+    if 'expand' in options:
+        expand = options['expand']
+        if not isinstance(expand, dict) \
+                or expand.keys() - {'selector', 'class_from', 'class_to'}:
+            raise ValueError('bind_invoice_keys expand must be a class replacement object')
+        for field in ('selector', 'class_from', 'class_to'):
+            _bind_text(expand.get(field), f'expand.{field}')
+    if 'incomplete_if' in options:
+        guard = options['incomplete_if']
+        if not isinstance(guard, dict) or guard.keys() - {'selector'}:
+            raise ValueError('bind_invoice_keys incomplete_if must be a selector object')
+        _bind_text(guard.get('selector'), 'incomplete_if.selector')
+
+
+def _bind_key_attribute(entry):
+    """The effective key_attribute of a bind entry (the C3a default when
+    omitted); the entry's options were already validated by the visit pass."""
+    arguments = entry.get('arguments')
+    options = arguments[0] if isinstance(arguments, list) and arguments \
+        and isinstance(arguments[0], dict) else {}
+    return options.get('key_attribute') or DEFAULT_BIND_KEY_ATTRIBUTE
+
+
+def _following_download_all(steps, key_attribute):
+    """Whether a later step carries a download_all on the same key_attribute."""
+    for step in steps:
+        if not isinstance(step, dict):
+            continue
+        for entry in step.get('methods') or []:
+            if not isinstance(entry, dict) or entry.get('method') != 'download_all':
+                continue
+            arguments = entry.get('arguments')
+            if not isinstance(arguments, list):
+                continue
+            for arg in arguments:
+                if isinstance(arg, dict) and arg.get('key_attribute') == key_attribute:
+                    return True
+    return False
+
+
+def _check_dangling_binds(recipe):
+    """The cross-step bind rule (C3a): every top-level bind_invoice_keys
+    step must be followed by a download_all step in the same service
+    carrying the same effective key_attribute - a bind with nothing to
+    consume its keys is dangling and meaningless."""
+    for service in recipe.get('services', []):
+        if not isinstance(service, dict):
+            continue
+        steps = service.get('steps')
+        if not isinstance(steps, list):
+            continue
+        for index, step in enumerate(steps):
+            if not isinstance(step, dict):
+                continue
+            for entry in step.get('methods') or []:
+                if not isinstance(entry, dict) \
+                        or entry.get('method') != 'bind_invoice_keys':
+                    continue
+                if not _following_download_all(
+                        steps[index + 1:], _bind_key_attribute(entry)):
+                    raise ValueError(
+                        f"service {service.get('serviceName')}, "
+                        f"step {step.get('step')}, method bind_invoice_keys: "
+                        "no following download_all with the same "
+                        "key_attribute (dangling bind)")
+
+
 def validate_method_recipe(recipe):
     """Shared UI/run-start gate; diagnostics never contain argument values."""
     from .bourse_direct_boundary import prepare
@@ -200,6 +307,8 @@ def validate_method_recipe(recipe):
                     from .calendar import validate_options
                     options = arguments[0] if len(arguments) == 1 else None
                     validate_options(options)
+                if name == 'bind_invoice_keys':
+                    _validate_bind_invoice_keys(arguments)
                 if name in _RESERVED:
                     continue
                 following, failures = set(), []
@@ -234,3 +343,4 @@ def validate_method_recipe(recipe):
     for service in recipe.get('services', []):
         for step in service.get('steps', []):
             visit(step, service['serviceName'])
+    _check_dangling_binds(recipe)

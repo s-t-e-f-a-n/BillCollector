@@ -176,20 +176,46 @@ def validate_safety_method_surface(recipe):
                         f'{location}: press key outside the allowed set')
 
 
+def _refuse_control_word(service_name, step_number, name, key, value):
+    """Raise the structured control-word refusal (service, step, method,
+    argument key, the matched word - never the full argument value)."""
+    for word in sorted(CONTROL_WORD_BLOCKLIST):
+        if re.search(rf'\b{re.escape(word)}\b', value, re.IGNORECASE):
+            raise ValueError(
+                f'service {service_name}, step {step_number}, '
+                f'method {name}, argument {key}: control word '
+                f"'{word}' in the locator target")
+
+
 def validate_control_words(recipe):
     """The control-word blocklist (R1): the targeting argument values of
     the locator methods must not name a dangerous control. Matching is
     case-insensitive whole-word; the diagnostic names the argument key
-    and the matched word, never the full argument value. Out of scope:
-    fill/press values, step descriptions, wait_user prompts, the login
-    success locator, the wait_user until locator (observation, not a
-    click target)."""
+    and the matched word, never the full argument value. The
+    bind_invoice_keys locator.selector is a targeting string nested in
+    the argument object (the C3a security posture: the closed-surface
+    guarantee scans all targeting selectors). Out of scope: fill/press
+    values, step descriptions, wait_user prompts, the login success
+    locator, the wait_user until locator (observation, not a click
+    target)."""
     for service_name, step_number, entry in _method_entries(recipe):
         name = entry.get('method')
-        if name not in LOCATOR_METHODS:
-            continue
         arguments = entry.get('arguments')
         if not isinstance(arguments, list):
+            continue
+        if name == 'bind_invoice_keys':
+            for arg in arguments:
+                if not isinstance(arg, dict):
+                    continue
+                locator = arg.get('locator')
+                if not isinstance(locator, dict):
+                    continue
+                selector = locator.get('selector')
+                if isinstance(selector, str):
+                    _refuse_control_word(service_name, step_number, name,
+                                         'locator.selector', selector)
+            continue
+        if name not in LOCATOR_METHODS:
             continue
         for arg in arguments:
             if not isinstance(arg, dict):
@@ -197,13 +223,7 @@ def validate_control_words(recipe):
             for key, value in arg.items():
                 if key not in LOCATOR_TARGET_KEYS or not isinstance(value, str):
                     continue
-                for word in sorted(CONTROL_WORD_BLOCKLIST):
-                    if re.search(rf'\b{re.escape(word)}\b', value,
-                                 re.IGNORECASE):
-                        raise ValueError(
-                            f'service {service_name}, step {step_number}, '
-                            f'method {name}, argument {key}: control word '
-                            f"'{word}' in the locator target")
+                _refuse_control_word(service_name, step_number, name, key, value)
 
 
 def check_document_extension(filename):

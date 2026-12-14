@@ -103,6 +103,7 @@ MAX_STEP_ATTEMPTS = 3
 # operator-driven resume starts a new, explicit invocation after inspection.
 _COLLECTION_METHODS = frozenset({
     "click_until_absent", "download_all", "replacement_calendar", "bourse_direct",
+    "bind_invoice_keys",
 })
 
 # Manual pause request (UI Pause button): the SIGUSR1 handler sets this
@@ -1583,7 +1584,7 @@ def transform_step_to_json(step):
         if method_name in [
             "click", "fill", "expect_download", "goto", "close",
             "content_frame", "first", "click_until_absent", "download_all",
-            "replacement_calendar", "bourse_direct",
+            "replacement_calendar", "bourse_direct", "bind_invoice_keys",
         ]:
             transformed_step["actions"] = transformed_step.get("actions", [])
             transformed_step["actions"].append({
@@ -1675,7 +1676,8 @@ def _process_step(bcs, step, collection_actions=None):
                     methods, method_index, method_name
                 )
                 processed_args = [process_argument(arg, bcs) for arg in arguments]
-                if previous_result is bcs.page and method_name != 'bourse_direct':
+                if previous_result is bcs.page and method_name not in (
+                        'bourse_direct', 'bind_invoice_keys'):
                     raise ValueError(
                         f"{method_name} requires a locator prefix"
                     )
@@ -1829,6 +1831,11 @@ def _collection_actions(ctx, step=None):
             completed_by_month=calendar_progress.setdefault(id(step), {}),
         )
 
+    def bind_invoice_keys(_root, options):
+        # Standalone step (no locator prefix): _root is the page itself and
+        # unused; the shared action resolves its own locator on ctx.page.
+        return collection.bind_invoice_keys(ctx.page, options)
+
     def bourse_direct(_root, options):
         from .bourse_direct_boundary import collect
 
@@ -1837,6 +1844,7 @@ def _collection_actions(ctx, step=None):
         return collect(ctx, getattr(ctx, 'bourse_direct_candidate', None), options, save_download)
 
     return {
+        "bind_invoice_keys": bind_invoice_keys,
         "bourse_direct": bourse_direct,
         "click_until_absent": paginate,
         "download_all": download,

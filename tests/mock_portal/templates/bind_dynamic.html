@@ -1,0 +1,38 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Factures - Mock Portal bindportal</title>
+</head>
+<body>
+<main>
+  <h1>Factures</h1>
+  <!-- Dynamic listing: the 2026-07 row is injected by client-side JS one
+       second after load (rebind_on_change case). The 1000ms delay keeps the
+       initial bind (which runs right after load) deterministic: it sees only
+       the static row. -->
+  <table id="invoice-table" border="1" cellpadding="6">
+    <tr>
+      <th>Document</th>
+      <th>Référence</th>
+      <th>Action</th>
+    </tr>
+    <tr>
+      <td>Facture juin</td>
+      <td>2026-06</td>
+      <td><a class="svg-link" href="/bindportal/download/2026-06">Télécharger</a></td>
+    </tr>
+  </table>
+  <script>
+    setTimeout(function () {
+      var row = document.createElement("tr");
+      row.innerHTML =
+        "<td>Facture juillet</td>" +
+        "<td>2026-07</td>" +
+        '<td><a class="svg-link" href="/bindportal/download/2026-07">Télécharger</a></td>';
+      document.querySelector("#invoice-table").appendChild(row);
+    }, 1000);
+  </script>
+</main>
+</body>
+</html>

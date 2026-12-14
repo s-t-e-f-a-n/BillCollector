@@ -1,0 +1,44 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Factures - Mock Portal bindportal</title>
+  <style>
+    .accordion.closed .listblock { display: none; }
+    .visually-hidden { display: none; }
+  </style>
+</head>
+<body>
+<main>
+  <h1>Factures</h1>
+  <!-- List shape (freebox/fulli): li items with a direct span.col child
+       holding the French month-year label (row_cell: 1), a cell_selector
+       period element (the first item splits it into two direct text nodes,
+       exercising the text-node join), an accordion that must be expanded
+       before the listing is visible, and one .visually-hidden item (the
+       incomplete_if target). -->
+  <div class="listblock accordion closed">
+    <ul class="listblock">
+      <li class="invoice-item">
+        <span class="col">Facture</span>
+        <span class="col">février 2026</span>
+        <span class="InvoiceInfo-list-item-period">février<i></i> 2026</span>
+        <a class="btn_download" href="/bindportal/download/2026-02">Télécharger</a>
+      </li>
+      <li class="invoice-item">
+        <span class="col">Facture</span>
+        <span class="col">juillet 2026</span>
+        <span class="InvoiceInfo-list-item-period">juillet 2026</span>
+        <a class="btn_download" href="/bindportal/download/2026-07">Télécharger</a>
+      </li>
+      <li class="invoice-item visually-hidden">
+        <span class="col">Facture</span>
+        <span class="col">août 2026</span>
+        <span class="InvoiceInfo-list-item-period">août 2026</span>
+        <a class="btn_download" href="/bindportal/download/2026-08">Télécharger</a>
+      </li>
+    </ul>
+  </div>
+</main>
+</body>
+</html>

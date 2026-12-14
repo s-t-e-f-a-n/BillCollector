@@ -1,0 +1,27 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Factures - Mock Portal bindportal</title>
+</head>
+<body>
+<main>
+  <h1>Factures</h1>
+  <!-- Untrusted-key bound shape: the single row's reference is 201
+       characters (one over the MAX_BIND_KEY_LENGTH bound of 200); the
+       fixed-core JS derives it, the Python-side validation refuses it. -->
+  <table id="invoice-table" border="1" cellpadding="6">
+    <tr>
+      <th>Document</th>
+      <th>Référence</th>
+      <th>Action</th>
+    </tr>
+    <tr>
+      <td>Facture</td>
+      <td>2026-06-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA</td>
+      <td><a class="svg-link" href="#">Télécharger</a></td>
+    </tr>
+  </table>
+</main>
+</body>
+</html>

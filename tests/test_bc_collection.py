@@ -1,6 +1,7 @@
 """Offline contract tests for bounded Playwright collection actions."""
 
 import copy
+import json
 import os
 import sys
 import tempfile
@@ -19,8 +20,10 @@ _REQUESTED_BROWSER_PATH = os.environ.get("PLAYWRIGHT_BROWSERS_PATH")
 
 from billcollector.collection import (  # noqa: E402
     CollectionError,
+    bind_invoice_keys,
     click_until_absent,
     download_all,
+    validate_collection_chain,
 )
 from billcollector import collection as collection_module  # noqa: E402
 from billcollector import recipes, runner  # noqa: E402
@@ -540,6 +543,205 @@ class DownloadAllTests(unittest.TestCase):
             )
 
 
+class _BindLocator:
+    def __init__(self, entries, evaluate_all_error=None):
+        self.entries = list(entries)
+        self.evaluate_all_error = evaluate_all_error
+        self.calls = []
+
+    def evaluate_all(self, script, args):
+        self.calls.append((script, args))
+        if self.evaluate_all_error is not None:
+            raise self.evaluate_all_error
+        return self.entries
+
+
+class _BindPage:
+    def __init__(self, entries, *, evaluate_error=None, evaluate_all_error=None,
+                 evaluate_result=True):
+        self.locator_selector = None
+        self.bind_locator = _BindLocator(
+            entries, evaluate_all_error=evaluate_all_error)
+        self.evaluate_calls = []
+        self.evaluate_error = evaluate_error
+        self.evaluate_result = evaluate_result
+
+    def locator(self, selector):
+        self.locator_selector = selector
+        return self.bind_locator
+
+    def evaluate(self, script, args):
+        self.evaluate_calls.append((script, args))
+        if self.evaluate_error is not None:
+            raise self.evaluate_error
+        return self.evaluate_result
+
+
+class BindInvoiceKeysTests(unittest.TestCase):
+    def _bind_options(self, **overrides):
+        options = {
+            "locator": {"selector": ".invoice"},
+            "key_from": {"row_cell": 1},
+        }
+        options.update(overrides)
+        return options
+
+    def test_binds_one_key_per_control_with_the_fixed_core_constant(self):
+        page = _BindPage(["one", "two"])
+
+        bound = bind_invoice_keys(page, self._bind_options())
+
+        self.assertEqual(bound, ["one", "two"])
+        self.assertEqual(page.locator_selector, ".invoice")
+        # The fixed-core initial-bind JS is what reaches the page; the YAML
+        # values ride as a structured argument, never interpolated.
+        script, args = page.bind_locator.calls[0]
+        self.assertIs(script, collection_module._BIND_INVOICE_KEYS)
+        self.assertEqual(args, {
+            "key_from": {"row_cell": 1},
+            "key_format": "raw",
+            "key_attribute": "data-bc-invoice-key",
+            "expand": None,
+            "incomplete_if": None,
+        })
+
+    def test_rebind_is_not_installed_by_default(self):
+        page = _BindPage(["one"])
+
+        bind_invoice_keys(page, self._bind_options())
+
+        self.assertEqual(page.evaluate_calls, [])
+
+    def test_unknown_option_is_refused(self):
+        with self.assertRaisesRegex(CollectionError, "unknown action options"):
+            bind_invoice_keys(object(), self._bind_options(bogus=1))
+
+    def test_bad_locator_shape_is_refused(self):
+        for locator in (None, "a string", {}, {"selector": "   "},
+                        {"selector": ".x", "other": 1}):
+            with self.assertRaisesRegex(CollectionError, "locator"):
+                bind_invoice_keys(object(), self._bind_options(locator=locator))
+
+    def test_key_from_shapes_are_refused(self):
+        for key_from in (
+            None, "a string", {},
+            {"row_cell": 1, "cell_selector": ".x"},
+            {"row_cell": True},
+            {"row_cell": "1"},
+            {"row_cell": -1},
+            {"cell_selector": "   "},
+        ):
+            with self.assertRaisesRegex(CollectionError, "key_from"):
+                bind_invoice_keys(object(), self._bind_options(key_from=key_from))
+
+    def test_scalar_option_shapes_are_refused(self):
+        for options, message in (
+            (self._bind_options(key_format="bogus"), "key_format"),
+            (self._bind_options(key_attribute="   "), "key_attribute"),
+            (self._bind_options(require_key="true"), "require_key"),
+            (self._bind_options(require_unique=1), "require_unique"),
+            (self._bind_options(rebind_on_change="true"), "rebind_on_change"),
+        ):
+            with self.assertRaisesRegex(CollectionError, message):
+                bind_invoice_keys(object(), options)
+
+    def test_expand_shapes_are_refused(self):
+        for expand, message in (
+            ("bogus", "expand must be a class replacement object"),
+            ({"selector": ".a"}, "expand.class_from"),
+            ({"selector": ".a", "class_from": "x", "class_to": "   "},
+             "expand.class_to"),
+        ):
+            with self.assertRaisesRegex(CollectionError, message):
+                bind_invoice_keys(object(), self._bind_options(expand=expand))
+
+    def test_incomplete_if_shapes_are_refused(self):
+        for incomplete_if, message in (
+            ("bogus", "incomplete_if must be a selector object"),
+            ({"selector": "   "}, "incomplete_if.selector"),
+            ({"selector": ".x", "other": 1}, "incomplete_if must be a selector object"),
+        ):
+            with self.assertRaisesRegex(CollectionError, message):
+                bind_invoice_keys(object(),
+                                  self._bind_options(incomplete_if=incomplete_if))
+
+    def test_untrusted_key_bounds_are_enforced(self):
+        page = _BindPage(["x" * 201])
+        with self.assertRaisesRegex(
+                CollectionError, "201 characters; the bound is 200"):
+            bind_invoice_keys(page, self._bind_options())
+
+        page = _BindPage(["   "])
+        with self.assertRaisesRegex(CollectionError, "has no derivable key"):
+            bind_invoice_keys(page, self._bind_options())
+
+        page = _BindPage([123])
+        with self.assertRaisesRegex(CollectionError, "not a string"):
+            bind_invoice_keys(page, self._bind_options())
+
+    def test_require_key_fails_on_null_and_keeps_unbound_when_false(self):
+        page = _BindPage([None])
+        with self.assertRaisesRegex(CollectionError, "has no derivable key"):
+            bind_invoice_keys(page, self._bind_options())
+
+        page = _BindPage(["one", None, "two"])
+        bound = bind_invoice_keys(page, self._bind_options(require_key=False))
+        self.assertEqual(bound, ["one", "two"])
+
+    def test_require_unique_fails_on_a_duplicate(self):
+        page = _BindPage(["one", "one"])
+        with self.assertRaisesRegex(CollectionError, "duplicate key"):
+            bind_invoice_keys(page, self._bind_options())
+
+        page = _BindPage(["one", "one"])
+        bound = bind_invoice_keys(page, self._bind_options(require_unique=False))
+        self.assertEqual(bound, ["one", "one"])
+
+    def test_run_interrupt_survives_the_bind(self):
+        page = _BindPage(["one"], evaluate_all_error=RunInterrupted("stop"))
+        with self.assertRaisesRegex(RunInterrupted, "stop"):
+            bind_invoice_keys(page, self._bind_options())
+
+    def test_bind_failure_is_wrapped_as_a_collection_error(self):
+        page = _BindPage(["one"], evaluate_all_error=RuntimeError("boom"))
+        with self.assertRaisesRegex(CollectionError, "could not bind the controls"):
+            bind_invoice_keys(page, self._bind_options())
+
+    def test_standalone_bind_is_the_only_accepted_shape(self):
+        bind = {"method": "bind_invoice_keys", "arguments": [{
+            "locator": {"selector": ".i"}, "key_from": {"row_cell": 0},
+        }]}
+        validate_collection_chain([bind])
+
+        with self.assertRaisesRegex(CollectionError, "one standalone method"):
+            validate_collection_chain([
+                {"method": "locator", "arguments": [{"selector": ".i"}]},
+                bind,
+            ])
+
+    def test_rebind_on_change_installs_the_fixed_core_observer(self):
+        page = _BindPage(["one"])
+
+        bound = bind_invoice_keys(page, self._bind_options(rebind_on_change=True))
+
+        self.assertEqual(bound, ["one"])
+        self.assertEqual(len(page.evaluate_calls), 1)
+        script, args = page.evaluate_calls[0]
+        self.assertIs(script, collection_module._BIND_INVOICE_KEYS_REBIND)
+        self.assertEqual(args, {
+            "selector": ".invoice",
+            "key_from": {"row_cell": 1},
+            "key_format": "raw",
+            "key_attribute": "data-bc-invoice-key",
+        })
+
+    def test_rebind_observer_install_failure_is_a_collection_error(self):
+        page = _BindPage(["one"], evaluate_error=RuntimeError("boom"))
+        with self.assertRaisesRegex(
+                CollectionError, "could not install the rebind observer"):
+            bind_invoice_keys(page, self._bind_options(rebind_on_change=True))
+
+
 class RecipeAndRunnerContractTests(unittest.TestCase):
     def test_schema_accepts_bounded_actions_and_rejects_unsafe_options(self):
         text = """
@@ -967,6 +1169,115 @@ services:
             runner._process_step(
                 bcs, step, collection_actions={"download_all": mock.Mock()}
             )
+
+    def test_runner_dispatches_a_standalone_bind_on_the_page(self):
+        # bind_invoice_keys is standalone (no locator prefix): the dispatch
+        # passes the page through and the adapter resolves its own locator.
+        class Page:
+            def evaluate(self, script):
+                return True if "MutationObserver" in script else []
+
+        action = mock.Mock(return_value=["2026-06"])
+        bcs = SimpleNamespace(page=Page(), service="sample")
+        options = {
+            "locator": {"selector": "a.btn"},
+            "key_from": {"row_cell": 1},
+            "key_format": "month_year",
+        }
+        step = {"step": 1, "methods": [
+            {"method": "bind_invoice_keys", "arguments": [options]},
+        ]}
+
+        state = runner._process_step(
+            bcs, step, collection_actions={"bind_invoice_keys": action}
+        )
+
+        self.assertFalse(state.error_status)
+        action.assert_called_once_with(bcs.page, options)
+        self.assertIn("bind_invoice_keys", state.locator_action)
+
+    def test_runner_refuses_a_graceful_bind_step(self):
+        class Page:
+            def evaluate(self, script):
+                return True if "MutationObserver" in script else []
+
+        action = mock.Mock()
+        bcs = SimpleNamespace(page=Page(), service="sample")
+        step = {"step": 1, "graceful": True, "methods": [
+            {"method": "bind_invoice_keys", "arguments": [
+                {"locator": {"selector": "a.btn"},
+                 "key_from": {"row_cell": 1}},
+            ]},
+        ]}
+
+        with self.assertRaisesRegex(
+            runner.StepAbortError,
+            "bounded collection actions cannot be graceful",
+        ):
+            runner._process_step(
+                bcs, step, collection_actions={"bind_invoice_keys": action}
+            )
+        action.assert_not_called()
+
+    def test_transform_categorizes_a_bind_step_as_an_action(self):
+        step = {"step": 1, "methods": [
+            {"method": "bind_invoice_keys", "arguments": [
+                {"locator": {"selector": "a.btn"},
+                 "key_from": {"row_cell": 1}},
+            ]},
+        ]}
+
+        transformed = json.loads(runner.transform_step_to_json(step))
+
+        self.assertEqual(transformed["locators"], [])
+        self.assertEqual(transformed["actions"], [{
+            "action": "bind_invoice_keys",
+            "arguments": {
+                "locator": {"selector": "a.btn"},
+                "key_from": {"row_cell": 1},
+            },
+        }])
+
+    def test_daemon_adapter_routes_a_bind_to_the_shared_action(self):
+        ctx = SimpleNamespace(page=object(), context=object())
+        options = {
+            "locator": {"selector": "a.btn"},
+            "key_from": {"cell_selector": ".period"},
+        }
+        with mock.patch.object(
+            runner.collection, "bind_invoice_keys",
+            return_value=["INV-2026-06"],
+        ) as bind:
+            actions = runner._collection_actions(ctx)
+            self.assertIn("bind_invoice_keys", actions)
+            result = actions["bind_invoice_keys"](object(), options)
+        self.assertEqual(result, ["INV-2026-06"])
+        bind.assert_called_once_with(ctx.page, options)
+
+    def test_legacy_batch_dispatch_fails_loud_on_a_bind_step(self):
+        # C3 is daemon-only: the batch runner's dispatch set does not know
+        # bind_invoice_keys, so a recipe carrying it falls to the standard
+        # handler, which raises AttributeError on the page object - a loud
+        # step failure, never a silent misbehavior (R2 plan failure mode).
+        class Page:
+            def evaluate(self, script):
+                return True if "MutationObserver" in script else []
+
+        bcs = SimpleNamespace(page=Page(), service="sample")
+        step = {"step": 1, "methods": [
+            {"method": "bind_invoice_keys", "arguments": [
+                {"locator": {"selector": "a.btn"},
+                 "key_from": {"row_cell": 1}},
+            ]},
+        ]}
+
+        with self.assertRaisesRegex(
+            batch_runner.StepAbortError, "bind_invoice_keys"
+        ):
+            batch_runner.process_step(bcs, step, collection_actions={
+                "click_until_absent": mock.Mock(),
+                "download_all": mock.Mock(),
+            })
 
 
 @unittest.skipUnless(

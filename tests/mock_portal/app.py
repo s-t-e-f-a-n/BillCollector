@@ -15,6 +15,7 @@ import base64
 import hashlib
 import hmac
 import random
+import re
 import struct
 import time
 from pathlib import Path
@@ -123,6 +124,43 @@ def create_app():
     @app.get("/health")
     async def health():
         return JSONResponse({"ok": True})
+
+    # --- Bind fixture (C3b3c/C3b3d) ------------------------------------------
+    # Public listing + per-key download routes for the bind_invoice_keys
+    # browser tests: no session check, no login step. Registered before the
+    # generic /{site}/... routes so they win the first-match routing.
+
+    @app.get("/bindportal/table", response_class=HTMLResponse)
+    async def bind_table(request: Request):
+        return templates.TemplateResponse(request, "bind_table.html", {})
+
+    @app.get("/bindportal/list", response_class=HTMLResponse)
+    async def bind_list(request: Request):
+        return templates.TemplateResponse(request, "bind_list.html", {})
+
+    @app.get("/bindportal/dynamic", response_class=HTMLResponse)
+    async def bind_dynamic(request: Request):
+        return templates.TemplateResponse(request, "bind_dynamic.html", {})
+
+    @app.get("/bindportal/duplicate", response_class=HTMLResponse)
+    async def bind_duplicate(request: Request):
+        return templates.TemplateResponse(request, "bind_duplicate.html", {})
+
+    @app.get("/bindportal/longkey", response_class=HTMLResponse)
+    async def bind_longkey(request: Request):
+        return templates.TemplateResponse(request, "bind_longkey.html", {})
+
+    @app.get("/bindportal/download/{key}")
+    async def bind_download(key: str):
+        if not re.fullmatch(r"\d{4}-\d{2}", key):
+            return not_found()
+        filename = f"invoice_bindportal_{key}.pdf"
+        pdf = make_pdf(f"bindportal {key}")
+        return Response(
+            content=pdf,
+            media_type="application/pdf",
+            headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+        )
 
     # --- Admin (changed-website repair drill) -----------------------------
 

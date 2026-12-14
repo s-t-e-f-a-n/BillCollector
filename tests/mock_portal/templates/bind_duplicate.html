@@ -1,0 +1,31 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Factures - Mock Portal bindportal</title>
+</head>
+<body>
+<main>
+  <h1>Factures</h1>
+  <!-- Duplicate-key shape (require_unique case): two rows with the same
+       reference; both controls derive the key "2026-06". -->
+  <table id="invoice-table" border="1" cellpadding="6">
+    <tr>
+      <th>Document</th>
+      <th>Référence</th>
+      <th>Action</th>
+    </tr>
+    <tr>
+      <td>Facture juin (1/2)</td>
+      <td>2026-06</td>
+      <td><a class="svg-link" href="/bindportal/download/2026-06">Télécharger</a></td>
+    </tr>
+    <tr>
+      <td>Facture juin (2/2)</td>
+      <td>2026-06</td>
+      <td><a class="svg-link" href="/bindportal/download/2026-06">Télécharger</a></td>
+    </tr>
+  </table>
+</main>
+</body>
+</html>

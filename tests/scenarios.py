@@ -124,6 +124,18 @@ SITES = {
             },
         },
     },
+    # C3b3c fixture for the bind_invoice_keys browser tests: the listing and
+    # download routes are public (no session check, no login step). Deliberately
+    # absent from SERVICE_TO_SITE/CREDENTIALS/EXPECTATIONS - the regression
+    # scope is unchanged.
+    "bindportal": {
+        "reject_login": False,
+        "empty_docs": False,
+        "download_500": False,
+        "hide_bonus": False,
+        "next_after_otp": "dashboard",
+        "users": _full_users("user1"),
+    },
     # Layer B (executed by the daemon runner, not by the Layer A harness)
     "waituser": {
         "reject_login": False,

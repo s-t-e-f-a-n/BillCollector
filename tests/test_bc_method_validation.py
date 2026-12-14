@@ -3,6 +3,7 @@
 import pytest
 import yaml
 
+from billcollector.methods import validate_method_recipe
 from billcollector.recipes import validate_recipe
 
 
@@ -11,6 +12,31 @@ def document(methods, **step_options):
         {'step': 1, 'methods': [{'method': 'goto',
                                   'arguments': [{'url': 'https://synthetic.example'}]}]},
         {'step': 17, 'methods': methods, **step_options}]}]}
+
+
+def bind_options(**overrides):
+    """A minimal bind_invoice_keys option object (the C3a parameter table)."""
+    options = {'locator': {'selector': 'a.invoice'}, 'key_from': {'row_cell': 1}}
+    options.update(overrides)
+    return options
+
+
+def bind_document(arguments, download_key_attribute=None):
+    """A goto, a single-method bind step, and (when asked) the following
+    locator + download_all collection step on the given key attribute."""
+    steps = [
+        {'step': 1, 'methods': [{'method': 'goto',
+                                  'arguments': [{'url': 'https://synthetic.example'}]}]},
+        {'step': 17, 'methods': [{'method': 'bind_invoice_keys',
+                                  'arguments': arguments}]},
+    ]
+    if download_key_attribute is not None:
+        steps.append({'step': 18, 'methods': [
+            {'method': 'locator', 'arguments': [{'selector': 'a.invoice'}]},
+            {'method': 'download_all', 'arguments': [{
+                'key_attribute': download_key_attribute, 'max_items': 2,
+                'timeout_ms': 5000, 'event_window_ms': 20}]}]})
+    return {'services': [{'serviceName': 'synthetic', 'steps': steps}]}
 
 
 def test_unknown_method_is_rejected_with_location_without_argument_values():
@@ -369,3 +395,129 @@ def test_public_notice_semantic_validation_is_kept_with_c3():
     ok, error, _ = validate_recipe(yaml.safe_dump(recipe))
     assert not ok
     assert 'notice identity contract' in error
+
+
+def test_bind_invoice_keys_passes_the_full_gate_with_a_following_download_all():
+    # The C3b1 scratch positive now clears the full gate: schema, method
+    # contract (incl. the dangling-bind rule), safety, goto-first.
+    for bind_attr, download_attr in (
+            (None, 'data-bc-invoice-key'),
+            ('data-bc-invoice-key', 'data-bc-invoice-key'),
+            ('data-bc-key', 'data-bc-key')):
+        options = bind_options()
+        if bind_attr:
+            options['key_attribute'] = bind_attr
+        ok, error, data = validate_recipe(yaml.safe_dump(
+            bind_document([options], download_key_attribute=download_attr)))
+        assert ok, f"{bind_attr}/{download_attr}: {error}"
+        assert data is not None
+
+
+def test_bind_invoice_keys_full_options_pass_the_method_gate():
+    options = bind_options(
+        key_format='month_year', key_attribute='data-bc-invoice-key',
+        require_key=True, require_unique=False, rebind_on_change=True,
+        expand={'selector': '.accordion', 'class_from': 'closed',
+                'class_to': 'open'},
+        incomplete_if={'selector': '.visually-hidden'})
+    validate_method_recipe(bind_document(
+        [options], download_key_attribute='data-bc-invoice-key'))
+
+
+@pytest.mark.parametrize('arguments', [
+    [],
+    [42],
+    [bind_options(), bind_options()],
+    [bind_options(**{'locator': 'a.invoice'})],
+    [bind_options(**{'locator': {}})],
+    [bind_options(**{'locator': {'selector': '   '}})],
+    [bind_options(**{'locator': {'selector': 'a.invoice', 'extra': 1}})],
+    [bind_options(**{'key_from': {}})],
+    [bind_options(**{'key_from': {'row_cell': 1, 'cell_selector': '.cell'}})],
+    [bind_options(**{'key_from': {'row_cell': True}})],
+    [bind_options(**{'key_from': {'row_cell': -1}})],
+    [bind_options(**{'key_from': {'row_cell': 1.5}})],
+    [bind_options(**{'key_from': {'cell_selector': ' '}})],
+    [bind_options(**{'key_format': 'quarter'})],
+    [bind_options(**{'key_attribute': '  '})],
+    [bind_options(**{'require_key': 'yes'})],
+    [bind_options(**{'require_unique': 0})],
+    [bind_options(**{'rebind_on_change': 'no'})],
+    [bind_options(**{'expand': {'selector': '.accordion'}})],
+    [bind_options(**{'expand': {'selector': '.accordion', 'class_from': 'closed',
+                                'class_to': 'open', 'extra': 1}})],
+    [bind_options(**{'expand': {'selector': '.accordion', 'class_from': 'closed',
+                                'class_to': ' '}})],
+    [bind_options(**{'incomplete_if': {}})],
+    [bind_options(**{'incomplete_if': {'selector': '.hidden', 'extra': 1}})],
+    [bind_options(**{'unknown_parameter': 1})],
+])
+def test_bind_invoice_keys_argument_matrix_is_rejected(arguments):
+    try:
+        validate_method_recipe(bind_document(arguments))
+    except ValueError as error:
+        text = str(error)
+        assert 'bind_invoice_keys' in text
+        assert 'synthetic' in text
+        assert '17' in text
+    else:
+        raise AssertionError(f'{arguments} was not rejected')
+
+
+def test_bind_invoice_keys_diagnostics_do_not_contain_option_values():
+    arguments = [{'locator': {'selector': 'synthetic-secret'},
+                  'key_from': {'cell_selector': 'synthetic-secret'},
+                  'unknown_parameter': 'synthetic-secret'}]
+    try:
+        validate_method_recipe(bind_document(arguments))
+    except ValueError as error:
+        assert 'synthetic-secret' not in str(error)
+    else:
+        raise AssertionError('an unknown bind parameter was not rejected')
+
+
+def test_bind_without_a_following_download_all_is_rejected_as_dangling():
+    ok, error, data = validate_recipe(yaml.safe_dump(
+        bind_document([bind_options()])))
+    assert not ok
+    assert data is None
+    assert 'dangling bind' in error
+    assert 'bind_invoice_keys' in error
+    assert '17' in error
+    assert 'synthetic' in error
+
+
+def test_dangling_bind_resolves_the_default_key_attribute():
+    # The bind omits key_attribute (effective: the default) while the
+    # following download_all carries a different one: no match.
+    ok, error, _ = validate_recipe(yaml.safe_dump(
+        bind_document([bind_options()], download_key_attribute='href')))
+    assert not ok
+    assert 'dangling bind' in error
+
+
+def test_dangling_bind_resolves_the_explicit_key_attribute():
+    ok, error, _ = validate_recipe(yaml.safe_dump(
+        bind_document([bind_options(key_attribute='href')],
+                      download_key_attribute='data-bc-invoice-key')))
+    assert not ok
+    assert 'dangling bind' in error
+
+
+def test_download_all_before_the_bind_does_not_resolve_the_dangling_bind():
+    steps = [
+        {'step': 1, 'methods': [{'method': 'goto',
+                                  'arguments': [{'url': 'https://synthetic.example'}]}]},
+        {'step': 2, 'methods': [
+            {'method': 'locator', 'arguments': [{'selector': 'a.invoice'}]},
+            {'method': 'download_all', 'arguments': [{
+                'key_attribute': 'data-bc-invoice-key', 'max_items': 2,
+                'timeout_ms': 5000, 'event_window_ms': 20}]}]},
+        {'step': 3, 'methods': [{'method': 'bind_invoice_keys',
+                                  'arguments': [bind_options()]}]},
+    ]
+    ok, error, _ = validate_recipe(yaml.safe_dump(
+        {'services': [{'serviceName': 'synthetic', 'steps': steps}]}))
+    assert not ok
+    assert 'dangling bind' in error
+    assert 'step 3' in error

@@ -132,6 +132,73 @@ def test_selector_containing_a_blocklist_word_is_rejected():
     assert 'a[data-action="pay"]' not in error  # the value stays out
 
 
+def _bind_document(options, download_key_attribute='data-bc-invoice-key'):
+    """A bind step followed by the matching download_all collection step
+    (so the method contract's dangling-bind rule cannot shadow the safety
+    contract layer under test)."""
+    steps = [
+        {'step': 1, 'methods': [{'method': 'goto',
+                                  'arguments': [{'url': 'https://synthetic.example'}]}]},
+        {'step': 17, 'methods': [{'method': 'bind_invoice_keys',
+                                  'arguments': [options]}]},
+        {'step': 18, 'methods': [
+            {'method': 'locator', 'arguments': [{'selector': 'a.invoice'}]},
+            {'method': 'download_all', 'arguments': [{
+                'key_attribute': download_key_attribute, 'max_items': 2,
+                'timeout_ms': 5000, 'event_window_ms': 20}]}]},
+    ]
+    return {'services': [{'serviceName': 'synthetic', 'steps': steps}]}
+
+
+def test_bind_invoice_keys_passes_the_method_surface_gate():
+    # The bind is reserved (methods._RESERVED): the closed surface passes
+    # it through to its own contract - no change to this gate.
+    recipe = document([{'method': 'bind_invoice_keys',
+                        'arguments': [{'locator': {'selector': 'a.invoice'},
+                                       'key_from': {'row_cell': 1}}]}])
+    recipe_safety.validate_safety_method_surface(recipe)
+    assert 'bind_invoice_keys' in recipe_safety.recipe_method_names(recipe)
+
+
+def test_bind_locator_selector_with_a_blocklist_word_is_rejected():
+    # The C3a security posture: the bind's locator.selector is a targeting
+    # string nested in the argument object and is scanned like any other
+    # locator target.
+    recipe = _bind_document({'locator': {'selector': 'a[title="Zahlen jetzt"]'},
+                             'key_from': {'row_cell': 1}})
+    ok, error, data = validate_recipe(yaml.safe_dump(recipe))
+    assert not ok
+    assert data is None
+    assert error.startswith(recipes.SAFETY_CONTRACT_ERROR)
+    assert 'bind_invoice_keys' in error
+    assert 'locator.selector' in error
+    assert "'zahlen'" in error
+    assert 'Zahlen jetzt' not in error  # the argument value stays out
+
+
+def test_bind_locator_selector_is_scanned_directly_by_the_control_word_gate():
+    recipe = _bind_document({'locator': {'selector': 'a.pay-now'},
+                             'key_from': {'row_cell': 1}})
+    try:
+        recipe_safety.validate_control_words(recipe)
+    except ValueError as error:
+        text = str(error)
+        assert 'bind_invoice_keys' in text
+        assert 'locator.selector' in text
+        assert "'pay'" in text
+        assert 'a.pay-now' not in text  # the argument value stays out
+    else:
+        raise AssertionError('a bind locator with a control word was not refused')
+
+
+def test_bind_locator_selector_without_a_blocklist_word_passes():
+    recipe = _bind_document({'locator': {'selector': 'a[title="Télécharger"]'},
+                             'key_from': {'cell_selector': '.period'},
+                             'key_format': 'month_year'})
+    recipe_safety.validate_control_words(recipe)
+    recipe_safety.validate_safety_method_surface(recipe)
+
+
 def test_fill_value_with_a_blocklist_word_is_not_rejected():
     # Scope check: fill/press values are data, not click targets.
     recipe = document([

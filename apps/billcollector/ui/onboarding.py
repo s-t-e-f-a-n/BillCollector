@@ -19,7 +19,20 @@ steps that remain after the password was set on ``/login``:
   ``ok`` / ``missing`` / ``multiple`` / ``locked`` / ``unreachable`` with
   actionable text - match state only, never credential values), and a
   **New task** form (recipe file + profile dir derived as in the INI
-  import).
+  import, plus the dashboard dialog's **Mode** (``auto``/``manual``) and
+  **Start URL** fields - O9 parity: the Start URL shows only in manual
+  mode, and the missing-recipe warning is auto-only, because a manual
+  task runs without a recipe).
+  The recipe catalog index is fetched once per page load (a bounded
+  10 s fetch in a worker thread): an auto-mode task whose recipe file is
+  missing offers a catalog **Install** (the full ``catalog.install``
+  gate, writing to the overlay-aware path) when the index lists its
+  service, else a manual-mode hint ("no catalog recipe for <service> -
+  create it as a manual task (Mode = manual, Start URL) or author a
+  recipe") - O2. Manual-mode tasks get neither (their recipe is not
+  required, the same auto-only rule as the missing-recipe warning). A
+  disabled or unreachable catalog degrades soft: the local rows always
+  render (the D3 hard guarantee).
 - **Finish** - a summary and **Finish onboarding** (writes
   ``onboarding_done=1`` and navigates to the dashboard).
 
@@ -29,12 +42,13 @@ serve startup auto-completes it for upgraded installs, so the page is
 normally only seen on a fresh first start.
 """
 
+import asyncio
 import os
 
 from fastapi import Request
 from nicegui import ui
 
-from .. import config
+from .. import catalog, config
 from ..db import Database
 from ..scheduler import TaskScheduler
 from ..vault import (
@@ -55,7 +69,7 @@ def register_onboarding(db: Database, scheduler: TaskScheduler) -> None:
     """Register the onboarding wizard (``/onboarding``)."""
 
     @ui.page("/onboarding", title="Onboarding")
-    def onboarding_page(request: Request) -> None:
+    async def onboarding_page(request: Request) -> None:
         redirect = require_auth(request)
         if redirect is not None:
             return redirect
@@ -75,6 +89,21 @@ def register_onboarding(db: Database, scheduler: TaskScheduler) -> None:
         ).classes("text-slate-400")
 
         effective_url, effective_host = config.vault_settings(db)
+
+        # The recipe catalog index (O2): fetched once per page load in a
+        # worker thread (the bounded 10 s fetch must not block the event
+        # loop), so the Tasks step can offer a catalog Install for a
+        # task whose recipe file is missing. A disabled catalog (url
+        # None) or a failed fetch degrades soft: the local task rows
+        # always render (the D3 hard guarantee).
+        url = catalog.catalog_url(db)
+        entries: list[dict] = []
+        cat_error: str | None = None
+        fetched_at: str | None = None
+        if url is not None:
+            entries, cat_error, fetched_at, _stale = await asyncio.to_thread(
+                catalog.fetch_index_full, url)
+        by_key = {str(e["service"]): e for e in entries}
 
         stepper = ui.stepper() \
             .classes("w-full").props("padding='8px' header-nav")
@@ -184,6 +213,20 @@ def register_onboarding(db: Database, scheduler: TaskScheduler) -> None:
                     "manually, then enable the tasks the daemon should "
                     "run on schedule."
                 ).classes("text-slate-400")
+                if url is not None:
+                    if cat_error is None:
+                        state_text = (
+                            f"Catalog: {len(entries)} recipes — "
+                            f"updated {fetched_at[:10]}")
+                    elif entries:
+                        state_text = (
+                            f"Catalog: {len(entries)} recipes "
+                            f"(stale cache — {cat_error})")
+                    else:
+                        state_text = f"Catalog unavailable ({cat_error})"
+                    ui.label(state_text).classes(
+                        "text-slate-400 text-sm") \
+                        .mark("onb-catalog-state")
                 tasks_box = ui.column().classes("w-full gap-1")
                 # Vault-item readiness per task (O1): set by "Check vault
                 # items" (one status check + one item search per task).
@@ -230,11 +273,90 @@ def register_onboarding(db: Database, scheduler: TaskScheduler) -> None:
                                     .classes("w-32 text-slate-400")
                                 recipe = config.recipe_path_for(
                                     task["service"])
-                                ui.label(
-                                    recipe.name
-                                    + ("" if recipe.exists()
-                                       else " (missing)")
-                                ).classes("w-64 text-slate-400")
+                                with ui.column().classes("w-64 gap-0"):
+                                    ui.label(
+                                        recipe.name
+                                        + ("" if recipe.exists()
+                                           else " (missing)")
+                                    ).classes("text-slate-400")
+                                    # Manual-mode tasks run without a
+                                    # recipe (the session is the
+                                    # authoring path), so the O2
+                                    # install/hint is auto-only (the same
+                                    # rule as the missing-recipe warning
+                                    # in on_add_task).
+                                    if not recipe.exists() \
+                                            and (task["mode"]
+                                                 or "auto") != "manual":
+                                        entry = by_key.get(
+                                            task["service"].lower()
+                                            .replace(" ", "_"))
+                                        if entry is not None:
+                                            # O2: the catalog lists this
+                                            # service - offer the full
+                                            # install gate in a worker
+                                            # thread; the rows re-render
+                                            # once the file exists.
+                                            async def on_install(
+                                                    _e=None,
+                                                    entry=entry) -> None:
+                                                ok, error = \
+                                                    await asyncio.to_thread(
+                                                        catalog.install,
+                                                        db, entry)
+                                                if ok:
+                                                    render_tasks()
+                                                    ui.notify(
+                                                        "Recipe installed "
+                                                        "from the catalog"
+                                                        + (f" ({error})"
+                                                           if error
+                                                           else ""),
+                                                        type="warning"
+                                                        if error
+                                                        else "positive")
+                                                else:
+                                                    ui.notify(
+                                                        (error
+                                                         or "install "
+                                                         "failed").split(
+                                                            "\n")[0],
+                                                        type="negative")
+                                            install_btn = ui.button(
+                                                "Install",
+                                                icon="download") \
+                                                .props("flat dense") \
+                                                .classes("text-xs") \
+                                                .mark(
+                                                    f"onb-install-"
+                                                    f"{task['id']}")
+                                            install_btn.on("click",
+                                                           on_install)
+                                        elif url is not None:
+                                            # O2: the index lists no
+                                            # entry (a successful fetch),
+                                            # or the fetch itself failed -
+                                            # the manual-mode hint is the
+                                            # actionable fallback (the D3
+                                            # hard guarantee: the local
+                                            # rows always render).
+                                            hint_prefix = (
+                                                f"no catalog recipe for "
+                                                f"{task['service']}: "
+                                                if cat_error is None
+                                                else
+                                                "catalog unavailable: ")
+                                            ui.label(
+                                                hint_prefix
+                                                + "create it as a manual "
+                                                "task (Mode = manual, "
+                                                "Start URL) or author a "
+                                                "recipe"
+                                            ).classes(
+                                                "text-xs text-slate-400"
+                                            ).mark(
+                                                f"onb-recipe-hint-"
+                                                f"{task['id']}")
                                 check = readiness.get(task["id"])
                                 if check is None:
                                     text, css = ("vault: not checked",
@@ -360,15 +482,38 @@ def register_onboarding(db: Database, scheduler: TaskScheduler) -> None:
                         cron_input = ui.input(label="Cron",
                                               value=DEFAULT_CRON) \
                             .classes("w-40").mark("onb-task-cron")
+                        # O9: parity with the dashboard dialog's Mode +
+                        # Start URL fields (the recipe label parity is
+                        # covered by the per-task recipe cell above).
+                        mode_select = ui.select(
+                            ["auto", "manual"], value="auto",
+                            label="Mode") \
+                            .classes("w-24").mark("onb-task-mode")
+                        start_url_input = ui.input(
+                            label="Start URL (optional)") \
+                            .classes("w-48") \
+                            .mark("onb-task-start-url")
                         enabled_switch = ui.switch("Enabled") \
                             .mark("onb-task-enabled")
                         add_btn = ui.button("Add task", icon="add") \
                             .mark("onb-add-task")
 
+                def update_manual_fields(_e=None) -> None:
+                    """The Start URL only applies to manual mode (parity
+                    with the dashboard dialog's update_manual_fields)."""
+                    start_url_input.set_visibility(
+                        (mode_select.value or "auto") == "manual")
+
+                mode_select.on_value_change(update_manual_fields)
+                update_manual_fields()
+
                 def on_add_task(_e=None) -> None:
                     service = str(service_input.value or "").strip()
                     user_ = str(user_input.value or "").strip()
                     cron = str(cron_input.value or "").strip() or DEFAULT_CRON
+                    mode = (mode_select.value or "auto").strip()
+                    start_url = (start_url_input.value or "").strip() \
+                        or None
                     if not service:
                         ui.notify("Service is required", type="negative")
                         return
@@ -387,15 +532,20 @@ def register_onboarding(db: Database, scheduler: TaskScheduler) -> None:
                         service, user_,
                         enabled=bool(enabled_switch.value), cron=cron,
                         profile_dir=str(
-                            config.profile_dir_for(service, user_)))
+                            config.profile_dir_for(service, user_)),
+                        mode=mode, start_url=start_url)
                     scheduler.sync_task(new_id)
                     service_input.value = ""
                     user_input.value = ""
+                    start_url_input.value = ""
                     render_tasks()
                     ui.notify(f"Task {service} / {user_ or '—'} added",
                               type="positive")
                     recipe = config.recipe_path_for(service)
-                    if not recipe.exists():
+                    # Manual tasks run without a recipe (the session is
+                    # the authoring path), so the missing-recipe warning
+                    # is auto-only (parity with the dashboard dialog).
+                    if mode != "manual" and not recipe.exists():
                         ui.notify(
                             f"Recipe file {recipe.name} is missing: the "
                             "run will fail until a recipe exists",

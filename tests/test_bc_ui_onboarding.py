@@ -448,6 +448,153 @@ async def test_task_switches_are_independent(user, onboarding, testdb, monkeypat
     assert result.stdout.strip() == "[0, 1]"
 
 
+# ---- O1: vault-item readiness (Tasks step "Check vault items") --------------
+
+async def test_check_all_without_a_vault_url_is_soft(user, onboarding,
+                                                     testdb, monkeypatch):
+    """No effective vault URL: the check reports without touching the
+    vault and the rows stay unchecked (the wizard stays completable)."""
+    monkeypatch.delenv("BW_API_URL", raising=False)
+    monkeypatch.delenv("BW_API_HOST", raising=False)
+    status_calls = []
+    monkeypatch.setattr(
+        onb, "bitwarden_api_check_status",
+        lambda url: status_calls.append(url) or (True, "unlocked"))
+    task_id = testdb.create_task("onb-nv", "u1", enabled=True)
+    await _login(user, testdb)
+    await user.open("/onboarding")
+
+    user.find(marker="onb-check-all").click()
+
+    assert status_calls == []
+    assert user.notify.contains("No vault API URL configured")
+    (label,) = user.find(marker=f"onb-readiness-{task_id}").elements
+    assert label.text == "vault: not checked"
+
+
+async def test_check_all_marks_every_task_locked(user, onboarding, testdb,
+                                                 monkeypatch):
+    """A locked vault marks every row locked (one status check, no item
+    searches) with the actionable unlock hint."""
+    monkeypatch.setenv("BW_API_URL", VAULT_URL)
+    monkeypatch.delenv("BW_API_HOST", raising=False)
+    monkeypatch.setattr(onb, "bitwarden_api_check_status",
+                        lambda url: (True, "locked"))
+    item_calls = []
+    monkeypatch.setattr(onb, "vault_item_check",
+                        lambda *a, **k: item_calls.append(a) or None)
+    first = testdb.create_task("onb-ld-a", "u1", enabled=True)
+    second = testdb.create_task("onb-ld-b", "u2", enabled=True)
+    await _login(user, testdb)
+    await user.open("/onboarding")
+
+    user.find(marker="onb-check-all").click()
+
+    assert item_calls == []
+    for task_id in (first, second):
+        (label,) = user.find(marker=f"onb-readiness-{task_id}").elements
+        assert "vault locked" in label.text
+    assert user.notify.contains("Vault locked")
+
+
+async def test_check_all_shows_the_per_task_states(user, onboarding, testdb,
+                                                   monkeypatch):
+    """Unlocked: one status check for all tasks, then one item check per
+    task carrying the pre-checked status; the rows render the actionable
+    text per state."""
+    monkeypatch.setenv("BW_API_URL", VAULT_URL)
+    monkeypatch.delenv("BW_API_HOST", raising=False)
+    status_calls = []
+    monkeypatch.setattr(
+        onb, "bitwarden_api_check_status",
+        lambda url: status_calls.append(url) or (True, "unlocked"))
+    item_calls = []
+
+    def fake_check(api_url, service, user, status=None):
+        item_calls.append((service, status))
+        if service == "onb-ck-ok":
+            return {"state": "ok", "match_count": 1}
+        if service == "onb-ck-missing":
+            return {"state": "missing", "match_count": 0}
+        return {"state": "multiple", "match_count": 2}
+
+    monkeypatch.setattr(onb, "vault_item_check", fake_check)
+    ok_id = testdb.create_task("onb-ck-ok", "u1", enabled=True)
+    missing_id = testdb.create_task("onb-ck-missing", "u2", enabled=True)
+    multi_id = testdb.create_task("onb-ck-multi", "u3", enabled=True)
+    await _login(user, testdb)
+    await user.open("/onboarding")
+
+    user.find(marker="onb-check-all").click()
+
+    assert status_calls == [VAULT_URL]
+    assert item_calls == [("onb-ck-ok", (True, "unlocked")),
+                          ("onb-ck-missing", (True, "unlocked")),
+                          ("onb-ck-multi", (True, "unlocked"))]
+    (ok_label,) = user.find(marker=f"onb-readiness-{ok_id}").elements
+    assert ok_label.text == "vault item OK"
+    (missing_label,) = user.find(marker=f"onb-readiness-{missing_id}").elements
+    assert missing_label.text == ("no vault item: create one named "
+                                  "exactly 'onb-ck-missing u2'")
+    (multi_label,) = user.find(marker=f"onb-readiness-{multi_id}").elements
+    assert multi_label.text == ("2 vault items match 'onb-ck-multi u3': "
+                                "rename so exactly one exists")
+    assert user.notify.contains("Vault check: 1 missing, 1 multiple, 1 ok")
+
+
+async def test_check_all_unreachable_keeps_the_wizard_completable(
+        user, onboarding, testdb, monkeypatch):
+    """A failed status check marks every row unreachable and the wizard
+    still completes (the skip-a-step contract)."""
+    monkeypatch.setenv("BW_API_URL", VAULT_URL)
+    monkeypatch.delenv("BW_API_HOST", raising=False)
+
+    def boom(url):
+        raise VaultAPIError("connection failed")
+
+    monkeypatch.setattr(onb, "bitwarden_api_check_status", boom)
+    item_calls = []
+    monkeypatch.setattr(onb, "vault_item_check",
+                        lambda *a, **k: item_calls.append(a) or None)
+    task_id = testdb.create_task("onb-un", "u1", enabled=True)
+    await _login(user, testdb)
+    await user.open("/onboarding")
+
+    user.find(marker="onb-check-all").click()
+
+    assert item_calls == []
+    (label,) = user.find(marker=f"onb-readiness-{task_id}").elements
+    assert "vault unreachable" in label.text
+    assert user.notify.contains("Vault unreachable")
+
+    user.find(marker="onb-continue-tasks").click()
+    user.find(marker="onb-finish").click()
+    assert testdb.get_setting("onboarding_done") == "1"
+
+
+async def test_check_all_restores_the_environment(user, onboarding, testdb,
+                                                  monkeypatch):
+    """The saved (url, host) pair is exported for the check only; the
+    previous process values come back afterwards."""
+    monkeypatch.setenv("BW_API_URL", "http://env:6100")
+    monkeypatch.setenv("BW_API_HOST", "env-host")
+    testdb.set_setting("vault_api_url", VAULT_URL)
+    testdb.set_setting("vault_api_host", "saved-host")
+    monkeypatch.setattr(onb, "bitwarden_api_check_status",
+                        lambda url: (True, "unlocked"))
+    monkeypatch.setattr(
+        onb, "vault_item_check",
+        lambda *a, **k: {"state": "ok", "match_count": 1})
+    testdb.create_task("onb-env", "u1", enabled=True)
+    await _login(user, testdb)
+    await user.open("/onboarding")
+
+    user.find(marker="onb-check-all").click()
+
+    assert os.environ["BW_API_URL"] == "http://env:6100"
+    assert os.environ["BW_API_HOST"] == "env-host"
+
+
 # ---- decision 2, step 3: finish ---------------------------------------------
 
 async def test_finish_writes_the_completed_flag(user, onboarding, testdb):

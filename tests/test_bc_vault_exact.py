@@ -113,3 +113,103 @@ def test_daemon_preflight_fetches_credentials_through_real_transport(monkeypatch
                       "password": "synthetic-password", "otp": None,
                       "url": "https://portal.invalid"}
     assert received == [(path, f"127.0.0.1:{server.server_port}") for path in routes]
+
+
+# ---- vault_item_check (O1: match-state preflight) ---------------------------
+
+def test_item_check_ok_when_exactly_one_item_matches():
+    with mock.patch.object(vault, "bitwarden_api_check_status",
+                           return_value=(True, "unlocked")), \
+            mock.patch.object(vault, "get_json",
+                              return_value=response({"data": [
+                                  {"id": "id", "name": "CC Genevois"}]})):
+        result = vault.vault_item_check(
+            "http://127.0.0.1:8087", "CC", "Genevois")
+    assert result == {"state": "ok", "match_count": 1}
+
+
+def test_item_check_missing_when_no_item_has_the_exact_name():
+    with mock.patch.object(vault, "bitwarden_api_check_status",
+                           return_value=(True, "unlocked")), \
+            mock.patch.object(vault, "get_json",
+                              return_value=response({"data": [
+                                  {"id": "id", "name": "cc genevois"}]})):
+        result = vault.vault_item_check(
+            "http://127.0.0.1:8087", "CC", "Genevois")
+    assert result == {"state": "missing", "match_count": 0}
+
+
+def test_item_check_multiple_reports_the_match_count():
+    with mock.patch.object(vault, "bitwarden_api_check_status",
+                           return_value=(True, "unlocked")), \
+            mock.patch.object(vault, "get_json",
+                              return_value=response({"data": [
+                                  {"id": "a", "name": "CC Genevois"},
+                                  {"id": "b", "name": "CC Genevois"}]})):
+        result = vault.vault_item_check(
+            "http://127.0.0.1:8087", "CC", "Genevois")
+    assert result == {"state": "multiple", "match_count": 2}
+
+
+def test_item_check_reports_locked_and_unreachable_states():
+    with mock.patch.object(vault, "bitwarden_api_check_status",
+                           return_value=(True, "locked")) as status, \
+            mock.patch.object(vault, "get_json") as get:
+        result = vault.vault_item_check(
+            "http://127.0.0.1:8087", "CC", "Genevois")
+    assert result == {"state": "locked", "match_count": None}
+    status.assert_called_once_with("http://127.0.0.1:8087")
+    get.assert_not_called()
+
+    with mock.patch.object(vault, "bitwarden_api_check_status",
+                           side_effect=vault.VaultAPIError("no route")):
+        result = vault.vault_item_check(
+            "http://127.0.0.1:8087", "CC", "Genevois")
+    assert result == {"state": "unreachable", "match_count": None}
+
+    with mock.patch.object(vault, "bitwarden_api_check_status",
+                           return_value=(False, None)):
+        result = vault.vault_item_check(
+            "http://127.0.0.1:8087", "CC", "Genevois")
+    assert result == {"state": "unreachable", "match_count": None}
+
+
+def test_item_check_uses_a_prechecked_status_without_rechecking():
+    """The wizard's "Check all" checks the vault once for all tasks: a
+    prior status result skips the per-call status request."""
+    with mock.patch.object(vault, "bitwarden_api_check_status") as status, \
+            mock.patch.object(vault, "get_json",
+                              return_value=response({"data": [
+                                  {"id": "id", "name": "CC Genevois"}]})):
+        result = vault.vault_item_check(
+            "http://127.0.0.1:8087", "CC", "Genevois",
+            status=(True, "unlocked"))
+    assert result == {"state": "ok", "match_count": 1}
+    status.assert_not_called()
+
+
+def test_item_check_treats_a_protocol_failure_as_unreachable():
+    with mock.patch.object(vault, "bitwarden_api_check_status",
+                           return_value=(True, "unlocked")), \
+            mock.patch.object(vault, "get_json", return_value="not json"):
+        result = vault.vault_item_check(
+            "http://127.0.0.1:8087", "CC", "Genevois")
+    assert result == {"state": "unreachable", "match_count": None}
+
+
+def test_item_check_never_returns_credential_values():
+    """The check is a match-state probe: the login fields present in the
+    search response must not reach the result."""
+    item = {"id": "id", "name": "CC Genevois",
+            "login": {"username": "synthetic-user",
+                      "password": "synthetic-password",
+                      "uris": [{"uri": "https://portal.invalid"}]}}
+    with mock.patch.object(vault, "bitwarden_api_check_status",
+                           return_value=(True, "unlocked")), \
+            mock.patch.object(vault, "get_json",
+                              return_value=response({"data": [item]})):
+        result = vault.vault_item_check(
+            "http://127.0.0.1:8087", "CC", "Genevois")
+    assert result == {"state": "ok", "match_count": 1}
+    assert "synthetic" not in str(result)
+    assert "portal.invalid" not in str(result)

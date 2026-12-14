@@ -13,7 +13,11 @@ steps that remain after the password was set on ``/login``:
 - **Tasks** - the imported task list with per-task enable toggles (each
   change goes through ``db.update_task`` + ``scheduler.sync_task``), an
   **Import from INI** button (re-runs ``import_ini`` with ``force=True``:
-  only (service, user) pairs missing from the table are added), and a
+  only (service, user) pairs missing from the table are added), a
+  **Check vault items** action (one vault status check + one item search
+  per task, via ``vault_item_check``; each row shows its readiness state
+  ``ok`` / ``missing`` / ``multiple`` / ``locked`` / ``unreachable`` with
+  actionable text - match state only, never credential values), and a
   **New task** form (recipe file + profile dir derived as in the INI
   import).
 - **Finish** - a summary and **Finish onboarding** (writes
@@ -38,6 +42,7 @@ from ..vault import (
     VAULT_RETRY_BACKOFF,
     VaultAPIError,
     bitwarden_api_check_status,
+    vault_item_check,
 )
 from vault_transport import VaultTransportError, pinned_api_url
 
@@ -180,6 +185,31 @@ def register_onboarding(db: Database, scheduler: TaskScheduler) -> None:
                     "run on schedule."
                 ).classes("text-slate-400")
                 tasks_box = ui.column().classes("w-full gap-1")
+                # Vault-item readiness per task (O1): set by "Check vault
+                # items" (one status check + one item search per task).
+                # The states carry the match state only, never credential
+                # values (the vault_item_check contract).
+                readiness = {}
+
+                def readiness_text(task, check):
+                    """Actionable label text + color class for one state."""
+                    item_name = (
+                        f"{task['service']} {task['user'] or ''}".strip())
+                    state = check["state"]
+                    if state == "ok":
+                        return "vault item OK", "text-green-400"
+                    if state == "missing":
+                        return (f"no vault item: create one named exactly "
+                                f"'{item_name}'", "text-amber-300")
+                    if state == "multiple":
+                        return (f"{check['match_count']} vault items match "
+                                f"'{item_name}': rename so exactly one "
+                                "exists", "text-amber-300")
+                    if state == "locked":
+                        return ("vault locked: unlock it in Vaultwarden",
+                                "text-amber-300")
+                    return ("vault unreachable: fix the URL in the Vault "
+                            "step", "text-red-400")
 
                 def render_tasks() -> None:
                     tasks_box.clear()
@@ -205,6 +235,15 @@ def register_onboarding(db: Database, scheduler: TaskScheduler) -> None:
                                     + ("" if recipe.exists()
                                        else " (missing)")
                                 ).classes("w-64 text-slate-400")
+                                check = readiness.get(task["id"])
+                                if check is None:
+                                    text, css = ("vault: not checked",
+                                                 "text-slate-400")
+                                else:
+                                    text, css = readiness_text(task, check)
+                                ui.label(text).classes(
+                                    f"w-72 text-sm {css}") \
+                                    .mark(f"onb-readiness-{task['id']}")
                                 toggle = ui.switch(
                                     value=bool(task["enabled"])) \
                                     .mark(f"onb-toggle-{task['id']}")
@@ -227,9 +266,13 @@ def register_onboarding(db: Database, scheduler: TaskScheduler) -> None:
 
                 render_tasks()
 
-                import_btn = ui.button("Import from INI",
-                                       icon="upload_file") \
-                    .mark("onb-import-ini")
+                with ui.row().classes("gap-2"):
+                    import_btn = ui.button("Import from INI",
+                                           icon="upload_file") \
+                        .mark("onb-import-ini")
+                    check_all_btn = ui.button("Check vault items",
+                                              icon="fact_check") \
+                        .mark("onb-check-all")
 
                 def on_import(_e=None) -> None:
                     """Re-import the INI: only pairs missing from the Task
@@ -242,6 +285,70 @@ def register_onboarding(db: Database, scheduler: TaskScheduler) -> None:
                         "tasks left untouched)", type="positive")
 
                 import_btn.on("click", on_import)
+
+                def on_check_all(_e=None) -> None:
+                    """Check the vault item of every task (O1): one vault
+                    status check for all tasks, then one item search per
+                    task (vault_item_check; match state only, no
+                    credential values). Fails soft: every error state is
+                    reported per row and never blocks the wizard."""
+                    tasks = db.list_tasks()
+                    if not tasks:
+                        ui.notify("No tasks to check", type="warning")
+                        return
+                    api_url, api_host = config.vault_settings(db)
+                    if not api_url:
+                        ui.notify(
+                            "No vault API URL configured: complete the "
+                            "Vault step first", type="warning")
+                        return
+                    saved_env = {name: os.environ.get(name)
+                                 for name in ("BW_API_URL", "BW_API_HOST")}
+                    os.environ["BW_API_URL"] = api_url
+                    os.environ["BW_API_HOST"] = api_host
+                    try:
+                        try:
+                            ok, state = bitwarden_api_check_status(api_url)
+                        except (VaultTransportError, VaultAPIError):
+                            ok, state = False, None
+                    finally:
+                        for name, value in saved_env.items():
+                            if value is None:
+                                os.environ.pop(name, None)
+                            else:
+                                os.environ[name] = value
+                    if not ok or state == "locked":
+                        for task in tasks:
+                            readiness[task["id"]] = {
+                                "state": "locked" if state == "locked"
+                                else "unreachable",
+                                "match_count": None}
+                        render_tasks()
+                        ui.notify(
+                            "Vault locked: unlock it in Vaultwarden and "
+                            "check again" if state == "locked" else
+                            "Vault unreachable: the status check failed",
+                            type="warning")
+                        return
+                    for task in tasks:
+                        readiness[task["id"]] = vault_item_check(
+                            api_url, task["service"], task["user"],
+                            status=(ok, state))
+                    render_tasks()
+                    checks = [readiness[task["id"]] for task in tasks]
+                    counts = {}
+                    for check in checks:
+                        counts[check["state"]] = \
+                            counts.get(check["state"], 0) + 1
+                    summary = ", ".join(
+                        f"{n} {state}"
+                        for state, n in sorted(counts.items()))
+                    ui.notify(
+                        f"Vault check: {summary}",
+                        type="positive"
+                        if counts == {"ok": len(tasks)} else "warning")
+
+                check_all_btn.on("click", on_check_all)
 
                 with ui.column().classes("w-full gap-2"):
                     ui.label("New task").classes("text-subtitle1")

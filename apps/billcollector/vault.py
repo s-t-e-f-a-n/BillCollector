@@ -156,6 +156,69 @@ def get_json_property_value(content, prop):
     return data.get(prop)
 
 
+def _search_exact_items(api_url, item_name):
+    """The vault items whose name equals ``item_name`` exactly.
+
+    Shared by :func:`fetch_credentials` (which requires exactly one match)
+    and :func:`vault_item_check` (which reports the match state). The list
+    endpoint is name-based; the exact-name filter is what makes the lookup
+    unambiguous. Raises VaultAPIError when the response is not a valid
+    item list.
+    """
+    try:
+        payload = json.loads(get_json(
+            f"{api_url}/list/object/items?search={quote(item_name, safe='')}"))
+        items = payload["data"]["data"]
+        if payload.get("success") is not True or not isinstance(items, list):
+            raise ValueError
+    except (ValueError, TypeError, KeyError, AttributeError):
+        raise VaultAPIError("Invalid vault item response") from None
+    return [item for item in items
+            if isinstance(item, dict) and item.get("name") == item_name]
+
+
+def vault_item_check(api_url, service, user, status=None):
+    """Check whether the vault holds one task's portal item (O1).
+
+    The readiness counterpart of :func:`fetch_credentials`: it reuses the
+    exact-name search and reports the match state without resolving any
+    credential values. Returns ``{"state", "match_count"}`` where ``state``
+    is one of:
+
+    - ``"unreachable"``: the vault could not be reached, or the check
+      itself failed,
+    - ``"locked"``: the vault is reachable but locked,
+    - ``"ok"``: exactly one item named ``<service> <user>`` exists,
+    - ``"missing"``: no item has that exact name,
+    - ``"multiple"``: more than one item has that exact name
+      (``match_count`` holds the number of matches).
+
+    ``status`` may carry a prior ``bitwarden_api_check_status`` result
+    ``(ok, state)`` to skip the per-call status request (the wizard's
+    "Check all" checks the vault once for all tasks).
+    """
+    if status is None:
+        try:
+            status = bitwarden_api_check_status(api_url)
+        except (VaultAPIError, VaultTransportError):
+            return {"state": "unreachable", "match_count": None}
+    ok, state = status
+    if ok and state == "locked":
+        return {"state": "locked", "match_count": None}
+    if not (ok and state == "unlocked"):
+        return {"state": "unreachable", "match_count": None}
+    item_name = f"{service} {user}".strip()
+    try:
+        matches = _search_exact_items(api_url, item_name)
+    except VaultAPIError:
+        return {"state": "unreachable", "match_count": None}
+    if len(matches) == 1:
+        return {"state": "ok", "match_count": 1}
+    if not matches:
+        return {"state": "missing", "match_count": 0}
+    return {"state": "multiple", "match_count": len(matches)}
+
+
 def fetch_credentials(api_url, service, user):
     """Resolve the portal credentials of one task from the vault.
 
@@ -167,13 +230,7 @@ def fetch_credentials(api_url, service, user):
     """
     item_name = f"{service} {user}".strip()
     try:
-        payload = json.loads(get_json(
-            f"{api_url}/list/object/items?search={quote(item_name, safe='')}"))
-        items = payload["data"]["data"]
-        if payload.get("success") is not True or not isinstance(items, list):
-            raise ValueError
-        matches = [item for item in items
-                   if isinstance(item, dict) and item.get("name") == item_name]
+        matches = _search_exact_items(api_url, item_name)
         if len(matches) != 1:
             raise VaultAPIError("Expected one exact vault item match")
         item_id = matches[0]["id"]

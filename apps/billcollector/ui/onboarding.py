@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """First-start onboarding wizard (M4 chunk C2, decision 2).
 
-The ``/onboarding`` page walks a new operator through the three setup
+The ``/onboarding`` page walks a new operator through the four setup
 steps that remain after the password was set on ``/login``:
 
 - **Vault** - the vault API URL (+ optional host override) with a
@@ -31,10 +31,20 @@ steps that remain after the password was set on ``/login``:
   create it as a manual task (Mode = manual, Start URL) or author a
   recipe") - O2. Manual-mode tasks get neither (their recipe is not
   required, the same auto-only rule as the missing-recipe warning). A
-  disabled or unreachable catalog degrades soft: the local rows always
-  render (the D3 hard guarantee).
+   disabled or unreachable catalog degrades soft: the local rows always
+   render (the D3 hard guarantee).
+- **First run** (O3) - pick one of the enabled tasks (default: the first
+   enabled) and **Run now** (the same enqueue path the dashboard's row
+   button uses, ``orchestrator.start_run``). The run is watched live on
+   its session page (``/runs/<run id>``), a paused run means the portal
+   needs the operator's help via the session page's Copilot view, and a
+   finished run puts the collected document on the Downloads page. The
+   runner creates the Run row itself (after the display claim), so the
+   session-page link appears once that row exists (a bounded poll; the
+   wizard never blocks on it). **Skip and run later** moves on without a
+   run, so the wizard stays fully skippable.
 - **Finish** - a summary and **Finish onboarding** (writes
-  ``onboarding_done=1`` and navigates to the dashboard).
+   ``onboarding_done=1`` and navigates to the dashboard).
 
 While the wizard is active the auth middleware redirects every
 authenticated request except ``/onboarding`` to it (M4 C2, decision 1);
@@ -44,12 +54,14 @@ normally only seen on a fresh first start.
 
 import asyncio
 import os
+import time
 
 from fastapi import Request
 from nicegui import ui
 
 from .. import catalog, config
 from ..db import Database
+from ..orchestrator import Orchestrator
 from ..scheduler import TaskScheduler
 from ..vault import (
     VAULT_MAX_ATTEMPTS,
@@ -64,8 +76,15 @@ from .auth import is_onboarding_active, require_auth
 from .layout import build_layout
 from .tasks import DEFAULT_CRON, _valid_cron
 
+# O3 (First run step): the runner creates the Run row itself, after the
+# display claim, so the session-page link waits for the row with a
+# bounded poll (the wizard never blocks on it).
+RUN_ROW_WAIT = 30.0
+RUN_ROW_POLL = 0.5
 
-def register_onboarding(db: Database, scheduler: TaskScheduler) -> None:
+
+def register_onboarding(db: Database, orchestrator: Orchestrator,
+                        scheduler: TaskScheduler) -> None:
     """Register the onboarding wizard (``/onboarding``)."""
 
     @ui.page("/onboarding", title="Onboarding")
@@ -84,8 +103,9 @@ def register_onboarding(db: Database, scheduler: TaskScheduler) -> None:
             return
 
         ui.label(
-            "Set up BillCollector: the vault, your tasks, and a final "
-            "check. You can skip a step and fix it later in Settings."
+            "Set up BillCollector: the vault, your tasks, an optional "
+            "first run, and a final check. You can skip a step and fix "
+            "it later in Settings."
         ).classes("text-slate-400")
 
         effective_url, effective_host = config.vault_settings(db)
@@ -564,12 +584,165 @@ def register_onboarding(db: Database, scheduler: TaskScheduler) -> None:
                     stepper.value = "Vault"
 
                 def on_continue_tasks(_e=None) -> None:
-                    stepper.value = "Finish"
+                    stepper.value = "First run"
 
                 back_btn.on("click", on_back_tasks)
                 continue_btn.on("click", on_continue_tasks)
 
-            # ---- Step 3: Finish -------------------------------------------
+            # ---- Step 3: First run ----------------------------------------
+            with ui.step("First run", "First run"):
+                ui.label("First run").classes("text-subtitle1")
+                ui.label(
+                    "Pick an enabled task and run it now, or skip this "
+                    "step and run later from the dashboard."
+                ).classes("text-slate-400")
+                first_run_box = ui.column().classes("w-full gap-2")
+                # O3 state across re-renders: the picker select, the
+                # status label, the row the session-page link joins, and
+                # whether a run was started from the step (a started run
+                # keeps its status and link across step navigations).
+                run_state = {"select": None, "status": None, "row": None,
+                             "started": False}
+
+                async def on_run_now(_e=None) -> None:
+                    """Run now (O3): the same enqueue path the dashboard's
+                    row button uses (D3.2, ``orchestrator.start_run``;
+                    the claim inside stays the double-start guard). The
+                    runner creates the Run row itself (after the display
+                    claim), so the live-session link is added once that
+                    row exists (bounded poll - the wizard never blocks
+                    on it)."""
+                    sel = run_state["select"]
+                    if sel is None or not sel.value:
+                        ui.notify("No enabled task to run",
+                                  type="warning")
+                        return
+                    label = str(sel.value)
+                    task = next(
+                        (t for t in db.list_tasks()
+                         if t["enabled"] and
+                         f"{t['service']} / {t['user'] or '—'}" == label),
+                        None)
+                    if task is None:
+                        ui.notify(
+                            "Task not found: it changed in the Tasks "
+                            "step", type="warning")
+                        return
+                    run_state["started"] = True
+                    status = run_state["status"]
+                    status.text = "Starting the run..."
+                    started = await orchestrator.start_run(task["id"])
+                    if not started:
+                        run_state["started"] = False
+                        status.text = ""
+                        ui.notify("Not started: the task is already "
+                                  "running or waiting", type="warning")
+                        return
+                    ui.notify("Run enqueued", type="positive")
+                    run_id = None
+                    deadline = time.monotonic() + RUN_ROW_WAIT
+                    while run_id is None:
+                        runs = [r for r in db.list_runs(task["id"])
+                                if r["result"] is None]
+                        if runs:
+                            run_id = runs[0]["id"]
+                        elif time.monotonic() < deadline:
+                            await asyncio.sleep(RUN_ROW_POLL)
+                        else:
+                            break
+                    if run_id is None:
+                        status.text = (
+                            "Run started: open it from the dashboard's "
+                            "run row once the session page exists")
+                        return
+                    status.text = ""
+                    with run_state["row"]:
+                        ui.link(
+                            f"Open the live session page (/runs/{run_id})",
+                            f"/runs/{run_id}") \
+                            .classes("text-sky-400") \
+                            .mark("onb-run-link")
+
+                def render_first_run() -> None:
+                    """The task picker + what-to-expect + Run now (O3).
+                    Rebuilt on every arrival at the step: the Tasks step
+                    may have changed the enabled set since the page
+                    load."""
+                    first_run_box.clear()
+                    with first_run_box:
+                        enabled = [t for t in db.list_tasks()
+                                   if t["enabled"]]
+                        if not enabled:
+                            ui.label(
+                                "No enabled tasks: enable one in the "
+                                "Tasks step, or skip this step and run "
+                                "later on the dashboard."
+                            ).classes("text-amber-300 text-sm") \
+                                .mark("onb-run-none")
+                        else:
+                            # Default: the first enabled task (the plan's
+                            # "pick an enabled task (default: first
+                            # enabled)").
+                            run_state["select"] = ui.select(
+                                [f"{t['service']} / {t['user'] or '—'}"
+                                 for t in enabled],
+                                value=(f"{enabled[0]['service']} / "
+                                       f"{enabled[0]['user'] or '—'}"),
+                                label="Task to run") \
+                                .classes("w-96") \
+                                .mark("onb-run-task")
+                        ui.label(
+                            "What to expect: the run is watched live on "
+                            "its session page (/runs/<run id>). A paused "
+                            "run means the portal needs your help - the "
+                            "session page's Copilot view shows the page "
+                            "and the available actions. On success the "
+                            "collected document lands on the Downloads "
+                            "page."
+                        ).classes("text-slate-400 text-sm") \
+                            .mark("onb-run-expect")
+                        with ui.row().classes("items-center gap-3") \
+                                as run_row:
+                            run_btn = ui.button("Run now",
+                                                icon="play_arrow") \
+                                .mark("onb-run-now")
+                            if not enabled:
+                                run_btn.disable()
+                            run_state["status"] = ui.label("") \
+                                .classes("text-sm text-slate-400") \
+                                .mark("onb-run-status")
+                        run_state["row"] = run_row
+                        run_btn.on("click", on_run_now)
+
+                render_first_run()
+
+                def on_step_change(e) -> None:
+                    """Arriving at the step re-renders the picker with a
+                    fresh enabled set (the Tasks step's toggles land in
+                    the DB); a run started from the step keeps its
+                    status and link across the navigation."""
+                    if e.value == "First run" and not run_state["started"]:
+                        render_first_run()
+
+                stepper.on_value_change(on_step_change)
+
+                with ui.stepper_navigation().classes("items-center"):
+                    back_btn = ui.button("Back", icon="arrow_back") \
+                        .props("flat").mark("onb-back-first-run")
+                    skip_btn = ui.button("Skip and run later",
+                                         icon="skip_next") \
+                        .mark("onb-skip-run")
+
+                def on_back_first_run(_e=None) -> None:
+                    stepper.value = "Tasks"
+
+                def on_skip_run(_e=None) -> None:
+                    stepper.value = "Finish"
+
+                back_btn.on("click", on_back_first_run)
+                skip_btn.on("click", on_skip_run)
+
+            # ---- Step 4: Finish -------------------------------------------
             with ui.step("Finish", "Finish"):
                 ui.label("Finish").classes("text-subtitle1")
 
@@ -600,7 +773,7 @@ def register_onboarding(db: Database, scheduler: TaskScheduler) -> None:
                         .mark("onb-finish")
 
                 def on_back_finish(_e=None) -> None:
-                    stepper.value = "Tasks"
+                    stepper.value = "First run"
 
                 def on_finish(_e=None) -> None:
                     db.set_setting("onboarding_done", "1")

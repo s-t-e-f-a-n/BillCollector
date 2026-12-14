@@ -171,7 +171,7 @@ def build_app(db: Database, orchestrator: Orchestrator,
 
     register_auth(nicegui_app, db)
     register_login_page(db)
-    register_onboarding(db, scheduler)
+    register_onboarding(db, orchestrator, scheduler)
     register_dashboard(db, orchestrator, scheduler)
     register_task_index(db, scheduler)
     register_task_detail(db, orchestrator)

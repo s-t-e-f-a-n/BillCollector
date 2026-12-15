@@ -46,7 +46,17 @@ carries the ``manual`` flag (the body slot renders the teal **Manual**
 badge from it) and a waiting manual run's ``status_label`` reads
 **Session** (the status badge's text - a live session, not a stuck
 pause) while an auto waiting row stays ``waiting``; the rows keep
-their service/user position (the standing constraint)."""
+their service/user position (the standing constraint).
+
+Re-plan C4 (O4) adds the toolbar **Check setup** action: the checks
+run in a worker thread (the stubs are patched on the dashboard module
+- one vault status check, then the O1 ``vault_item_check`` per task -
+plus ``catalog.fetch_index_full``), so the tests yield until the
+result dialog appears and pin the daemon lines (vault, catalog), the
+per-task vault/recipe/login cells (including the auto-only recipe
+rule and the locked/unreachable/no-URL soft states), the env
+restore, the filter behavior, and the empty-set state; ``run_setup_check``
+itself is pinned against a direct temp DB."""
 
 import asyncio
 import os
@@ -61,15 +71,20 @@ from nicegui import ui
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "apps"))
 
+from billcollector import catalog  # noqa: E402
 from billcollector import config  # noqa: E402
 from billcollector import scheduler as sched_mod  # noqa: E402
 from billcollector.db import Database  # noqa: E402
 from billcollector.orchestrator import Orchestrator  # noqa: E402
 from billcollector.scheduler import TaskScheduler  # noqa: E402
 from billcollector.ui import auth  # noqa: E402
+from billcollector.ui import dashboard as dash  # noqa: E402
 from billcollector.ui import session as ui_session  # noqa: E402
 from billcollector.ui.dashboard import (  # noqa: E402
-    _countdown, kpi_data, next_run, next_run_countdown)
+    _countdown, kpi_data, next_run, next_run_countdown,
+    run_setup_check, setup_catalog_line, setup_login_cell,
+    setup_recipe_cell, setup_vault_cell, setup_vault_line)
+from billcollector.vault import VaultAPIError  # noqa: E402
 
 GOOD_PASSWORD = "ui-test-pass-1"
 
@@ -1131,6 +1146,425 @@ async def test_manual_rows_carry_the_badge_flag_and_the_session_status_label(
     # The auto rows never carry the flag.
     assert by_task["svc-a / user1"]["manual"] is False
     assert by_task["svc-b / user1"]["manual"] is False
+
+
+# ---- Check setup (re-plan C4, O4) ------------------------------------------
+
+VAULT_URL = "http://192.168.1.20:6100"
+
+
+def _stub_vault_unlocked(monkeypatch) -> tuple[list, list]:
+    """The O4 stub pair: one unlocked status check for all tasks, and a
+    per-task ``vault_item_check`` that records the (service, status) it
+    was called with. Returns ``(item_calls, status_calls)``."""
+    status_calls = []
+    monkeypatch.setattr(
+        dash, "bitwarden_api_check_status",
+        lambda url: status_calls.append(url) or (True, "unlocked"))
+    item_calls = []
+
+    def fake_check(api_url, service, user, status=None):
+        item_calls.append((service, status))
+        if service == "svc-a":
+            return {"state": "ok", "match_count": 1}
+        if service == "svc-b":
+            return {"state": "missing", "match_count": 0}
+        return {"state": "multiple", "match_count": 2}
+
+    monkeypatch.setattr(dash, "vault_item_check", fake_check)
+    return item_calls, status_calls
+
+
+def _stub_catalog(monkeypatch, entries=(), error=None) -> list:
+    """A deterministic ``catalog.fetch_index_full`` for the check (the
+    real fetch is impossible in the suite - the conftest socket guard
+    allows loopback only). Returns the list of requested URLs."""
+    calls = []
+
+    def fake(url, timeout=10):
+        calls.append(url)
+        return list(entries), error, "2026-12-10T08:00:00+00:00", False
+
+    monkeypatch.setattr(catalog, "fetch_index_full", fake)
+    return calls
+
+
+def _marker_absent(user, marker: str) -> bool:
+    """True once no visible element carries ``marker`` (``user.find``
+    raises for an absent element)."""
+    try:
+        user.find(marker=marker)
+        return False
+    except AssertionError:
+        return True
+
+
+async def _wait_setup(user) -> None:
+    """Poll until the Check setup panel appeared: the handler is async
+    (the checks run in a worker thread), so the test yields control
+    until the dialog lands."""
+    def ready() -> bool:
+        try:
+            user.find(marker="setup-vault")
+            return True
+        except AssertionError:
+            return False
+    await _wait(ready, "the Check setup panel did not appear")
+
+
+def test_setup_panel_state_words():
+    """The panel's state vocabulary (O4): the daemon lines and the
+    per-task cells carry the same actionable words the wizard's Tasks
+    step uses (O1), plus the recipe/login states."""
+    assert setup_vault_line("unlocked") == \
+        ("Vault: reachable and unlocked", "text-green-400")
+    assert setup_vault_line("locked") == \
+        ("Vault: locked — unlock it in Vaultwarden", "text-amber-300")
+    assert setup_vault_line("unreachable") == \
+        ("Vault: unreachable — the status check failed", "text-red-400")
+    assert setup_vault_line("not configured") == \
+        ("Vault: no API URL configured — set it in Settings",
+         "text-red-400")
+
+    assert setup_catalog_line(
+        {"state": "ok", "count": 3, "error": None}) == \
+        ("Catalog: reachable — 3 recipes", "text-green-400")
+    assert setup_catalog_line(
+        {"state": "disabled", "count": None, "error": None}) == \
+        ("Catalog: disabled in Settings", "text-slate-400")
+    assert setup_catalog_line(
+        {"state": "unavailable", "count": None,
+         "error": "fetch failed: HTTP 500"}) == \
+        ("Catalog: unavailable (fetch failed: HTTP 500)", "text-red-400")
+
+    row = {"service": "svc-x", "user": "u1"}
+    assert setup_vault_cell({**row, "vault": "ok", "match_count": 1}) \
+        == ("vault item OK", "text-green-400")
+    assert setup_vault_cell(
+        {**row, "vault": "missing", "match_count": 0}) == \
+        ("no vault item: create one named exactly 'svc-x u1'",
+         "text-amber-300")
+    assert setup_vault_cell(
+        {**row, "vault": "multiple", "match_count": 2}) == \
+        ("2 vault items match 'svc-x u1': rename so exactly one exists",
+         "text-amber-300")
+    assert setup_vault_cell(
+        {**row, "vault": "locked", "match_count": None}) == \
+        ("vault locked: unlock it in Vaultwarden", "text-amber-300")
+    assert setup_vault_cell(
+        {**row, "vault": "unreachable", "match_count": None}) == \
+        ("vault unreachable: check the URL in Settings", "text-red-400")
+    assert setup_vault_cell(
+        {**row, "vault": "not configured", "match_count": None}) == \
+        ("vault not configured (Settings)", "text-red-400")
+
+    assert setup_recipe_cell({"recipe": "present"}) == \
+        ("recipe present", "text-green-400")
+    assert setup_recipe_cell({"recipe": "missing"}) == \
+        ("recipe missing", "text-amber-300")
+    assert setup_recipe_cell({"recipe": "manual"}) == \
+        ("manual task: no recipe needed", "text-slate-400")
+
+    assert setup_login_cell({"login": "blocked"}) == \
+        ("login blocked", "text-red-400")
+    assert setup_login_cell({"login": "pending"}) == \
+        ("login pending", "text-amber-300")
+    assert setup_login_cell({"login": "ok"}) == \
+        ("login ok", "text-green-400")
+
+
+def test_run_setup_check_shapes_the_result(tmp_path, monkeypatch):
+    """``run_setup_check`` (O4): one status check feeds every item
+    check (the result is passed through, not re-fetched), the recipe
+    cell follows the auto-only rule, and the login cell maps the
+    task's budget columns."""
+    db = Database(path=tmp_path / "bc.db")
+    try:
+        monkeypatch.setenv("BW_API_URL", VAULT_URL)
+        monkeypatch.delenv("BW_API_HOST", raising=False)
+        status_calls = []
+        monkeypatch.setattr(
+            dash, "bitwarden_api_check_status",
+            lambda url: status_calls.append(url) or (True, "unlocked"))
+        item_calls = []
+        monkeypatch.setattr(
+            dash, "vault_item_check",
+            lambda api_url, service, user, status=None:
+                item_calls.append((service, status))
+                or {"state": "ok", "match_count": 1})
+        _stub_catalog(monkeypatch, entries=[{"service": "a"},
+                                            {"service": "b"}])
+        recipe = tmp_path / "r.yaml"
+        recipe.write_text("services: []\n", encoding="utf-8")
+        monkeypatch.setattr(dash, "resolve_recipe_path",
+                            lambda stored, service: str(recipe))
+        auto = db.create_task("cs-ag", "u1", enabled=True)
+        manual = db.create_task("cs-agm", "u1", enabled=True,
+                                mode="manual")
+        db.conn.execute(
+            "UPDATE Task SET login_pending_run_id=? WHERE id=?",
+            (1, manual))
+        db.conn.commit()
+
+        result = run_setup_check(db)
+
+        assert status_calls == [VAULT_URL]
+        assert [c[0] for c in item_calls] == ["cs-ag", "cs-agm"]
+        assert all(c[1] == (True, "unlocked") for c in item_calls)
+        assert result["vault"] == "unlocked"
+        assert result["catalog"] == {"state": "ok", "count": 2,
+                                     "error": None}
+        by_id = {row["id"]: row for row in result["tasks"]}
+        assert by_id[auto]["recipe"] == "present"
+        assert by_id[auto]["login"] == "ok"
+        assert by_id[manual]["recipe"] == "manual"
+        assert by_id[manual]["login"] == "pending"
+    finally:
+        db.close()
+
+
+async def test_check_setup_renders_the_aggregated_states(user, testdb,
+                                                          tmp_path,
+                                                          monkeypatch):
+    """Unlocked vault: one status check for all tasks, then one item
+    check per task carrying the pre-checked status; the panel shows
+    the daemon lines and the per-task vault/recipe/login cells."""
+    monkeypatch.setenv("BW_API_URL", VAULT_URL)
+    monkeypatch.delenv("BW_API_HOST", raising=False)
+    item_calls, status_calls = _stub_vault_unlocked(monkeypatch)
+    _stub_catalog(monkeypatch, entries=[{"service": "x"}])
+    recipe = tmp_path / "recipe.yaml"
+    recipe.write_text("services: []\n", encoding="utf-8")
+
+    def fake_recipe_path(stored, service):
+        return (str(recipe) if service == "svc-a"
+                else str(tmp_path / "nope.yaml"))
+
+    monkeypatch.setattr(dash, "resolve_recipe_path", fake_recipe_path)
+    ok_id = testdb.create_task("svc-a", "u1", enabled=True)
+    missing_id = testdb.create_task("svc-b", "u1", enabled=True)
+    multi_id = testdb.create_task("svc-c", "u1", enabled=True)
+    blocked_id = testdb.create_task("svc-d", "u1", enabled=True)
+    testdb.conn.execute("UPDATE Task SET login_locked=1 WHERE id=?",
+                        (blocked_id,))
+    testdb.conn.commit()
+    await _login(user, testdb)
+    await user.open("/")
+
+    user.find(marker="check-setup").click()
+    await _wait_setup(user)
+
+    assert status_calls == [VAULT_URL]
+    assert [c[0] for c in item_calls] == \
+        ["svc-a", "svc-b", "svc-c", "svc-d"]
+    assert all(c[1] == (True, "unlocked") for c in item_calls)
+    (vault,) = user.find(marker="setup-vault").elements
+    assert vault.text == "Vault: reachable and unlocked"
+    (catalog_line,) = user.find(marker="setup-catalog").elements
+    assert catalog_line.text == "Catalog: reachable — 1 recipes"
+    (ok,) = user.find(marker=f"setup-vault-{ok_id}").elements
+    assert ok.text == "vault item OK"
+    (miss,) = user.find(marker=f"setup-vault-{missing_id}").elements
+    assert miss.text == \
+        "no vault item: create one named exactly 'svc-b u1'"
+    (multi,) = user.find(marker=f"setup-vault-{multi_id}").elements
+    assert multi.text == \
+        "2 vault items match 'svc-c u1': rename so exactly one exists"
+    (present,) = user.find(marker=f"setup-recipe-{ok_id}").elements
+    assert present.text == "recipe present"
+    (no_recipe,) = user.find(
+        marker=f"setup-recipe-{missing_id}").elements
+    assert no_recipe.text == "recipe missing"
+    (login_ok,) = user.find(marker=f"setup-login-{ok_id}").elements
+    assert login_ok.text == "login ok"
+    (login_blocked,) = user.find(
+        marker=f"setup-login-{blocked_id}").elements
+    assert login_blocked.text == "login blocked"
+
+
+async def test_check_setup_locked_marks_every_task(user, testdb,
+                                                   monkeypatch):
+    """A locked vault: one status check, no item searches, every task
+    row reads locked, and the catalog line reports the failed fetch
+    (the soft-failure mix)."""
+    monkeypatch.setenv("BW_API_URL", VAULT_URL)
+    monkeypatch.delenv("BW_API_HOST", raising=False)
+    monkeypatch.setattr(dash, "bitwarden_api_check_status",
+                        lambda url: (True, "locked"))
+    item_calls = []
+    monkeypatch.setattr(dash, "vault_item_check",
+                        lambda *a, **k: item_calls.append(a) or None)
+    _stub_catalog(monkeypatch, error="fetch failed: HTTP 404")
+    first = testdb.create_task("cs-ld-a", "u1", enabled=True)
+    second = testdb.create_task("cs-ld-b", "u1", enabled=True)
+    await _login(user, testdb)
+    await user.open("/")
+
+    user.find(marker="check-setup").click()
+    await _wait_setup(user)
+
+    assert item_calls == []
+    (vault,) = user.find(marker="setup-vault").elements
+    assert vault.text == "Vault: locked — unlock it in Vaultwarden"
+    for task_id in (first, second):
+        (label,) = user.find(marker=f"setup-vault-{task_id}").elements
+        assert label.text == "vault locked: unlock it in Vaultwarden"
+    (catalog_line,) = user.find(marker="setup-catalog").elements
+    assert catalog_line.text == \
+        "Catalog: unavailable (fetch failed: HTTP 404)"
+
+
+async def test_check_setup_without_a_vault_url_is_soft(user, testdb,
+                                                       monkeypatch):
+    """No effective vault URL: the check reports without touching the
+    vault; the panel shows the not-configured states."""
+    monkeypatch.delenv("BW_API_URL", raising=False)
+    monkeypatch.delenv("BW_API_HOST", raising=False)
+    status_calls = []
+    monkeypatch.setattr(
+        dash, "bitwarden_api_check_status",
+        lambda url: status_calls.append(url) or (True, "unlocked"))
+    _stub_catalog(monkeypatch, error="fetch failed: HTTP 404")
+    task_id = testdb.create_task("cs-nv", "u1", enabled=True)
+    await _login(user, testdb)
+    await user.open("/")
+
+    user.find(marker="check-setup").click()
+    await _wait_setup(user)
+
+    assert status_calls == []
+    (vault,) = user.find(marker="setup-vault").elements
+    assert "no API URL configured" in vault.text
+    (label,) = user.find(marker=f"setup-vault-{task_id}").elements
+    assert label.text == "vault not configured (Settings)"
+
+
+async def test_check_setup_unreachable_vault(user, testdb, monkeypatch):
+    """A failed status check: the line and every row read unreachable
+    (the failure mode to avoid: no "item missing" while the vault is
+    down)."""
+    monkeypatch.setenv("BW_API_URL", VAULT_URL)
+    monkeypatch.delenv("BW_API_HOST", raising=False)
+
+    def boom(url):
+        raise VaultAPIError("connection failed")
+
+    monkeypatch.setattr(dash, "bitwarden_api_check_status", boom)
+    item_calls = []
+    monkeypatch.setattr(dash, "vault_item_check",
+                        lambda *a, **k: item_calls.append(a) or None)
+    _stub_catalog(monkeypatch, error="fetch failed: HTTP 404")
+    task_id = testdb.create_task("cs-un", "u1", enabled=True)
+    await _login(user, testdb)
+    await user.open("/")
+
+    user.find(marker="check-setup").click()
+    await _wait_setup(user)
+
+    assert item_calls == []
+    (vault,) = user.find(marker="setup-vault").elements
+    assert "unreachable" in vault.text
+    (label,) = user.find(marker=f"setup-vault-{task_id}").elements
+    assert "unreachable" in label.text
+
+
+async def test_check_setup_disabled_catalog_and_manual_task(user, testdb,
+                                                            monkeypatch):
+    """A disabled catalog reads disabled (no fetch at all); a manual
+    task's recipe cell is the no-recipe-needed state (the auto-only
+    rule)."""
+    monkeypatch.setenv("BW_API_URL", VAULT_URL)
+    monkeypatch.delenv("BW_API_HOST", raising=False)
+    _stub_vault_unlocked(monkeypatch)
+    fetch_calls = _stub_catalog(monkeypatch, error="fetch failed: HTTP 404")
+    testdb.set_setting("recipe_catalog_enabled", "0")
+    manual_id = testdb.create_task("cs-manual", "u1", enabled=True,
+                                   mode="manual")
+    await _login(user, testdb)
+    await user.open("/")
+
+    user.find(marker="check-setup").click()
+    await _wait_setup(user)
+
+    assert fetch_calls == []
+    (catalog_line,) = user.find(marker="setup-catalog").elements
+    assert catalog_line.text == "Catalog: disabled in Settings"
+    (recipe,) = user.find(marker=f"setup-recipe-{manual_id}").elements
+    assert recipe.text == "manual task: no recipe needed"
+
+
+async def test_check_setup_respects_the_filters(user, testdb, monkeypatch):
+    """The check covers the filtered set (the same filters Run
+    (filtered) uses): only the matching service's rows appear."""
+    monkeypatch.setenv("BW_API_URL", VAULT_URL)
+    monkeypatch.delenv("BW_API_HOST", raising=False)
+    status_calls = []
+    monkeypatch.setattr(
+        dash, "bitwarden_api_check_status",
+        lambda url: status_calls.append(url) or (True, "unlocked"))
+    item_calls = []
+    monkeypatch.setattr(
+        dash, "vault_item_check",
+        lambda api_url, service, user, status=None:
+            item_calls.append(service)
+            or {"state": "ok", "match_count": 1})
+    _stub_catalog(monkeypatch, error="fetch failed: HTTP 404")
+    keep = testdb.create_task("cs-f-keep", "u1", enabled=True)
+    drop = testdb.create_task("cs-f-drop", "u1", enabled=True)
+    await _login(user, testdb)
+    await user.open("/")
+
+    _set_filter(user, "service-filter", "cs-f-keep")
+    user.find(marker="check-setup").click()
+    await _wait_setup(user)
+
+    assert item_calls == ["cs-f-keep"]
+    assert not _marker_absent(user, f"setup-vault-{keep}")
+    assert _marker_absent(user, f"setup-vault-{drop}")
+
+
+async def test_check_setup_empty_filtered_set(user, testdb, monkeypatch):
+    """An empty filtered set (a status filter matching no row): the
+    panel still renders the daemon lines plus the no-tasks state."""
+    monkeypatch.setenv("BW_API_URL", VAULT_URL)
+    monkeypatch.delenv("BW_API_HOST", raising=False)
+    _stub_vault_unlocked(monkeypatch)
+    _stub_catalog(monkeypatch, entries=[{"service": "x"}])
+    testdb.create_task("cs-empty", "u1", enabled=True)
+    await _login(user, testdb)
+    await user.open("/")
+
+    _set_filter(user, "status-filter", "running")
+    user.find(marker="check-setup").click()
+    await _wait_setup(user)
+
+    (label,) = user.find(marker="setup-no-tasks").elements
+    assert label.text == "No tasks in the filtered set"
+
+
+async def test_check_setup_restores_the_environment(user, testdb,
+                                                    monkeypatch):
+    """The effective (url, host) pair is exported for the check only;
+    the previous process values come back afterwards."""
+    monkeypatch.setenv("BW_API_URL", "http://env:6100")
+    monkeypatch.setenv("BW_API_HOST", "env-host")
+    testdb.set_setting("vault_api_url", VAULT_URL)
+    testdb.set_setting("vault_api_host", "saved-host")
+    monkeypatch.setattr(dash, "bitwarden_api_check_status",
+                        lambda url: (True, "unlocked"))
+    monkeypatch.setattr(
+        dash, "vault_item_check",
+        lambda *a, **k: {"state": "ok", "match_count": 1})
+    _stub_catalog(monkeypatch, error="fetch failed: HTTP 404")
+    testdb.create_task("cs-env", "u1", enabled=True)
+    await _login(user, testdb)
+    await user.open("/")
+
+    user.find(marker="check-setup").click()
+    await _wait_setup(user)
+
+    assert os.environ["BW_API_URL"] == "http://env:6100"
+    assert os.environ["BW_API_HOST"] == "env-host"
 
 
 if __name__ == "__main__":

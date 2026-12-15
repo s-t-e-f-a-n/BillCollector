@@ -2,7 +2,7 @@
 
 This guide targets the public daemon, not the deprecated batch wrapper.
 Use a fresh checkout and separate data directories for the first check.
-Validation baseline: public revision `d9362b3` (2026-10-25). Recheck the limits
+Validation baseline: dev revision `9c833fc` (2026-12-15). Recheck the limits
 after upgrading.
 [Limits and pending work](#limits-and-pending-work) identify what this guide
 cannot yet qualify for a permanent installation.
@@ -12,13 +12,40 @@ cannot yet qualify for a permanent installation.
 | Required | Check |
 |---|---|
 | Linux host with Docker Engine and the Compose plugin | `docker version` and `docker compose version` succeed. The Dockerfile accepts `linux/amd64`. |
-| Git and permission to build and run containers | `git --version` succeeds. |
+| Git (fresh-checkout path only) and permission to build and run containers | `git --version` succeeds; the [published-image path](#run-the-published-image-instead-no-clone-no-build) fetches the config files from the repository and needs no clone. |
 | An existing, unlocked `bw serve` API for a real account | The onboarding **Vault → Check** reports reachable and unlocked. A Vaultwarden web page alone is not this API. |
 | One supported portal recipe and a matching vault item | The recipe filename, task service and vault item follow the [author guide](RECIPE_AUTHORING.md). |
 
 DuckDNS, a reverse proxy, public DNS and a new Vaultwarden installation are
 optional. They are not prerequisites for a local check. Set up a new vault
 separately if you do not already have one. Never expose `bw serve` publicly.
+
+## Run the published image instead (no clone, no build)
+
+Prefer no git clone and no local build? The one-command installer does the
+whole published-image path in one go - the data directories, `apps/.env`,
+the seccomp profile, the compose file, the start, and the health check:
+
+```bash
+mkdir billcollector && cd billcollector
+curl -fsSL https://raw.githubusercontent.com/s-t-e-f-a-n/BillCollector/main/install_published_image.sh | bash
+```
+
+It checks the host tools (docker with the compose v2 plugin, curl), asks for
+the container user's UID/GID (default `1000`) and the vault API URL
+(`BW_API_URL`), then starts the daemon (`docker compose up -d`) and waits for
+`http://127.0.0.1:8766/_alive` (the published UI port is `BC_UI_PORT`,
+default `8766`). The image is pinned in the fetched compose file (override
+`BC_IMAGE` in a root `.env`); the published image tag follows the releases,
+like the sample tag in the README. Re-runs are idempotent: an existing
+`apps/.env` or `docker-compose.yml` is never overwritten, the existing
+folders are kept, and the daemon is recreated in place.
+
+After the installer reports `BillCollector is running`, open the UI port and
+continue with the onboarding steps in
+[Build, start and check](#build-start-and-check) (skip the clone-only build
+commands). The manual steps - what the installer runs - are in the README's
+[Run the published image](../README.md#run-the-published-image).
 
 ## Prepare a fresh checkout
 
@@ -30,10 +57,7 @@ mkdir -p apps/Downloads apps/db apps/data apps/browser/profiles apps/recipes
 cp apps/.env.example apps/.env
 ```
 
-Prefer no clone and no local build? The README's
-[Quick Start - Run the published image](../README.md#run-the-published-image)
-pulls the prebuilt image from the GitHub Container Registry instead; the host
-setup (the data directories below, `apps/.env`) is the same.
+(No clone and no local build? Use [Run the published image instead](#run-the-published-image-instead-no-clone-no-build) above.)
 
 Record the revision with your installation notes. In `apps/.env`, replace the
 `BW_API_URL` placeholder with the private HTTP URL of your **bw serve API**.
@@ -58,9 +82,8 @@ from the root `.env.example` for this local setup.
 
 Set `TZ=Europe/Zurich`, for example, in the root `.env` for local task
 schedules. The override below passes it into the container. An exported
-shell `TZ` takes precedence; an unset or empty value uses `UTC`.
-This explicit setting avoids the image's Europe/Berlin default on the
-validation baseline. `TZ` in `apps/.env` cannot override a container
+shell `TZ` takes precedence; an unset or empty value uses `UTC` (the image
+sets no timezone). `TZ` in `apps/.env` cannot override a container
 environment value. After changing the zone, recreate the daemon and check
 the task schedules.
 
@@ -96,9 +119,15 @@ Finish onboarding:
 
 1. **Vault:** save the API URL and optional Host header, then use **Check**.
    A saved non-empty value takes precedence over `apps/.env`.
-2. **Tasks:** add one service and account. Keep it disabled while testing.
-   Shipped INI files contain no active personal accounts.
-3. **Finish:** check the summary, then finish onboarding.
+2. **Tasks:** enable the task you want to test (keep the others disabled;
+   the shipped INI files contain no active personal accounts). Use
+   **Check vault items** to verify each task's vault item - the row states
+   are actionable (e.g., create an item named exactly `ExampleMobile Home`,
+   or rename the matches so exactly one exists) - and **Install** the recipe
+   from the catalog for a task whose recipe file is missing.
+3. **First run:** pick the enabled task and press **Run now**, or
+   **Skip and run later** and run it from the dashboard.
+4. **Finish:** check the summary, then finish onboarding.
 
 The UI password protects the daemon UI. The UI session authenticates the
 noVNC live view too - there is no separate channel: the per-run live view is
@@ -106,13 +135,17 @@ served by the daemon on the UI port at `/vnc/<port>/`.
 
 ## Collect the first document
 
-For a real account, first confirm the vault item and recipe match. A task with
-service `ExampleMobile` and account `Home` looks up the item `ExampleMobile Home`.
+For a real account, first confirm the vault item and recipe match (the
+wizard's **Check vault items**, or the dashboard toolbar's **Check setup**
+for the aggregated answer: the vault and catalog state plus each task's
+vault item, recipe, and login-block state). A task with service
+`ExampleMobile` and account `Home` looks up the item `ExampleMobile Home`.
 The portal URL comes from the recipe's `goto` step, not from the item's URI.
 Keep unrelated tasks disabled.
 
-Press **Run now** for that single task. A disabled task can run manually without
-changing its schedule. Inspect the task and run pages:
+Press **Run now** for that single task (the wizard's First run step enqueues
+the same run). A disabled task can run manually without changing its
+schedule. Inspect the task and run pages:
 
 - A successful run ends as `success` and has at least one successful download.
 - The Downloads page lists the file. The default host path is `apps/Downloads`.

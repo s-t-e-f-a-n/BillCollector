@@ -47,6 +47,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   PDFs are saved under the fixed `nc`/`type`/`dt` statement identity
   within the shared offered, deadline and read budgets. Notice-only
   behavior is unchanged.
+- Bourse Direct monthly statements (PR #79, flowcool): the trusted
+  `bourse_direct` adapter implements the statement path for the offered
+  periods — the account selection, the single-POST period submission and
+  the PDF retrieval are each proven in-page (same-origin form shape,
+  exact field set, `nc`/`type`/`dt` identity) — and the shipped Bourse
+  Direct recipe enables `collect_statements`, so the delivery now
+  collects the offered months' notices and the monthly statement PDFs
+  under the fixed statement identity. (issue #51)
 - Support authenticated ntfy servers through the optional `NTFY_TOKEN`
   environment variable.
 - The image runtime check opens the actual noVNC browser client and verifies its

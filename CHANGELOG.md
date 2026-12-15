@@ -93,6 +93,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   The three official catalog recipes that use `evaluate` to bind invoice
   keys (`cc_genevois`, `freebox`, `fulli`) are recorded known exceptions; a
   bounded contract method for invoice-key binding is the planned follow-up.
+- Bourse Direct recipe login policy (PR #78, flowcool): the shipped
+  Bourse Direct recipe now blocks the task after one unproven login
+  attempt (protected-login `max_failures: 1`) — a login submission the
+  engine cannot prove (password and OTP submitted, final session
+  missing) locks the task until the operator clears the login lock
+  (the existing native unlock); while blocked, no run starts and no
+  credentials are submitted.
 
 ### Fixed
 

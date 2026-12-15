@@ -1,0 +1,67 @@
+# BillCollector - Docker Compose stack for the PUBLISHED image (no build).
+#
+# Fetched by install_published_image.sh (saved as docker-compose.yml in the
+# project folder), or used manually - see the README "Run the published
+# image". It is the reference billcollector service from docker-compose.yml
+# without its build: section: the prebuilt image comes from the GitHub
+# Container Registry, so no git clone and no local build are needed.
+#
+# The default image tag is updated with each release (v0.7 while the v0.8
+# release is pending). Pin or move the image with BC_IMAGE in a root .env
+# (or the environment), e.g. BC_IMAGE=ghcr.io/s-t-e-f-a-n/billcollector:v0.7.
+
+services:
+  billcollector:
+    image: ${BC_IMAGE:-ghcr.io/s-t-e-f-a-n/billcollector:v0.7}
+    container_name: billcollector
+    restart: unless-stopped
+    init: true
+    # Pinned Playwright policy permits Chromium's namespace sandbox setup.
+    # See doc/CHROMIUM_SANDBOX.md before changing host security settings.
+    security_opt:
+      - seccomp=./docker/chromium-seccomp.json
+    command: ["python3", "-m", "billcollector", "serve"]
+    environment:
+      # One user-selected zone for calendar dates and cron schedules.
+      TZ: ${TZ:-UTC}
+      # The daemon binds 127.0.0.1 by default; inside the container the UI
+      # must be reachable from the LAN (this wins over apps/.env).
+      BC_UI_HOST: "0.0.0.0"
+      # Bot-challenged portals (e.g. freenet's Cloudflare): set to "chrome" in
+      # the root .env to launch the Google Chrome bundled in the image instead
+      # of the bundled Chromium build. Leave empty for stock behavior (README).
+      BC_BROWSER_CHANNEL: ${BC_BROWSER_CHANNEL:-}
+      # Push server for pause notifications: the public ntfy.sh by default.
+      NTFY_HOST: ${NTFY_HOST:-https://ntfy.sh}
+      NTFY_TOKEN: ${NTFY_TOKEN:-}
+      # Optional user recipe overlay: drop in or update per-service recipes
+      # without a rebuild; a same-named file shadows a built-in (see the
+      # README / doc/RECIPE_AUTHORING.md).
+      BC_RECIPE_EXTRA_DIR: /apps/recipes
+    ports:
+      # The UI port is the only published port: the per-run noVNC live
+      # view is served by the daemon at /vnc/<port>/ on this port,
+      # authenticated by the UI session (no noVNC ports are published).
+      - "${BC_UI_PORT:-8766}:8000"
+    volumes:
+      # Read-only app config; a missing file makes Docker create a
+      # directory, so the installer creates it before the first up.
+      - ./apps/.env:/apps/.env:ro
+      - ./apps/Downloads:/apps/Downloads
+      - ./apps/db:/apps/db
+      - ./apps/data:/apps/data
+      # Per-task browser profiles only - mounting all of apps/browser would
+      # hide the Chromium build installed in the image.
+      - ./apps/browser/profiles:/apps/browser/profiles
+      # User recipe overlay (read-write: the UI recipe editor writes there).
+      # Built-in recipes stay in the image at /apps/recipes_playwright.
+      - ./apps/recipes:/apps/recipes
+    extra_hosts:
+      # Reach host-local services (the mock portal, Vaultwarden, bw serve)
+      - "host.docker.internal:host-gateway"
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/_alive', timeout=5)"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 30s

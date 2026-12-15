@@ -391,6 +391,29 @@ def test_otp_submission_without_final_session_is_not_replayed(lab, monkeypatch):
     assert lab['otp_calls'] == 1
 
 
+def test_actual_yaml_blocks_after_one_unproven_login_until_cleared(lab):
+    lab["fault"] = "finalization"
+    assert lab["run"]()[0] == 1
+    assert lab["posts"] == ["/password", "/otp-submit"]
+
+    assert lab["run"]()[0] == 1
+    assert lab["posts"] == ["/password", "/otp-submit"]
+    assert lab["otp_calls"] == 1 and not lab["pdfs"]
+
+    db = Database(lab["db_path"])
+    try:
+        task_id = db.conn.execute("SELECT id FROM Task").fetchone()[0]
+        task = db.get_task(task_id)
+        assert task["login_locked"] and task["login_failures"] == 1
+        assert db.clear_login_lock(task_id)
+    finally:
+        db.close()
+
+    lab["fault"] = None
+    assert lab["run"]()[0] == 0
+    assert lab["posts"] == ["/password", "/otp-submit"] * 2
+
+
 def test_actual_yaml_months_cross_year_include_first_partial_month(lab):
     lab['mode'] = 'session'
     result, rows, _ = lab['run'](date(2025, 12, 20))

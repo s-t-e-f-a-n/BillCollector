@@ -1,9 +1,11 @@
-"""Bourse Direct operation-notice adapter for the reviewed engine boundary."""
+"""Bourse Direct original notice and statement adapter for the engine boundary."""
 
 import re
 from datetime import date
 from html.parser import HTMLParser
 from urllib.parse import parse_qs, urljoin, urlsplit
+
+SUPPORTS_STATEMENTS = True
 
 CHAINS = {
     "page_url": [{"method": "url"}],
@@ -37,10 +39,55 @@ CHAINS = {
         {"method": "locator", "arguments": [{"selector_or_locator": "select#nc"}]},
         {"method": "wait_for", "arguments": [{"state": "attached"}]},
     ],
+    "open_statements": [
+        {"method": "locator", "arguments": [{"selector": "a[href='/fr/page/releves']:visible"}]},
+        {"method": "first"}, {"method": "click"},
+    ],
+    "statement_view": [
+        {"method": "frame_locator", "arguments": [{"selector": "iframe[src*='releves.php']"}]},
+        {"method": "locator", "arguments": [{"selector_or_locator": "form#frmRlv"}]},
+        {"method": "evaluate", "arguments": [{"expression": """form => ({
+            html: form.ownerDocument.body.innerHTML, url: form.ownerDocument.URL,
+            method: form.method, action: form.action,
+            fields: Array.from(new FormData(form).entries()),
+            selectors: form.querySelectorAll('select[name="RlvCombo"]').length,
+            periods: Array.from(form.querySelectorAll('select[name="RlvCombo"] option'),
+                option => ({value: option.value, text: option.text, selected: option.selected,
+                            disabled: option.disabled}))
+        })"""}]},
+    ],
+    "select_statement_account": [
+        {"method": "frame_locator", "arguments": [{"selector": "iframe[src*='releves.php']"}]},
+        {"method": "locator", "arguments": [{"selector_or_locator": "form#frmCompte select#nc"}]},
+        {"method": "select_option", "arguments": [{"value": "synthetic"}]},
+    ],
+    "submit_statement_account": [
+        {"method": "frame_locator", "arguments": [{"selector": "iframe[src*='releves.php']"}]},
+        {"method": "locator", "arguments": [{"selector_or_locator": "form#frmCompte select#nc"}]},
+        {"method": "evaluate", "arguments": [{"expression": """select => {
+            const form = select.form;
+            const target = new URL(form.action);
+            if (form.method.toLowerCase() !== 'get' || target.origin !== location.origin ||
+                target.pathname !== '/priv/new/releves.php' || target.hash ||
+                Array.from(new FormData(form).keys()).join() !== 'nc') {
+                throw Error('STATEMENT_ACCOUNT_FORM_REFUSED');
+            }
+            form.requestSubmit();
+        }"""}]},
+    ],
+    "statement_period": [
+        {"method": "frame_locator", "arguments": [{"selector": "iframe[src*='releves.php']"}]},
+        {"method": "locator", "arguments": [{"selector_or_locator": "form#frmRlv select[name='RlvCombo']"}]},
+        {"method": "select_option", "arguments": [{"value": "synthetic"}]},
+    ],
 }
 
 _NOTICE = "/priv/new/releveOpe.php"
 _EMPTY = "Vous n'avez pas effectué d'opération ce mois-ci."
+_STATEMENTS = "/priv/new/releves.php"
+_STATEMENT = "/priv/new/releveCompte.php"
+_MONTHS = ("janvier", "février", "mars", "avril", "mai", "juin",
+           "juillet", "août", "septembre", "octobre", "novembre", "décembre")
 
 
 class _Document(HTMLParser):
@@ -134,6 +181,122 @@ def _calendar(document, account, period, base):
     return offered
 
 
+def _statement_path(value, path, base):
+    parts = urlsplit(value)
+    if ((parts.scheme, parts.netloc) != (urlsplit(base).scheme, urlsplit(base).netloc)
+            or parts.path != path or parts.fragment or parts.username is not None
+            or parts.password is not None):
+        raise ValueError("statement path is not proven")
+    return parts
+
+
+def _period(text):
+    match = re.fullmatch(r"([^ ]+) ([0-9]{4})", " ".join(text.split()).casefold())
+    if not match or match[1] not in _MONTHS or int(match[2]) < 1:
+        raise ValueError("offered statement period is invalid")
+    return int(match[2]), _MONTHS.index(match[1]) + 1
+
+
+def _statement_account(view, kind, notice_account, base):
+    _statement_path(view["url"], _STATEMENTS, base)
+    document = _Document(view["html"])
+    account = _account(document, kind)
+    if " ".join(account["text"].split()) != " ".join(notice_account["text"].split()):
+        raise ValueError("statement account mapping is not proven")
+    return document, account
+
+
+def _statement_inventory(view, kind, notice_account, value, base):
+    document, account = _statement_account(view, kind, notice_account, base)
+    if (account["value"] != value or not account["selected"]
+            or sum(item["selected"] for item in document.accounts) != 1):
+        raise ValueError("selected statement account changed")
+
+    action = _statement_path(view["action"], _STATEMENTS, base)
+    if view["method"].lower() != "post" or action.query or view["selectors"] != 1:
+        raise ValueError("statement period form is not proven")
+    periods = view["periods"]
+    if (not 1 <= len(periods) <= 120
+            or any(item["disabled"] or not re.fullmatch(r"[0-9]+", item["value"]) for item in periods)):
+        raise ValueError("offered statement list is invalid")
+    offered = [(_period(item["text"]), item["value"]) for item in periods]
+    selected = [item["value"] for item in periods if item["selected"]]
+    if (len({month for month, _ in offered}) != len(offered)
+            or len({position for _, position in offered}) != len(offered)
+            or len(selected) != 1
+            or sorted(view["fields"]) != sorted([["nc", value], ["RlvCombo", selected[0]]])):
+        raise ValueError("offered statement period is ambiguous")
+    return document, offered, selected[0]
+
+
+def _statement_target(value, account, period, base, *, pdf=False):
+    parts = _statement_path(value, _STATEMENT, base)
+    query = parse_qs(parts.query, keep_blank_values=True)
+    fixed = {"nc": [account], "type": ["RE"]}
+    if pdf:
+        fixed.update(trash=["/avis.pdf"], pdf=["1"])
+    found = query.pop("dt", [])
+    if query != fixed or len(found) != 1 or not re.fullmatch(r"[0-9]{8}", found[0]):
+        raise ValueError("statement source identity is not proven")
+    raw = found[0]
+    day = date(int(raw[:4]), int(raw[4:6]), int(raw[6:]))
+    if (day.year, day.month) != period:
+        raise ValueError("offered statement period changed")
+    return day
+
+
+def _collect_statements(api, kind, notice_account, base):
+    api.call("open_statements")
+    view = api.call("statement_view")
+    _, chosen = _statement_account(view, kind, notice_account, base)
+    account = chosen["value"]
+    if not chosen["selected"]:
+        api.call("select_statement_account", value=account)
+        api.call("submit_statement_account")
+        transition_deadline = api.remaining_ms() - 5000
+        while True:
+            view = api.call("statement_view")
+            _, observed = _statement_account(view, kind, notice_account, base)
+            if observed["selected"] and observed["value"] == account:
+                break
+            if api.remaining_ms() <= transition_deadline:
+                raise ValueError("statement account transition did not finish")
+            api.call("pause")
+
+    document, offered, active = _statement_inventory(view, kind, notice_account, account, base)
+    today = api.dates.today
+    if any(month > (today.year, today.month) for month, _ in offered):
+        raise ValueError("offered statement period is in the future")
+    api.offered(len(offered), statements=True)
+    for month, position in offered:
+        if active != position:
+            body = api.submit_statement_period("statement_period", view["action"],
+                                               account=account, period=position)
+            view = api.call("statement_view")
+            _, current, active = _statement_inventory(view, kind, notice_account, account, base)
+            if current != offered or active != position:
+                raise ValueError("offered statement selection changed")
+            document = _Document(body.decode("utf-8", "replace"))
+
+        popups = [item["href"] for item in document.links if "releveCompte.php" in item.get("href", "")]
+        match = re.fullmatch(r"javascript:ouvrePopup\('([^']+)','encours'\);?", popups[0]) if len(popups) == 1 else None
+        if match is None:
+            raise ValueError("offered statement link is not unique")
+        target = urljoin(view["url"], match[1])
+        day = _statement_target(target, account, month, base)
+        if day > today:
+            raise ValueError("offered statement date is in the future")
+        original_page = _Document(api.read(target).decode("utf-8", "replace"))
+        links = [item["href"] for item in original_page.links
+                 if item.get("href") and item["text"].strip() == "Format PDF"]
+        if len(links) != 1:
+            raise ValueError("statement PDF link is not unique")
+        pdf_url = urljoin(target, links[0])
+        if _statement_target(pdf_url, account, month, base, pdf=True) != day:
+            raise ValueError("statement original date changed")
+        api.save_statement(pdf_url, f"BourseDirect_Statement_{kind}_{day:%Y-%m}_{day.isoformat()}.pdf")
+
+
 def collect(api, options):
     """Collect complete intersecting months; native history handles revisions."""
     api.call("open_calendar")
@@ -184,3 +347,5 @@ def collect(api, options):
         observed_period = period
         if index + 1 < len(api.months):
             api.call("previous_month")
+    if options.get("collect_statements", False):
+        _collect_statements(api, options["account_type"], selected, base)

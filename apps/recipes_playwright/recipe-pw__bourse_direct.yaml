@@ -1,8 +1,8 @@
 $schema: recipe-pw-schema.yaml
 services:
 - serviceName: bourse_direct
-  description: Original operation notices for one PEA account. Native daemon adapter
-    required.
+  description: Original operation notices and monthly account statements for one
+    PEA account. Native daemon adapter required.
   steps:
   - step: 1
     description: Open the source login page or recover the stored session.
@@ -80,8 +80,8 @@ services:
           arguments:
           - value: '{{OTP}}'
   - step: 3
-    description: Collect offered original notices with protected login and revision
-      tracking.
+    description: Collect offered original notices and monthly statements with
+      protected login and revision tracking.
     notice_identity:
       query_parameters:
       - nc
@@ -93,6 +93,7 @@ services:
     - method: bourse_direct
       arguments:
       - account_type: PEA
+        collect_statements: true
         max_months: 13
         max_items: 100
         timeout_ms: 7200000

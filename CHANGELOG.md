@@ -147,6 +147,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
    is a validation error. The three official catalog recipes that used
    `evaluate` for this (`cc_genevois`, `freebox`, `fulli`) are rewritten to
    the method once the mirror sync carries it.
+ - Runtime dependency security pins (PR #82, flowcool): pypdf 6.21.2 → 6.21.4
+   (GHSA-5849-834g-hvw5, CVE-2026-119203: infinite loop in the trailer
+   search on a crafted incomplete PDF) and dnspython 2.8.0 → 2.9.2
+   (GHSA-vvf4-9x63-8xvv, CVE-2026-128089: excessive memory/CPU use in the
+   WKS zone-file parser). The published Docker image now ships the patched
+   versions.
 
 ## [v0.7] - 2026-12-06
 

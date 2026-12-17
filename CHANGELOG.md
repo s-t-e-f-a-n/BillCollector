@@ -115,6 +115,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   state after each phase submission: an optional intermediate phase that the
   portal skips no longer fails the login, and the final session proof is
   checked after every submission. (PR #73, flowcool)
+- Onboarding catalog install: the "Recipe installed from the catalog" toast
+  is now raised before the task list re-render (previously it was raised
+  from the install background task after the re-render had already removed
+  the Install row — a silent no-op in NiceGUI 3.17.1, a `RuntimeError` in
+  4.2.0). (PR #84, maintainer-side change)
 
 ### Security
 
@@ -166,6 +171,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
    environment variable is not sanitized and is passed to setuid
    programs) instead of the base-image version (2.39-0ubuntu8.12). The
    published Docker image now ships the patched versions.
+ - NiceGUI JSON parser stack (PR #84, flowcool): NiceGUI 3.17.1 → 4.2.0
+   with the required FastAPI 0.141.1 → 0.143.1 pin. NiceGUI 4.2.0 stops
+   parsing Socket.IO messages with orjson (GHSA-v8r2-w4jh-4x2g, HIGH:
+   orjson 3.10.6…3.13.0 has unpatched key-cache-poisoning and
+   memory-corruption vulnerabilities with no fixed release) and uses
+   meteorjson 3.13.0 (Trail of Bits' fixed drop-in fork of orjson;
+   security maintenance is a stopgap until 2027-05-31, long-term backend
+   tracked in zauberzeug/nicegui#6589). Also fixed by 4.2.0:
+   GHSA-78p7-qr38-4v6c (moderate: local files with special characters
+   leave HTTP routes behind in `ui.image`/`ui.audio`/`ui.video` — not
+   exposed by BillCollector's usage, which passes URLs or data URIs).
+   orjson is no longer in the runtime dependency list, and the published
+   Docker image ships without orjson.
 
 ## [v0.7] - 2026-12-06
 

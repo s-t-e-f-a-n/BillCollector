@@ -153,6 +153,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
    (GHSA-vvf4-9x63-8xvv, CVE-2026-128089: excessive memory/CPU use in the
    WKS zone-file parser). The published Docker image now ships the patched
    versions.
+ - Inherited glibc runtime packages (PR #85, flowcool): the image's
+   `apt-get install` runtime layer now explicitly lists `libc-bin` and
+   `libc6` (inherited from the `ubuntu:24.04` base), so fresh builds
+   refresh them to the current Ubuntu noble security version
+   (2.39-0ubuntu8.13, USN-9730-1, CVE-2026-136270: the `OUTPUT_CHARSET`
+   environment variable is not sanitized and is passed to setuid
+   programs) instead of the base-image version (2.39-0ubuntu8.12). The
+   published Docker image now ships the patched versions.
 
 ## [v0.7] - 2026-12-06
 

@@ -325,7 +325,6 @@ def register_onboarding(db: Database, orchestrator: Orchestrator,
                                                         catalog.install,
                                                         db, entry)
                                                 if ok:
-                                                    render_tasks()
                                                     ui.notify(
                                                         "Recipe installed "
                                                         "from the catalog"
@@ -335,6 +334,7 @@ def register_onboarding(db: Database, orchestrator: Orchestrator,
                                                         type="warning"
                                                         if error
                                                         else "positive")
+                                                    render_tasks()
                                                 else:
                                                     ui.notify(
                                                         (error

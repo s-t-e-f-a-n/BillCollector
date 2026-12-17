@@ -100,6 +100,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   missing) locks the task until the operator clears the login lock
   (the existing native unlock); while blocked, no run starts and no
   credentials are submitted.
+- Run-result ntfy notifications for successful collector runs (PR #81,
+  flowcool): a `success` run is now reported with the title
+  "BillCollector: run succeeded" at ntfy priority `3` (the default) and the
+  `white_check_mark` tag; the `failure`, `interrupted`, and
+  `needs_attention` results keep the existing priority-4 `warning` headers.
 
 ### Fixed
 

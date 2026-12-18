@@ -165,6 +165,8 @@ def test_shipped_recipes_and_documented_login_candidate_validate():
     import re
     from pathlib import Path
 
+    from tests.scenarios import SERVICE_TO_SITE
+
     root = Path(__file__).resolve().parents[1]
     paths = sorted((root / 'apps/recipes_playwright').glob('recipe-pw__*.yaml'))
     # The engine ships only the test* mock-portal recipes (regression +
@@ -173,7 +175,9 @@ def test_shipped_recipes_and_documented_login_candidate_validate():
     # catalog - plus the D5 exception: the bourse_direct recipe ships with
     # its trusted adapter boundary and must version with it.
     test_paths = [p for p in paths if p.name.startswith('recipe-pw__test')]
-    assert len(test_paths) == 8
+    expected_fixtures = {f'recipe-pw__{service}.yaml' for service in SERVICE_TO_SITE}
+    missing_fixtures = expected_fixtures - {path.name for path in test_paths}
+    assert not missing_fixtures, sorted(missing_fixtures)
     assert {p.name for p in paths} - {p.name for p in test_paths} == {'recipe-pw__bourse_direct.yaml'}
     for path in paths:
         ok, error, _ = validate_recipe(path.read_text())

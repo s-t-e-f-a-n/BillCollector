@@ -73,7 +73,32 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   before writing. At startup, the recipes of existing tasks whose local file is
   missing are re-installed from the catalog (missing files only, sha256-pinned,
   logged). The catalog is enabled by default and configurable in Settings
-  (enable switch + optional source URL).
+    (enable switch + optional source URL).
+- Onboarding wizard full path (Wave 1): the wizard is now four skippable
+  steps (Vault, Tasks, First run, Finish) taking a fresh install from zero to
+  the first successful collection: the Tasks step gains a per-task readiness
+  column and a bounded **Check vault items** action (one status check + one
+  item search per task, distinguishing `ok` / `missing` / `multiple` /
+  `locked` / `unreachable` — match state only, never credential values, with
+  actionable text: create an item named exactly `<service> <user>` or rename
+  so exactly one matches); an auto-mode task with a missing recipe offers the
+  catalog **Install** (full validation gate, overlay-aware) or the manual-mode
+  hint; the New-task form gains **Mode** (auto/manual) + **Start URL**
+  (manual only), parity with the dashboard dialog. A First run step picks an
+  enabled task and offers **Run now** (the dashboard's enqueue path) with the
+  what-to-expect text (live session page `/runs/<run id>`, a paused run = the
+  portal needs the operator's help via the Copilot view, success = document on
+  the Downloads page) and **Skip and run later** (onboarding stays completable
+  without a run).
+- A dashboard **Check setup** toolbar action: the aggregated readiness answer
+  for upgraded installs — per-task vault item / recipe / login-block state
+  plus daemon checks (vault reachable / unlocked / not configured, catalog ok
+  / unavailable / disabled), reusing the wizard's vault item check, soft
+  degradation throughout (the rows always render), never raises.
+- A one-command installer for the published-image path (no git clone, no
+  local build): the top-level `install_published_image.sh` (UID/GID +
+  `BW_API_URL` prompts, env overrides, idempotent re-runs, a bounded 120 s
+  `/_alive` wait) plus `docker-compose.published.yml`.
 
 ### Changed
 
@@ -107,6 +132,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   "BillCollector: run succeeded" at ntfy priority `3` (the default) and the
   `white_check_mark` tag; the `failure`, `interrupted`, and
   `needs_attention` results keep the existing priority-4 `warning` headers.
+- Docs: `doc/QUICKSTART.md` re-baselined to the current dev tree (the stale
+  2026-10-25 validation baseline dropped); the onboarding walkthrough, the
+  "Run the published image" installer section, and the README's "First start"
+  / "Run the published image" aligned with the four-step wizard, **Check
+  setup** and the installer.
 
 ### Fixed
 

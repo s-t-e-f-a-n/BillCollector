@@ -9,6 +9,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Security
+
+- Refresh the Ubuntu Noble `login` and `passwd` packages in the runtime image
+  to pick up the fix for CVE-2026-150246 (USN-9867-1).
+
 ## [v0.8] - 2026-12-18
 
 ### Added

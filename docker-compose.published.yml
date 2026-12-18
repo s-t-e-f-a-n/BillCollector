@@ -6,13 +6,13 @@
 # without its build: section: the prebuilt image comes from the GitHub
 # Container Registry, so no git clone and no local build are needed.
 #
-# The default image tag is updated with each release (v0.7 while the v0.8
+# The default image tag is updated with each release (v0.8 while the next
 # release is pending). Pin or move the image with BC_IMAGE in a root .env
-# (or the environment), e.g. BC_IMAGE=ghcr.io/s-t-e-f-a-n/billcollector:v0.7.
+# (or the environment), e.g. BC_IMAGE=ghcr.io/s-t-e-f-a-n/billcollector:v0.8.
 
 services:
   billcollector:
-    image: ${BC_IMAGE:-ghcr.io/s-t-e-f-a-n/billcollector:v0.7}
+    image: ${BC_IMAGE:-ghcr.io/s-t-e-f-a-n/billcollector:v0.8}
     container_name: billcollector
     restart: unless-stopped
     init: true

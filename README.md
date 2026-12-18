@@ -240,7 +240,7 @@ The manual steps are what it runs, for when you want each step visible:
 1. Pull the prebuilt image. The sample tag in the docs is updated with each release:
 
    ```bash
-     docker pull ghcr.io/s-t-e-f-a-n/billcollector:v0.7
+      docker pull ghcr.io/s-t-e-f-a-n/billcollector:v0.8
    ```
 
 2. Save the compose file below as `docker-compose.yml` in the project folder. It is the reference service from the repository's `docker-compose.yml` without its `build:` section; the pinned Chromium seccomp profile it references is fetched from the repository too:
@@ -254,7 +254,7 @@ The manual steps are what it runs, for when you want each step visible:
    ```yaml
    services:
      billcollector:
-          image: ghcr.io/s-t-e-f-a-n/billcollector:v0.7
+           image: ghcr.io/s-t-e-f-a-n/billcollector:v0.8
        container_name: billcollector
        restart: unless-stopped
        init: true

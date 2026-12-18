@@ -31,7 +31,7 @@
 # Overrides: APP_UID / APP_GID (container user), BW_API_URL, BC_UI_PORT
 # (published UI port, default 8766), BC_INSTALL_REPO_RAW (raw base URL of
 # the repository, for self-hosted mirrors or testing). The image itself is
-# pinned in the fetched compose file (default tag v0.7; override BC_IMAGE in
+# pinned in the fetched compose file (default tag v0.8; override BC_IMAGE in
 # a root .env).
 #
 # The maintainer/NAS path (git clone + local image build + shared paperless

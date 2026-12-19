@@ -116,7 +116,8 @@ def register_task_index(db: Database, scheduler: TaskScheduler) -> None:
         redirect = require_auth(request)
         if redirect is not None:
             return redirect
-        build_layout(active="Tasks", daemon_running=scheduler.scheduler.running)
+        build_layout(active="Tasks", daemon_running=scheduler.scheduler.running,
+                     db=db)
 
         ui.label("Tasks").classes("text-h5 font-bold")
 

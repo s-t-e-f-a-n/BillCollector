@@ -522,7 +522,7 @@ def register_recipe_editor(db: Database, orchestrator: Orchestrator) -> None:
         redirect = require_auth(request)
         if redirect is not None:
             return redirect
-        build_layout(active="Recipes")
+        build_layout(active="Recipes", db=db)
 
         path = config.recipe_path_for(service)
         # UI edits are written to the overlay save path (a save of a built-in

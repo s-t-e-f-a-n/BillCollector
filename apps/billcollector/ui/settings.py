@@ -119,7 +119,7 @@ def register_settings(db: Database) -> None:
         redirect = require_auth(request)
         if redirect is not None:
             return redirect
-        build_layout(active="Settings")
+        build_layout(active="Settings", db=db)
 
         ui.label("Settings").classes("text-h6")
 

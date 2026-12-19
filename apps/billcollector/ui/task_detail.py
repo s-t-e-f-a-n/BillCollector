@@ -159,7 +159,7 @@ def register_task_detail(db: Database, orchestrator: Orchestrator) -> None:
         redirect = require_auth(request)
         if redirect is not None:
             return redirect
-        build_layout(active="Tasks")
+        build_layout(active="Tasks", db=db)
         task = db.get_task(task_id)
         if task is None:
             ui.label(f"Unknown task id: {task_id} (404)").classes("text-rose-400")

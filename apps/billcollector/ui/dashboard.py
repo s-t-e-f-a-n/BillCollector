@@ -2,15 +2,33 @@
 """Dashboard page for the daemon UI (M2 chunk D2, run actions D3.2).
 
 The operator's home page (spec: gui-concept-dashboard-spec, "Dashboard
-specification"): a toolbar with the service/status filters, the
-``[N waiting]`` badge and the **Run (filtered)** button, one table row
-per task (status color-coded, ``waiting`` rows highlighted, rows keep
-their service/user position) with a per-row icon action column
-- the morphing **Run/Pause** button (play/pause icon, a hover tooltip
-carries the action text), **Stop**, **Edit** and **View run**
-(navigates same-tab to the run's session page, ``/runs/<run_id>``; a
-live run opens the live session view, a finished one its ended view) -
-and a live log pane that follows the selected run.
+specification"; UI redesign: .kilo/plans/1797639106745-dashboard-ui-
+redesign.md): a content title, a KPI strip, a full-width toolbar row
+grouped by filter scope - the set-defining service/status selects and
+the filtered-set ``[N queued]`` badge, then the set-consuming **Run
+filtered** action, and the filter-independent **Add task** button
+parked at the right edge - one table row per task (health-based status
+badge, ``waiting`` rows highlighted, rows keep their service/user
+position) with a per-row icon action column - the morphing
+**Run/Pause** button (play/pause icon, a hover tooltip carries the
+action text), **Stop**, **Edit** and **View run** (navigates same-tab
+to the run's session page, ``/runs/<run_id>``; a live run opens the
+live session view, a finished one its ended view) - and a
+level-aware log section (All / Errors / Warnings tabs + Copy) whose
+pane follows the selected run.
+
+The health-based Status badge (UI redesign): resting rows show the
+newest run's result - ``success`` -> ``ok`` (green),
+``failure``/``interrupted``/``needs_attention`` -> ``failed`` (red),
+anything else (incl. no run, ``cancelled``) -> ``idle`` (grey) - and
+live states override: ``running`` (blue), a waiting manual run
+``Session`` (orange), a waiting auto run ``paused`` (orange). The live
+``status`` field is kept for the row highlight and the action logic;
+the badge reads ``status_label``/``status_color``. Last-run and
+Session cells are two-line (main line + muted sub line). The system-
+wide setup check lives in the shared header's **System** pill
+(``layout.build_layout`` with ``db``; ``setup_check`` module), not on
+this page anymore.
 
 D3.2 run actions: all calls go through ``orchestrator.start_run`` /
 ``stop_run`` / ``pause_run`` (the same callbacks the scheduler uses).
@@ -21,7 +39,7 @@ row is waiting it morphs into **Resume** - the paused run's control
 socket gets the protocol ``resume`` (the same path the session page's
 Resume button uses), so a paused run can be resumed or **Stop**ped
 from the row without opening the session page. **Stop** is enabled
-while the run is running or paused (waiting). **Run (filtered)**
+while the run is running or paused (waiting). **Run filtered**
 enqueues all *enabled* tasks in the filtered set (the global semaphore
 serializes; skipped tasks are reported in a notify).
 
@@ -30,56 +48,34 @@ opens the create dialog and a row **Edit** button opens the edit
 dialog (cron + enabled); each change hits
 ``db.create_task``/``db.update_task`` + ``scheduler.sync_task``.
 
-Re-plan C4 (O4): the toolbar **Check setup** action - the aggregated
-"what is wrong" answer for an upgraded install (the wizard
-auto-completes on those, so the dashboard carries the readiness
-check). One vault status check for all tasks, then one bounded item
-search per task (the O1 ``vault_item_check`` helper - match state
-only, never credential values), the per-task recipe presence
-(auto-only: a manual task needs no recipe), the login-block state,
-and the daemon lines (vault reachable/unlocked/locked/unreachable,
-catalog reachable/unavailable/disabled). The checks run in a worker
-thread (the button shows a loading state) and render as a result
-dialog (one dialog at a time: a second click closes the previous
-panel). The check covers the filtered set, like Run (filtered).
-
-``ui.timer`` polls the DB (~2 s) and refreshes the table and badge
-(WAL reads); the log pane reads the run's log file once, then follows
-the orchestrator's log subscribers (D2.2) - re-pointing at the run it
-should follow on every poll, so a run started via Run now after the page
-load streams live too. Below the log pane, the step strip shows the
-followed run's step screenshot thumbnails (full image on click); the
-same thumbnails live in the task detail's run expansion (D4.1b).
+``ui.timer`` polls the DB (~2 s) and refreshes the table, badges, and
+KPI strip (WAL reads); the log pane reads the run's log file once,
+then follows the orchestrator's log subscribers (D2.2) - re-pointing
+at the run it should follow on every poll, so a run started via Run
+now after the page load streams live too. Step screenshot thumbnails
+are no longer shown on the dashboard (UI redesign); they live in the
+task detail's run expansion (D4.1b).
 """
 
 import asyncio
 from datetime import datetime, timedelta
-import os
 from pathlib import Path
 
 from fastapi import Request
 from nicegui import background_tasks
 from nicegui import ui
 
-from .. import catalog, config
 from ..config import resolve_recipe_path
 from ..control import ControlError
 from ..db import Database
 from ..orchestrator import Orchestrator
 from ..recipes import recipe_login_kind
 from ..scheduler import TaskScheduler, job_id_for
-from ..vault import (
-    VaultAPIError,
-    bitwarden_api_check_status,
-    vault_item_check,
-)
-from vault_transport import VaultTransportError
 
 from .auth import require_auth
 from .format import table_column
 from .layout import build_layout
 from .logpane import LogPane
-from .runfiles import runfile_url
 from .session import control_sock_alive, send_action
 from .tasks import open_task_dialog
 from .theme import kpi_card, set_kpi
@@ -156,7 +152,7 @@ ROW_BODY = """
       @click="$event.currentTarget.dispatchEvent(new CustomEvent('rowclick', {detail: {id: props.row.id}, bubbles: true}))">
   <q-td v-for="col in props.cols" :key="col.name" :props="{ ...props, col: col }">
       <q-badge v-if="col.name === 'status'"
-               :color="props.row.status === 'running' ? 'blue' : (props.row.status === 'waiting' ? 'orange' : 'grey')"
+               :color="props.row.status_color"
                outline>{{ props.row.status_label }}</q-badge>
       <q-badge v-else-if="col.name === 'login'"
                :color="props.row.login === 'blocked' ? 'red' : (props.row.login === 'pending' ? 'orange' : (props.row.login === 'protected' ? 'blue' : 'grey'))"
@@ -164,6 +160,14 @@ ROW_BODY = """
        <span v-else-if="col.name === 'task'" class="flex items-center gap-2">
         {{ props.row[col.name] }}
         <q-badge v-if="props.row.manual" color="teal" outline>Manual</q-badge>
+      </span>
+      <span v-else-if="col.name === 'last_run'" class="flex flex-col leading-tight font-mono">
+        {{ props.row.last_run }}
+        <span v-if="props.row.last_run_sub" class="text-xs text-slate-400">{{ props.row.last_run_sub }}</span>
+      </span>
+      <span v-else-if="col.name === 'session'" class="flex flex-col leading-tight">
+        {{ props.row.session }}
+        <span v-if="props.row.session_sub" class="text-xs text-slate-400">{{ props.row.session_sub }}</span>
       </span>
       <span v-else-if="col.name === 'actions'">
          <q-btn size="sm" color="primary"
@@ -214,7 +218,7 @@ def next_run(scheduler: TaskScheduler, task_id: int) -> str:
 
 # One-line hover tooltips for the three KPI cards (locked decision: every
 # new chrome element carries mouse-over text).
-KPI_TASKS_TIP = "Enabled/total tasks; running and waiting right now."
+KPI_TASKS_TIP = "Enabled/total tasks; running and queued right now."
 KPI_DOWNLOADS_TIP = "Files collected in the last 30 days (all states)."
 KPI_NEXT_RUN_TIP = "Time to the next scheduled cron fire (enabled tasks)."
 
@@ -243,13 +247,13 @@ def next_run_countdown(scheduler: TaskScheduler, db: Database):
 
 
 def _countdown(dt) -> str:
-    """Format a future datetime as ``in HH:MM:SS`` (floored at zero)."""
+    """Format a future datetime as ``HH:MM:SS`` (floored at zero)."""
     total = int((dt - datetime.now(dt.tzinfo)).total_seconds())
     if total < 0:
         total = 0
     h, rem = divmod(total, 3600)
     m, s = divmod(rem, 60)
-    return f"in {h:02d}:{m:02d}:{s:02d}"
+    return f"{h:02d}:{m:02d}:{s:02d}"
 
 
 def kpi_data(db: Database, scheduler: TaskScheduler) -> dict:
@@ -265,7 +269,7 @@ def kpi_data(db: Database, scheduler: TaskScheduler) -> dict:
     enabled = sum(1 for t in tasks if t["enabled"])
     running = sum(1 for t in tasks if t["status"] == "running")
     waiting = sum(1 for t in tasks if t["status"] == "waiting")
-    task_sub = (f"{running} running · {waiting} waiting"
+    task_sub = (f"{running} running · {waiting} queued"
                 if (running or waiting) else "all idle")
 
     cutoff = (datetime.now() - timedelta(days=30)).strftime(
@@ -280,7 +284,8 @@ def kpi_data(db: Database, scheduler: TaskScheduler) -> dict:
         next_value, next_sub = "—", ""
     else:
         next_value = _countdown(dt)
-        next_sub = f"{task['service']} / {task['user'] or '—'}"
+        next_sub = (f"{dt.strftime('%b %d')} - "
+                    f"{task['service']} / {task['user'] or '—'}")
 
     return {
         "tasks": (f"{enabled}/{total}", task_sub),
@@ -304,29 +309,32 @@ def _login_cell(task) -> str:
         resolve_recipe_path(task["recipe_file"], task["service"]))
 
 
-def _last_run_cell(run) -> str:
-    """Last run: timestamp + result + collection outcome (``—`` when the
-    task never ran; the outcome is omitted when the row predates it)."""
+def _last_run_cell(run) -> tuple[str, str]:
+    """Last run cell (two-line): ``(main, sub)``. The main line is the
+    timestamp (``—`` when the task never ran); the muted sub line is
+    ``result · outcome`` (the outcome omitted when the row predates it)."""
     if run is None:
-        return "—"
+        return "—", ""
     result = run["result"] or "running"
-    text = f"{run['started_at'] or '—'} · {result}"
+    sub = result
     if run["collection_outcome"]:
-        text += f" · {run['collection_outcome']}"
-    return text
+        sub += f" · {run['collection_outcome']}"
+    return run["started_at"] or "—", sub
 
 
-def _session_cell(task, latest_run) -> str:
-    """Session facts only (spec): profile dir present? + last used (the
-    newest run's started_at) + last reset (``profile_reset_at``, D3.4)."""
+def _session_cell(task, latest_run) -> tuple[str, str]:
+    """Session cell (two-line): ``(main, sub)``. The main line is the
+    profile state (``Profile present`` / ``Profile missing``); the muted
+    sub line is the last-used date (the newest run's started_at, or
+    ``never used``) + the last reset (``profile_reset_at``, D3.4)."""
     profile = task["profile_dir"]
     present = bool(profile) and Path(profile).exists()
+    main = "Profile present" if present else "Profile missing"
     used = (latest_run["started_at"] or "")[:10] if latest_run else ""
-    parts = ["profile present" if present else "profile missing"]
-    parts.append(f"last used {used}" if used else "never used")
+    sub = f"last used {used}" if used else "never used"
     if task["profile_reset_at"]:
-        parts.append(f"reset {task['profile_reset_at'][:10]}")
-    return " · ".join(parts)
+        sub += f" · reset {task['profile_reset_at'][:10]}"
+    return main, sub
 
 
 def _download_cell(db: Database, task_id: int) -> str:
@@ -337,6 +345,19 @@ def _download_cell(db: Database, task_id: int) -> str:
     last = downloads[-1]
     name = last["filename"] or "—"
     return f"{_truncate(name)} · {(last['created_at'] or '')[:10]}"
+
+
+def _status_health(result) -> tuple[str, str]:
+    """The resting Status badge for a task's newest run result
+    (UI redesign): ``success`` -> ``ok`` (green),
+    ``failure``/``interrupted``/``needs_attention`` -> ``failed`` (red),
+    anything else (no run, ``cancelled``) -> ``idle`` (grey). Live task
+    states (running/waiting) are mapped separately in :func:`build_rows`."""
+    if result in ("failure", "interrupted", "needs_attention"):
+        return "failed", "red"
+    if result == "success":
+        return "ok", "green"
+    return "idle", "grey"
 
 
 def build_rows(db: Database, scheduler: TaskScheduler,
@@ -367,17 +388,29 @@ def build_rows(db: Database, scheduler: TaskScheduler,
         runs = db.list_runs(task["id"])
         latest = runs[0] if runs else None
         manual = task["mode"] == "manual"
+        # Health-based Status badge (UI redesign): live states override -
+        # running (blue); a waiting manual run is a live session, a
+        # waiting auto run a paused one (both orange); resting rows show
+        # the newest run's result via _status_health.
+        task_status = task["status"]
+        if task_status == "running":
+            status_label, status_color = "running", "blue"
+        elif task_status == "waiting":
+            status_label = "Session" if manual else "paused"
+            status_color = "orange"
+        else:
+            status_label, status_color = _status_health(
+                latest["result"] if latest else None)
+        last_run, last_run_sub = _last_run_cell(latest)
+        session, session_sub = _session_cell(task, latest)
         rows.append({
             "id": task["id"],
             "service": task["service"],
             "user": task["user"],
             "task": f"{task['service']} / {task['user'] or '—'}",
-            "status": task["status"],
-            # A waiting manual run is a live session, not a stuck pause:
-            # the badge reads "Session" (manual task mode).
-            "status_label": ("Session"
-                             if manual and task["status"] == "waiting"
-                             else task["status"]),
+            "status": task_status,
+            "status_label": status_label,
+            "status_color": status_color,
             "manual": manual,
             "login_blocked": bool(task["login_locked"] or task["login_pending_run_id"] is not None),
             # Login column: the budget states (blocked/pending) take
@@ -387,229 +420,17 @@ def build_rows(db: Database, scheduler: TaskScheduler,
             "login": ("blocked" if task["login_locked"] else
                       "pending" if task["login_pending_run_id"] is not None
                       else _login_cell(task)),
-            "last_run": _last_run_cell(latest),
+            "last_run": last_run,
+            "last_run_sub": last_run_sub,
             "next_run": next_run(scheduler, task["id"]),
-            "session": _session_cell(task, latest),
+            "session": session,
+            "session_sub": session_sub,
             "last_download": _download_cell(db, task["id"]),
             "active_run_id": active_by_task.get(task["id"]),
             "latest_run_id": latest["id"] if latest else None,
         })
     rows.sort(key=lambda r: (r["service"], r["user"] or ""))
     return rows
-
-
-# ---- Check setup (re-plan C4, O4) ------------------------------------------
-# The aggregated "what is wrong" answer for an upgraded install: the
-# wizard auto-completes on those, so the dashboard carries the
-# readiness check. The checks mirror the run preflight, bounded and
-# soft - one vault status check for all tasks (whose result is passed
-# into the O1 vault_item_check helper: one item search per task, match
-# state only, never credential values), the per-task recipe presence
-# (the effective path, auto-only: a manual task needs no recipe), the
-# login-block state, and the catalog reachability (the same bounded
-# index fetch the wizard uses). The state words returned by
-# run_setup_check are consumed by the panel renderers below.
-
-
-def run_setup_check(db: Database, service: str = "All",
-                    status: str = "All") -> dict:
-    """Compute the Check setup result (O4).
-
-    Runs in a worker thread from the UI (the network calls must not
-    block the event loop). The effective vault (url, host) pair is
-    exported into the process environment for the check only and
-    restored afterwards (the onboarding "Check vault items" pattern).
-    Every failure degrades into a state word - the check never raises.
-    Returns ``{"vault", "catalog", "tasks"}``: the vault state, the
-    catalog state, and one row per task in the filtered set (the same
-    filters build_rows uses)."""
-    tasks = [t for t in db.list_tasks()
-             if (service == "All" or t["service"] == service)
-             and (status == "All" or t["status"] == status)]
-
-    api_url, api_host = config.vault_settings(db)
-    vault_state = "not configured"
-    checked_status = None
-    if api_url:
-        saved_env = {name: os.environ.get(name)
-                     for name in ("BW_API_URL", "BW_API_HOST")}
-        os.environ["BW_API_URL"] = api_url
-        os.environ["BW_API_HOST"] = api_host
-        try:
-            try:
-                ok, state = bitwarden_api_check_status(api_url)
-            except (VaultTransportError, VaultAPIError):
-                ok, state = False, None
-        finally:
-            for name, value in saved_env.items():
-                if value is None:
-                    os.environ.pop(name, None)
-                else:
-                    os.environ[name] = value
-        if ok and state == "unlocked":
-            vault_state = "unlocked"
-            checked_status = (ok, state)
-        elif ok and state == "locked":
-            vault_state = "locked"
-        else:
-            vault_state = "unreachable"
-
-    catalog_url = catalog.catalog_url(db)
-    if catalog_url is None:
-        catalog_state = {"state": "disabled", "count": None, "error": None}
-    else:
-        entries, error, _fetched_at, _stale = \
-            catalog.fetch_index_full(catalog_url)
-        if error is None:
-            catalog_state = {"state": "ok", "count": len(entries),
-                             "error": None}
-        else:
-            catalog_state = {"state": "unavailable", "count": None,
-                             "error": error}
-
-    rows = []
-    for t in tasks:
-        if checked_status is not None:
-            check = vault_item_check(api_url, t["service"], t["user"],
-                                     status=checked_status)
-            item_state = check["state"]
-            match_count = check["match_count"]
-        else:
-            item_state = vault_state
-            match_count = None
-        if (t["mode"] or "auto") == "manual":
-            recipe_state = "manual"
-        else:
-            recipe_state = ("present"
-                            if Path(
-                                resolve_recipe_path(
-                                    t["recipe_file"],
-                                    t["service"])).exists()
-                            else "missing")
-        if t["login_locked"]:
-            login_state = "blocked"
-        elif t["login_pending_run_id"] is not None:
-            login_state = "pending"
-        else:
-            login_state = "ok"
-        rows.append({
-            "id": t["id"],
-            "service": t["service"],
-            "user": t["user"],
-            "task": f"{t['service']} / {t['user'] or '—'}",
-            "vault": item_state,
-            "match_count": match_count,
-            "recipe": recipe_state,
-            "login": login_state,
-        })
-    return {"vault": vault_state, "catalog": catalog_state, "tasks": rows}
-
-
-def setup_vault_line(vault_state: str) -> tuple[str, str]:
-    """The panel's vault line: (text, css color class)."""
-    if vault_state == "unlocked":
-        return "Vault: reachable and unlocked", "text-green-400"
-    if vault_state == "locked":
-        return "Vault: locked — unlock it in Vaultwarden", "text-amber-300"
-    if vault_state == "unreachable":
-        return ("Vault: unreachable — the status check failed",
-                "text-red-400")
-    return "Vault: no API URL configured — set it in Settings", \
-        "text-red-400"
-
-
-def setup_catalog_line(catalog_state: dict) -> tuple[str, str]:
-    """The panel's catalog line: (text, css color class)."""
-    if catalog_state["state"] == "ok":
-        return (f"Catalog: reachable — {catalog_state['count']} recipes",
-                "text-green-400")
-    if catalog_state["state"] == "disabled":
-        return "Catalog: disabled in Settings", "text-slate-400"
-    return (f"Catalog: unavailable ({catalog_state['error']})",
-            "text-red-400")
-
-
-def setup_vault_cell(row: dict) -> tuple[str, str]:
-    """One task's vault-item cell: (text, css color class).
-
-    The same actionable words the wizard's Tasks step uses (O1) - the
-    match state only, never credential values."""
-    state = row["vault"]
-    if state == "ok":
-        return "vault item OK", "text-green-400"
-    if state in ("missing", "multiple"):
-        item_name = f"{row['service']} {row['user'] or ''}".strip()
-        if state == "missing":
-            return (f"no vault item: create one named exactly "
-                    f"'{item_name}'", "text-amber-300")
-        return (f"{row['match_count']} vault items match '{item_name}': "
-                "rename so exactly one exists", "text-amber-300")
-    if state == "locked":
-        return "vault locked: unlock it in Vaultwarden", "text-amber-300"
-    if state == "unreachable":
-        return ("vault unreachable: check the URL in Settings",
-                "text-red-400")
-    return "vault not configured (Settings)", "text-red-400"
-
-
-def setup_recipe_cell(row: dict) -> tuple[str, str]:
-    """One task's recipe cell: (text, css color class). Auto-only: a
-    manual task runs without a recipe (the same rule as the
-    missing-recipe warning)."""
-    if row["recipe"] == "present":
-        return "recipe present", "text-green-400"
-    if row["recipe"] == "manual":
-        return "manual task: no recipe needed", "text-slate-400"
-    return "recipe missing", "text-amber-300"
-
-
-def setup_login_cell(row: dict) -> tuple[str, str]:
-    """One task's login-block cell: (text, css color class)."""
-    if row["login"] == "blocked":
-        return "login blocked", "text-red-400"
-    if row["login"] == "pending":
-        return "login pending", "text-amber-300"
-    return "login ok", "text-green-400"
-
-
-def render_setup_result(result: dict):
-    """The Check setup result dialog (O4): the vault line, the catalog
-    line, and one row per task (vault item / recipe / login-block
-    cells; a no-tasks state for an empty filtered set). Returns the
-    dialog - the handler keeps it to close the previous panel before
-    the next check (one dialog at a time)."""
-    with ui.dialog() as dialog:
-        dialog.open()
-        with ui.column().classes("w-[640px] gap-2"):
-            ui.label("Check setup").classes("text-h6")
-            vault_text, vault_css = setup_vault_line(result["vault"])
-            ui.label(vault_text).classes(f"m-2 {vault_css}") \
-                .mark("setup-vault")
-            catalog_text, catalog_css = setup_catalog_line(
-                result["catalog"])
-            ui.label(catalog_text).classes(f"m-2 {catalog_css}") \
-                .mark("setup-catalog")
-            with ui.column().classes("w-full gap-1"):
-                if not result["tasks"]:
-                    ui.label("No tasks in the filtered set") \
-                        .classes("text-slate-400").mark("setup-no-tasks")
-                for row in result["tasks"]:
-                    with ui.row().classes("w-full items-center gap-3"):
-                        ui.label(f"#{row['id']} · {row['task']}") \
-                            .classes("w-52")
-                        item_text, item_css = setup_vault_cell(row)
-                        ui.label(item_text).classes(
-                            f"w-80 text-sm {item_css}") \
-                            .mark(f"setup-vault-{row['id']}")
-                        recipe_text, recipe_css = setup_recipe_cell(row)
-                        ui.label(recipe_text).classes(
-                            f"text-sm {recipe_css}") \
-                            .mark(f"setup-recipe-{row['id']}")
-                        login_text, login_css = setup_login_cell(row)
-                        ui.label(login_text).classes(
-                            f"text-sm {login_css}") \
-                            .mark(f"setup-login-{row['id']}")
-    return dialog
 
 
 def _default_run(db: Database):
@@ -640,7 +461,10 @@ def register_dashboard(db: Database, orchestrator: Orchestrator,
         if redirect is not None:
             return redirect
         build_layout(active="Dashboard",
-                     daemon_running=scheduler.scheduler.running)
+                     daemon_running=scheduler.scheduler.running,
+                     db=db)
+        ui.label("Dashboard").classes("text-h5 font-bold") \
+            .mark("content-title")
 
         # ---- KPI strip (above the toolbar) --------------------------------
         # Three cards: task counts, downloads in the last 30 days, and the
@@ -663,30 +487,73 @@ def register_dashboard(db: Database, orchestrator: Orchestrator,
         kpi_next.kpi_value.mark("kpi-next-value")
 
         services = sorted({t["service"] for t in db.list_tasks()})
-        service_select = ui.select(["All"] + services, value="All",
-                                   label="Service").mark("service-filter")
-        status_select = ui.select(["All"] + list(STATUSES), value="All",
-                                  label="Status").mark("status-filter")
         rows = build_rows(db, scheduler)
         waiting = sum(1 for r in rows if r["status"] == "waiting")
-        waiting_badge = ui.badge(f"{waiting} waiting",
-                                 color="orange" if waiting else "grey")
-        run_filtered_btn = ui.button("Run (filtered)", icon="play_arrow").mark("run-filtered")
-        add_task_btn = ui.button(icon="add").mark("add-task")
-        with add_task_btn:
-            ui.tooltip("Add task")
-        check_setup_btn = ui.button("Check setup",
-                                    icon="health_and_safety") \
-            .mark("check-setup")
-        with check_setup_btn:
-            ui.tooltip("Check the setup: vault, catalog, and each "
-                       "task's readiness")
-        ui.space()
+
+        # ---- Toolbar row (below the KPI strip) ---------------------------
+        # One full-width row grouped by filter scope: A) the set-defining
+        # filters (service/status selects, the filtered-set queued badge),
+        # B) the set-consuming action (Run filtered) next to them, C) the
+        # filter-independent action parked at the right edge (Add task, an
+        # icon button). The system-wide setup check lives in the shared
+        # header's System pill (layout.build_layout with db).
+        with ui.row().classes("w-full items-center gap-3"):
+            service_select = ui.select(["All"] + services, value="All",
+                                       label="Service").classes("w-52") \
+                .mark("service-filter")
+            status_select = ui.select(["All"] + list(STATUSES), value="All",
+                                      label="Status").classes("w-40") \
+                .mark("status-filter")
+            waiting_badge = ui.badge(f"{waiting} queued",
+                                     color="orange" if waiting else "grey")
+            run_filtered_btn = ui.button("Run filtered", icon="play_arrow") \
+                .mark("run-filtered")
+            ui.space()
+            add_task_btn = ui.button(icon="add").mark("add-task")
+            with add_task_btn:
+                ui.tooltip("Add task")
 
         table = ui.table(columns=COLUMNS, rows=rows).classes("w-full")
         table.add_slot("body", ROW_BODY)
 
-        pane = LogPane(orchestrator)
+        # ---- Log section (level-aware views, UI redesign) ----------------
+        # A "Logs" title with the error/warning counts, the view tabs
+        # (All / Errors (n) / Warnings (m)), the Copy action (copies the
+        # active view's retained lines), and the level-aware pane that
+        # follows the selected run: all lines, errors only, warnings only.
+        with ui.row().classes("w-full items-center gap-3"):
+            ui.label("Logs").classes("text-h6").mark("log-title")
+            log_counts = ui.label("").classes(
+                "text-xs text-slate-400").mark("log-counts")
+            ui.space()
+            copy_btn = ui.button(icon="content_copy").mark("log-copy")
+            with copy_btn:
+                ui.tooltip("Copy the visible log lines")
+        with ui.tabs().classes("w-full") as log_tabs:
+            ui.tab("all", label="All").mark("log-tab-all")
+            log_tab_err = ui.tab("error", label="Errors (0)") \
+                .mark("log-tab-error")
+            log_tab_warn = ui.tab("warning", label="Warnings (0)") \
+                .mark("log-tab-warning")
+        pane = LogPane(orchestrator, with_levels=True)
+        pane.log.mark("log-view-all")
+        pane.log_error.mark("log-view-error")
+        pane.log_warning.mark("log-view-warning")
+        log_tabs.on_value_change(
+            lambda e: pane.set_view(e.value or "all"))
+
+        def on_copy(_e) -> None:
+            """Copy the active log view's retained lines to the
+            clipboard (the pane keeps the per-view line lists)."""
+            view = log_tabs.value or "all"
+            lines = pane.lines[view]
+            if lines:
+                ui.clipboard.write("\n".join(lines))
+                ui.notify(f"Copied {len(lines)} log line(s)")
+            else:
+                ui.notify("No log lines to copy", type="warning")
+
+        copy_btn.on("click", on_copy)
 
         def refresh_log() -> None:
             """Follow the run the pane should show (D2.2/D2.3 live log):
@@ -700,68 +567,16 @@ def register_dashboard(db: Database, orchestrator: Orchestrator,
 
         refresh_log()
 
-        # ---- Step screenshots of the followed run -------------------------
-        # The run's step thumbnails (D4.1b also shows them in the task
-        # detail's run expansion; the dashboard strip is the at-a-glance
-        # view the operator asked for): the followed run's PageStatus
-        # screenshots as a compact row, rebuilt only when the followed
-        # run or its step rows change, so the strip fills in live while a
-        # run is in progress. A thumbnail click opens the full image in a
-        # dialog (a plain element handler - the strip is built from real
-        # NiceGUI elements, not a slot template, so no CustomEvent is
-        # needed).
-        steps_box = ui.column().classes("w-full")
-        steps_sig = {"sig": None}
-
-        def open_shot(url: str) -> None:
-            """Thumbnail click -> the full image in a dialog."""
-            with ui.dialog() as dlg:
-                dlg.open()
-                ui.image(url).classes("max-h-[80vh]")
-
-        def render_steps() -> None:
-            """Rebuild the strip when the followed run or its step rows
-            changed (the signature: the run id + the PageStatus ids)."""
-            run_id = pane.selected_run_id
-            rows = db.list_page_status(run_id) if run_id is not None else []
-            sig = (run_id, tuple(r["id"] for r in rows))
-            if sig == steps_sig["sig"]:
-                return
-            steps_sig["sig"] = sig
-            steps_box.clear()
-            shots = []
-            for r in rows:
-                url = runfile_url(r["screenshot_path"])
-                if url:
-                    shots.append((r["step_number"], url))
-            if not shots:
-                return
-            with steps_box:
-                ui.label(f"Steps · Run {run_id}").classes("text-h6") \
-                    .mark("step-thumbs-label")
-                with ui.row().classes("items-end gap-2 step-thumbs") \
-                        .mark("step-thumbs"):
-                    for step_no, url in shots:
-                        with ui.column().classes("items-center gap-1"):
-                            ui.image(url).classes(
-                                "h-20 cursor-pointer rounded") \
-                                .on("click", lambda _e, u=url: open_shot(u))
-                            ui.label(
-                                str(step_no if step_no is not None else "—")
-                            ).classes("text-xs text-slate-400")
-
-        render_steps()
-
         def refresh() -> None:
-            """DB poll (~2 s): rebuild the table and the waiting badge,
-            re-point the log pane at the run it should follow, and refresh
-            the step strip of the followed run."""
+            """DB poll (~2 s): rebuild the table, the queued badge, and
+            the KPI strip, re-point the log pane at the run it should
+            follow, and refresh the log section's counts and tab labels."""
             rows = build_rows(db, scheduler,
                               service=service_select.value or "All",
                               status=status_select.value or "All")
             table.rows = rows
             waiting = sum(1 for r in rows if r["status"] == "waiting")
-            waiting_badge.set_text(f"{waiting} waiting")
+            waiting_badge.set_text(f"{waiting} queued")
             waiting_badge.props(
                 f"color={'orange' if waiting else 'grey'}")
             data = kpi_data(db, scheduler)
@@ -769,7 +584,11 @@ def register_dashboard(db: Database, orchestrator: Orchestrator,
             set_kpi(kpi_downloads, *data["downloads"])
             set_kpi(kpi_next, *data["next_run"])
             refresh_log()
-            render_steps()
+            log_counts.set_text(
+                f"{pane.error_count} errors · "
+                f"{pane.warning_count} warnings")
+            log_tab_err.set_label(f"Errors ({pane.error_count})")
+            log_tab_warn.set_label(f"Warnings ({pane.warning_count})")
 
         service_select.on_value_change(lambda _e: refresh())
         status_select.on_value_change(lambda _e: refresh())
@@ -790,7 +609,7 @@ def register_dashboard(db: Database, orchestrator: Orchestrator,
                  js_handler="(event) => emit(event.detail)")
 
         def on_run_filtered(_e) -> None:
-            """Toolbar Run (filtered): enqueue every *enabled* task in the
+            """Toolbar Run filtered: enqueue every *enabled* task in the
             filtered set (D3.2). The global semaphore serializes the runs;
             disabled and already-active tasks are skipped and reported."""
             rows = build_rows(db, scheduler,
@@ -827,34 +646,6 @@ def register_dashboard(db: Database, orchestrator: Orchestrator,
             open_task_dialog(db, scheduler, refresh)
 
         add_task_btn.on("click", on_add_task)
-
-        setup_dialog = None
-
-        async def on_check_setup(_e) -> None:
-            """Toolbar Check setup (O4): the aggregated "what is wrong"
-            answer for an upgraded install (the wizard auto-completes
-            on those). The checks run in a worker thread - one vault
-            status check, then one bounded item search per task (the
-            O1 vault_item_check helper, match state only, never
-            credential values), the per-task recipe/login states, and
-            the bounded catalog fetch - and render as a result dialog.
-            The button shows a loading state while the checks are in
-            flight; a second click closes the previous panel first
-            (one dialog at a time)."""
-            nonlocal setup_dialog
-            check_setup_btn.props("loading")
-            try:
-                result = await asyncio.to_thread(
-                    run_setup_check, db,
-                    service_select.value or "All",
-                    status_select.value or "All")
-            finally:
-                check_setup_btn.props(remove="loading")
-            if setup_dialog is not None:
-                setup_dialog.close()
-            setup_dialog = render_setup_result(result)
-
-        check_setup_btn.on("click", on_check_setup)
 
         # New-task deep link (the recipe catalog's "New task" action, W3):
         # ?new_task=<service> opens the create dialog with the service

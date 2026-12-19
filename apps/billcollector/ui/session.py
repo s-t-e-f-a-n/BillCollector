@@ -346,7 +346,7 @@ def register_session(db: Database) -> None:
         redirect = require_auth(request)
         if redirect is not None:
             return redirect
-        build_layout()
+        build_layout(db=db)
         run = db.get_run(run_id)
         if run is None:
             ui.label(f"Unknown run id: {run_id} (404)").classes("text-rose-400")

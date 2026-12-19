@@ -219,7 +219,7 @@ def register_recipe_index(db: Database) -> None:
         redirect = require_auth(request)
         if redirect is not None:
             return redirect
-        build_layout(active="Recipes")
+        build_layout(active="Recipes", db=db)
 
         ui.label("Recipes").classes("text-h5 font-bold")
 

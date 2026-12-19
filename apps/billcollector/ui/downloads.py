@@ -169,7 +169,7 @@ def register_downloads(db: Database, orchestrator: Orchestrator) -> None:
         redirect = require_auth(request)
         if redirect is not None:
             return redirect
-        build_layout(active="Downloads")
+        build_layout(active="Downloads", db=db)
 
         rows = build_download_rows(db)
         options = {"All": None}

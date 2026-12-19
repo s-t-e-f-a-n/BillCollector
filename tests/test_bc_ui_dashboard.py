@@ -45,17 +45,27 @@ Manual task mode (5c) is pinned at the row level: a manual task's row
 carries the ``manual`` flag (the body slot renders the teal **Manual**
 badge from it) and a waiting manual run's ``status_label`` reads
 **Session** (the status badge's text - a live session, not a stuck
-pause) while an auto waiting row stays ``waiting``; the rows keep
+pause) while an auto waiting row reads ``paused``; the rows keep
 their service/user position (the standing constraint).
 
-Re-plan C4 (O4) adds the toolbar **Check setup** action: the checks
-run in a worker thread (the stubs are patched on the dashboard module
-- one vault status check, then the O1 ``vault_item_check`` per task -
-plus ``catalog.fetch_index_full``), so the tests yield until the
-result dialog appears and pin the daemon lines (vault, catalog), the
-per-task vault/recipe/login cells (including the auto-only recipe
-rule and the locked/unreachable/no-URL soft states), the env
-restore, the filter behavior, and the empty-set state; ``run_setup_check``
+The dashboard UI redesign is pinned too: the health-based Status badge
+(running / Session / paused / ok / failed / idle, with its color),
+the two-line Last-run and Session cells, the ``queued`` badge, the
+prefix-free countdown, and the level-aware log section (All / Errors /
+Warnings tabs with live counts, a Copy action, and the
+``classify_level`` markers).
+
+Re-plan C4 (O4) added the aggregated setup check; the redesign moved
+it out of the toolbar into the shared header's **System** pill
+(system-wide, all tasks, in the ``setup_check`` module). The checks
+run in a worker thread (the stubs are patched on the ``setup_check``
+module - one vault status check, then the O1 ``vault_item_check`` per
+task - plus ``catalog.fetch_index_full``), so the tests yield until
+the result dialog appears and pin the daemon lines (vault, catalog),
+the per-task vault/recipe/login cells (including the auto-only recipe
+rule and the locked/unreachable/no-URL soft states), the env restore,
+the system-wide scope (the pill ignores the row filters), the
+no-tasks state, and the pill's green/amber summary; ``run_setup_check``
 itself is pinned against a direct temp DB."""
 
 import asyncio
@@ -78,10 +88,12 @@ from billcollector.db import Database  # noqa: E402
 from billcollector.orchestrator import Orchestrator  # noqa: E402
 from billcollector.scheduler import TaskScheduler  # noqa: E402
 from billcollector.ui import auth  # noqa: E402
-from billcollector.ui import dashboard as dash  # noqa: E402
 from billcollector.ui import session as ui_session  # noqa: E402
+from billcollector.ui import setup_check as sc  # noqa: E402
 from billcollector.ui.dashboard import (  # noqa: E402
-    _countdown, kpi_data, next_run, next_run_countdown,
+    _countdown, kpi_data, next_run, next_run_countdown)
+from billcollector.ui.logpane import classify_level  # noqa: E402
+from billcollector.ui.setup_check import (  # noqa: E402
     run_setup_check, setup_catalog_line, setup_login_cell,
     setup_recipe_cell, setup_vault_cell, setup_vault_line)
 from billcollector.vault import VaultAPIError  # noqa: E402
@@ -264,15 +276,14 @@ def test_next_run_reads_the_live_jobstore():
 
 
 def test_countdown_formats_and_floors_at_zero():
-    """``_countdown`` renders ``in HH:MM:SS`` and never goes negative (a
-    fire time in the past - between jobstore read and poll - reads
-    zero)."""
-    assert _countdown(datetime.now() - timedelta(minutes=5)) == \
-        "in 00:00:00"
+    """``_countdown`` renders ``HH:MM:SS`` (no "in" prefix, UI
+    redesign) and never goes negative (a fire time in the past -
+    between jobstore read and poll - reads zero)."""
+    assert _countdown(datetime.now() - timedelta(minutes=5)) == "00:00:00"
     future = datetime.now() + timedelta(hours=2, minutes=3, seconds=4)
     # The clock moves between the two now() calls, so the seconds field
     # can drop by one.
-    assert _countdown(future) in ("in 02:03:03", "in 02:03:02")
+    assert _countdown(future) in ("02:03:03", "02:03:02")
 
 
 def test_kpi_data_counts_tasks_windowed_downloads_and_next_run():
@@ -330,18 +341,25 @@ def test_kpi_data_counts_tasks_windowed_downloads_and_next_run():
             sched_mod._run_callback = None
             db.close()
 
-        assert data["tasks"] == ("2/3", "1 running · 1 waiting")
+        assert data["tasks"] == ("2/3", "1 running · 1 queued")
         assert data["downloads"][0] == "1"
         assert data["downloads"][1] == dl_new_date
-        assert data["next_run"][0].startswith("in ")
-        assert data["next_run"][1] in ("svc / u1", "svc / u2")
+        # The next-run value is a bare HH:MM:SS countdown (UI redesign).
+        parts = data["next_run"][0].split(":")
+        assert len(parts) == 3
+        assert all(part.isdigit() for part in parts)
+        # The next-run sub carries the fire date + the task (UI
+        # redesign): "<Mon DD> - service / user".
+        assert data["next_run"][1].split(" - ")[1] in ("svc / u1",
+                                                       "svc / u2")
+        datetime.strptime(data["next_run"][1].split(" - ")[0], "%b %d")
     finally:
         tmp.cleanup()
 
 
 async def test_kpi_strip_renders_the_seed_state(user, testdb, tmp_path):
     """The KPI strip renders the seed state (the dark-theme plan's D3):
-    2/3 tasks with the running/waiting breakdown, the single in-window
+    2/3 tasks with the running/queued breakdown, the single in-window
     download with its date, and no countdown (the scheduler started
     before any task existed, so no live job). The marked value labels
     are what the ~2 s poll updates in place."""
@@ -353,7 +371,7 @@ async def test_kpi_strip_renders_the_seed_state(user, testdb, tmp_path):
     (kpi_downloads,) = user.find(marker="kpi-downloads").elements
     (kpi_next,) = user.find(marker="kpi-next").elements
     assert kpi_tasks.kpi_value.text == "2/3"
-    assert kpi_tasks.kpi_sub.text == "1 running · 1 waiting"
+    assert kpi_tasks.kpi_sub.text == "1 running · 1 queued"
     (dl,) = testdb.list_downloads()
     assert kpi_downloads.kpi_value.text == "1"
     assert kpi_downloads.kpi_sub.text == dl["created_at"][:10]
@@ -376,19 +394,29 @@ async def test_one_row_per_task_sorted_and_populated(user, testdb, tmp_path):
     assert all(r["next_run"] == "—" for r in rows)
 
     idle_row, waiting_row, running_row = rows
-    assert "profile missing" in waiting_row["session"]
-    # The active run has no result yet: the last-run cell says running.
-    assert running_row["last_run"].endswith("· running")
-    assert running_row["session"].endswith("last used "
-                                           + running_row["last_run"][:10])
-    # The finished run: its started_at date + result; the download's
-    # filename + date.
-    assert idle_row["last_run"].endswith("· success")
+    # Two-line Session cell: the profile state on top (UI redesign).
+    assert waiting_row["session"] == "Profile missing"
+    # The active run has no result yet: the last-run sub line says
+    # running (the main line is the timestamp).
+    assert running_row["last_run_sub"] == "running"
+    assert running_row["session_sub"].startswith(
+        "last used " + running_row["last_run"][:10])
+    # The finished run: its started_at timestamp + result; the
+    # download's filename + date.
+    assert idle_row["last_run_sub"] == "success"
     assert idle_row["last_run"].startswith(
         testdb.get_run(seed["run_idle"])["started_at"][:10] + " ")
     assert idle_row["last_download"].startswith("invoice-a.pdf · ")
-    # The waiting badge counts the waiting rows of the unfiltered table.
-    await user.should_see("1 waiting")
+    # The health-based Status badge (UI redesign): resting rows show
+    # the newest run's result, live rows the live state.
+    assert (idle_row["status_label"], idle_row["status_color"]) \
+        == ("ok", "green")
+    assert (waiting_row["status_label"],
+            waiting_row["status_color"]) == ("paused", "orange")
+    assert (running_row["status_label"],
+            running_row["status_color"]) == ("running", "blue")
+    # The queued badge counts the waiting rows of the unfiltered table.
+    await user.should_see("1 queued")
     # The Login column (C7): no recipe file resolves for the seeded
     # services, so every unblocked row reports the legacy kind.
     assert all(r["login"] == "legacy" for r in rows)
@@ -440,8 +468,9 @@ async def test_login_column_reports_the_recipe_kind_and_budget_states(
 async def test_last_run_cell_appends_the_collection_outcome(user, testdb,
                                                              tmp_path):
     """A finalized run with a collection outcome appends it to the
-    last-run cell (C4, A6); the NULL-outcome rows of the shared seed
-    stay result-only (``endswith("· success")`` in
+    last-run sub line (C4, A6; the two-line cell, UI redesign); the
+    NULL-outcome rows of the shared seed stay result-only (the
+    ``last_run_sub == "success"`` assert in
     ``test_one_row_per_task_sorted_and_populated``)."""
     seed = _seed(testdb, tmp_path)
     testdb.update_run(seed["run_idle"], collection_outcome="proved_empty")
@@ -449,7 +478,7 @@ async def test_last_run_cell_appends_the_collection_outcome(user, testdb,
     await user.open("/")
 
     idle_row = next(r for r in _table_rows(user) if r["id"] == seed["idle"])
-    assert idle_row["last_run"].endswith("· success · proved_empty")
+    assert idle_row["last_run_sub"] == "success · proved_empty"
 
 
 async def test_service_filter_narrows_the_rows(user, testdb, tmp_path):
@@ -462,8 +491,9 @@ async def test_service_filter_narrows_the_rows(user, testdb, tmp_path):
     # The filtered rows keep their service/user position (the waiting
     # task does not jump to the top).
     assert [r["task"] for r in rows] == ["svc-a / user1", "svc-a / user2"]
-    # The waiting row survives the filter: the badge stays at one.
-    await user.should_see("1 waiting")
+    # The waiting row survives the filter: the queued badge stays at
+    # one.
+    await user.should_see("1 queued")
     assert all(r["service"] == "svc-a" for r in rows)
 
 
@@ -476,7 +506,7 @@ async def test_status_filter_narrows_the_rows_and_badge(user, testdb, tmp_path):
     rows = _table_rows(user)
     assert [r["task"] for r in rows] == ["svc-b / user1"]
     assert [r["status"] for r in rows] == ["running"]
-    await user.should_see("0 waiting")
+    await user.should_see("0 queued")
 
 
 async def test_row_click_navigates_to_the_task_detail(user, testdb, tmp_path):
@@ -526,36 +556,66 @@ async def test_log_pane_repoints_to_a_run_started_after_the_page_load(
     await user.should_see("fresh run line", retries=10)
 
 
-async def test_step_strip_shows_the_followed_run_screenshots(
-        user, testdb, tmp_path):
-    """The step strip below the log pane (the at-a-glance view of the
-    followed run's steps, the task detail's run expansion carries the
-    full table): the PageStatus screenshots with their step numbers; a
-    thumbnail click opens the full image in a dialog."""
-    seed = _seed(testdb, tmp_path)
-    run = seed["run_running"]
-    run_dir = config.RUN_DIR / str(run)
-    run_dir.mkdir(parents=True, exist_ok=True)
-    (run_dir / "step_3.png").write_bytes(b"png-dash")
-    testdb.insert_page_status(run, 3, locator_action='{"step": 3}',
-                              screenshot_path=str(run_dir / "step_3.png"))
-    testdb.insert_page_status(run, 4, locator_action='{"step": 4}')
+def test_classify_level_uses_the_content_markers():
+    """``classify_level`` (UI redesign): the content markers are
+    case-insensitive, an error beats a warning on the same line, and a
+    line without markers is info (the pane receives raw runner stdout,
+    some of it without a level token)."""
+    assert classify_level(
+        "2026-12-19 00:00:00,000 billcollector.runner ERROR step failed") \
+        == "error"
+    assert classify_level("Traceback (most recent call last):") == "error"
+    assert classify_level("Exception in thread 'main'") == "error"
+    assert classify_level("WARNING: retrying in 5s") == "warning"
+    assert classify_level("warning: an error occurred") == "error"
+    assert classify_level("daemon boot") == "info"
 
+
+async def test_log_section_shows_level_tabs_counts_and_copy(
+        user, testdb, tmp_path):
+    """The level-aware log section (UI redesign): the Logs title's
+    running counts, the All / Errors (n) / Warnings (m) tab labels, the
+    level views (the selected tab un-hides its pane), and the Copy
+    action (copies the active view's lines, the notify reports the
+    count)."""
+    seed = _seed(testdb, tmp_path)
+    # The followed run's log carries one error and one warning line
+    # (content-marker classification, not a level token).
+    seed["log"].write_text(
+        "daemon boot\n"
+        "2026-12-19 00:00:00,000 billcollector.runner ERROR step failed\n"
+        "2026-12-19 00:00:01,000 billcollector.runner WARNING retrying\n"
+        "line two\n",
+        encoding="utf-8")
     await _login(user, testdb)
     await user.open("/")
 
-    await user.should_see(f"Steps · Run {run}")
-    (img,) = user.find(kind=ui.image).elements
-    # Only the step with a screenshot is rendered (the runfiles tree
-    # holds the file, so the URL maps).
-    assert img.source == f"/runfiles/{run}/step_3.png"
-    # The step number labels the thumbnail.
-    labels = user.find(kind=ui.label).elements
-    assert any(label.text == "3" for label in labels)
-    # The thumbnail click opens the full image in a dialog (a second
-    # ui.image with the same source).
-    user.find(kind=ui.image).click()
-    assert len(user.find(kind=ui.image).elements) == 2
+    # The first ~2 s poll refreshes the counts and the tab labels.
+    await user.should_see("1 errors · 1 warnings", retries=10)
+    await user.should_see("Errors (1)", retries=10)
+    await user.should_see("Warnings (1)", retries=10)
+
+    # Three panes (all / errors / warnings): only the All view shows
+    # before a tab is picked.
+    (all_log,) = user.find(marker="log-view-all").elements
+    (err_log,) = user.find(marker="log-view-error").elements
+    (warn_log,) = user.find(marker="log-view-warning").elements
+    assert "hidden" not in all_log.classes
+    assert "hidden" in err_log.classes
+    assert "hidden" in warn_log.classes
+
+    # The Errors tab un-hides its pane (and hides the others).
+    user.find(marker="log-tab-error").click()
+    await _wait(lambda: "hidden" not in err_log.classes,
+                "the Errors pane was not shown")
+    assert "hidden" in all_log.classes
+    assert "hidden" in warn_log.classes
+
+    # Copy copies the active view's retained lines (the Errors view:
+    # one line).
+    user.find(marker="log-copy").click()
+    await _wait(lambda: user.notify.contains(
+        "Copied 1 log line(s)"), "the Copy notify did not appear")
 
 
 async def test_run_now_calls_start_run(user, testdb, tmp_path, monkeypatch):
@@ -1103,10 +1163,10 @@ async def test_manual_rows_carry_the_badge_flag_and_the_session_status_label(
     """Manual task mode (5c): the row's ``manual`` flag feeds the body
     slot's teal **Manual** badge, and a waiting manual run's
     ``status_label`` reads **Session** (the status badge's text - a
-    live session, not a stuck pause) while an auto waiting row stays
-    ``waiting`` and an idle manual row keeps its bare status label;
-    the rows keep their service/user position (the standing
-    constraint)."""
+    live session, not a stuck pause) while an auto waiting row reads
+    ``paused`` and an idle manual row reads ``idle`` (the health-based
+    badge, UI redesign); the rows keep their service/user position
+    (the standing constraint)."""
     _seed(testdb, tmp_path)
     manual_waiting = testdb.create_task(
         "svc-a", "user3", enabled=False, mode="manual")
@@ -1129,22 +1189,30 @@ async def test_manual_rows_carry_the_badge_flag_and_the_session_status_label(
     # reads Session.
     mrow = by_task["svc-a / user3"]
     assert mrow["status"] == "waiting"
-    assert mrow["status_label"] == "Session"
+    assert (mrow["status_label"], mrow["status_color"]) \
+        == ("Session", "orange")
     assert mrow["manual"] is True
-    # The auto waiting seed row stays "waiting" (the label change is
+    # The auto waiting seed row reads "paused" (the Session label is
     # manual-only).
     arow = by_task["svc-a / user2"]
     assert arow["status"] == "waiting"
-    assert arow["status_label"] == "waiting"
+    assert (arow["status_label"], arow["status_color"]) \
+        == ("paused", "orange")
     assert arow["manual"] is False
-    # An idle manual row carries the flag but keeps its bare status
+    # An idle manual row carries the flag but keeps the resting health
     # label (Session is the waiting state's label, not the mode's).
     irow = by_task["svc-b / user2"]
     assert irow["manual"] is True
     assert irow["status"] == "idle"
-    assert irow["status_label"] == "idle"
-    # The auto rows never carry the flag.
+    assert (irow["status_label"], irow["status_color"]) == ("idle", "grey")
+    # The resting auto rows show the newest run's result (UI redesign):
+    # the idle seed row's finished run reads ok, the running seed row
+    # the live state; the auto rows never carry the flag.
     assert by_task["svc-a / user1"]["manual"] is False
+    assert by_task["svc-a / user1"]["status_label"] == "ok"
+    assert by_task["svc-a / user1"]["status_color"] == "green"
+    assert (by_task["svc-b / user1"]["status_label"],
+            by_task["svc-b / user1"]["status_color"]) == ("running", "blue")
     assert by_task["svc-b / user1"]["manual"] is False
 
 
@@ -1159,7 +1227,7 @@ def _stub_vault_unlocked(monkeypatch) -> tuple[list, list]:
     was called with. Returns ``(item_calls, status_calls)``."""
     status_calls = []
     monkeypatch.setattr(
-        dash, "bitwarden_api_check_status",
+        sc, "bitwarden_api_check_status",
         lambda url: status_calls.append(url) or (True, "unlocked"))
     item_calls = []
 
@@ -1171,7 +1239,7 @@ def _stub_vault_unlocked(monkeypatch) -> tuple[list, list]:
             return {"state": "missing", "match_count": 0}
         return {"state": "multiple", "match_count": 2}
 
-    monkeypatch.setattr(dash, "vault_item_check", fake_check)
+    monkeypatch.setattr(sc, "vault_item_check", fake_check)
     return item_calls, status_calls
 
 
@@ -1200,16 +1268,17 @@ def _marker_absent(user, marker: str) -> bool:
 
 
 async def _wait_setup(user) -> None:
-    """Poll until the Check setup panel appeared: the handler is async
-    (the checks run in a worker thread), so the test yields control
-    until the dialog lands."""
+    """Poll until the setup check panel appeared (opened by the
+    header's System pill): the handler is async (the checks run in a
+    worker thread), so the test yields control until the dialog
+    lands."""
     def ready() -> bool:
         try:
             user.find(marker="setup-vault")
             return True
         except AssertionError:
             return False
-    await _wait(ready, "the Check setup panel did not appear")
+    await _wait(ready, "the setup check panel did not appear")
 
 
 def test_setup_panel_state_words():
@@ -1284,11 +1353,11 @@ def test_run_setup_check_shapes_the_result(tmp_path, monkeypatch):
         monkeypatch.delenv("BW_API_HOST", raising=False)
         status_calls = []
         monkeypatch.setattr(
-            dash, "bitwarden_api_check_status",
+            sc, "bitwarden_api_check_status",
             lambda url: status_calls.append(url) or (True, "unlocked"))
         item_calls = []
         monkeypatch.setattr(
-            dash, "vault_item_check",
+            sc, "vault_item_check",
             lambda api_url, service, user, status=None:
                 item_calls.append((service, status))
                 or {"state": "ok", "match_count": 1})
@@ -1296,7 +1365,7 @@ def test_run_setup_check_shapes_the_result(tmp_path, monkeypatch):
                                             {"service": "b"}])
         recipe = tmp_path / "r.yaml"
         recipe.write_text("services: []\n", encoding="utf-8")
-        monkeypatch.setattr(dash, "resolve_recipe_path",
+        monkeypatch.setattr(sc, "resolve_recipe_path",
                             lambda stored, service: str(recipe))
         auto = db.create_task("cs-ag", "u1", enabled=True)
         manual = db.create_task("cs-agm", "u1", enabled=True,
@@ -1340,7 +1409,7 @@ async def test_check_setup_renders_the_aggregated_states(user, testdb,
         return (str(recipe) if service == "svc-a"
                 else str(tmp_path / "nope.yaml"))
 
-    monkeypatch.setattr(dash, "resolve_recipe_path", fake_recipe_path)
+    monkeypatch.setattr(sc, "resolve_recipe_path", fake_recipe_path)
     ok_id = testdb.create_task("svc-a", "u1", enabled=True)
     missing_id = testdb.create_task("svc-b", "u1", enabled=True)
     multi_id = testdb.create_task("svc-c", "u1", enabled=True)
@@ -1351,7 +1420,7 @@ async def test_check_setup_renders_the_aggregated_states(user, testdb,
     await _login(user, testdb)
     await user.open("/")
 
-    user.find(marker="check-setup").click()
+    user.find(marker="system-pill").click()
     await _wait_setup(user)
 
     assert status_calls == [VAULT_URL]
@@ -1389,10 +1458,10 @@ async def test_check_setup_locked_marks_every_task(user, testdb,
     (the soft-failure mix)."""
     monkeypatch.setenv("BW_API_URL", VAULT_URL)
     monkeypatch.delenv("BW_API_HOST", raising=False)
-    monkeypatch.setattr(dash, "bitwarden_api_check_status",
+    monkeypatch.setattr(sc, "bitwarden_api_check_status",
                         lambda url: (True, "locked"))
     item_calls = []
-    monkeypatch.setattr(dash, "vault_item_check",
+    monkeypatch.setattr(sc, "vault_item_check",
                         lambda *a, **k: item_calls.append(a) or None)
     _stub_catalog(monkeypatch, error="fetch failed: HTTP 404")
     first = testdb.create_task("cs-ld-a", "u1", enabled=True)
@@ -1400,7 +1469,7 @@ async def test_check_setup_locked_marks_every_task(user, testdb,
     await _login(user, testdb)
     await user.open("/")
 
-    user.find(marker="check-setup").click()
+    user.find(marker="system-pill").click()
     await _wait_setup(user)
 
     assert item_calls == []
@@ -1422,14 +1491,14 @@ async def test_check_setup_without_a_vault_url_is_soft(user, testdb,
     monkeypatch.delenv("BW_API_HOST", raising=False)
     status_calls = []
     monkeypatch.setattr(
-        dash, "bitwarden_api_check_status",
+        sc, "bitwarden_api_check_status",
         lambda url: status_calls.append(url) or (True, "unlocked"))
     _stub_catalog(monkeypatch, error="fetch failed: HTTP 404")
     task_id = testdb.create_task("cs-nv", "u1", enabled=True)
     await _login(user, testdb)
     await user.open("/")
 
-    user.find(marker="check-setup").click()
+    user.find(marker="system-pill").click()
     await _wait_setup(user)
 
     assert status_calls == []
@@ -1449,16 +1518,16 @@ async def test_check_setup_unreachable_vault(user, testdb, monkeypatch):
     def boom(url):
         raise VaultAPIError("connection failed")
 
-    monkeypatch.setattr(dash, "bitwarden_api_check_status", boom)
+    monkeypatch.setattr(sc, "bitwarden_api_check_status", boom)
     item_calls = []
-    monkeypatch.setattr(dash, "vault_item_check",
+    monkeypatch.setattr(sc, "vault_item_check",
                         lambda *a, **k: item_calls.append(a) or None)
     _stub_catalog(monkeypatch, error="fetch failed: HTTP 404")
     task_id = testdb.create_task("cs-un", "u1", enabled=True)
     await _login(user, testdb)
     await user.open("/")
 
-    user.find(marker="check-setup").click()
+    user.find(marker="system-pill").click()
     await _wait_setup(user)
 
     assert item_calls == []
@@ -1479,11 +1548,11 @@ async def test_check_setup_disabled_catalog_and_manual_task(user, testdb,
     fetch_calls = _stub_catalog(monkeypatch, error="fetch failed: HTTP 404")
     testdb.set_setting("recipe_catalog_enabled", "0")
     manual_id = testdb.create_task("cs-manual", "u1", enabled=True,
-                                   mode="manual")
+                                    mode="manual")
     await _login(user, testdb)
     await user.open("/")
 
-    user.find(marker="check-setup").click()
+    user.find(marker="system-pill").click()
     await _wait_setup(user)
 
     assert fetch_calls == []
@@ -1493,18 +1562,19 @@ async def test_check_setup_disabled_catalog_and_manual_task(user, testdb,
     assert recipe.text == "manual task: no recipe needed"
 
 
-async def test_check_setup_respects_the_filters(user, testdb, monkeypatch):
-    """The check covers the filtered set (the same filters Run
-    (filtered) uses): only the matching service's rows appear."""
+async def test_check_setup_is_system_wide(user, testdb, monkeypatch):
+    """The pill checks ALL tasks: the dashboard's row filters do not
+    narrow the check (the old filtered-set scoping went with the
+    toolbar button)."""
     monkeypatch.setenv("BW_API_URL", VAULT_URL)
     monkeypatch.delenv("BW_API_HOST", raising=False)
     status_calls = []
     monkeypatch.setattr(
-        dash, "bitwarden_api_check_status",
+        sc, "bitwarden_api_check_status",
         lambda url: status_calls.append(url) or (True, "unlocked"))
     item_calls = []
     monkeypatch.setattr(
-        dash, "vault_item_check",
+        sc, "vault_item_check",
         lambda api_url, service, user, status=None:
             item_calls.append(service)
             or {"state": "ok", "match_count": 1})
@@ -1515,31 +1585,31 @@ async def test_check_setup_respects_the_filters(user, testdb, monkeypatch):
     await user.open("/")
 
     _set_filter(user, "service-filter", "cs-f-keep")
-    user.find(marker="check-setup").click()
+    user.find(marker="system-pill").click()
     await _wait_setup(user)
 
-    assert item_calls == ["cs-f-keep"]
+    # Every task is checked, not just the filtered row set.
+    assert sorted(item_calls) == ["cs-f-drop", "cs-f-keep"]
     assert not _marker_absent(user, f"setup-vault-{keep}")
-    assert _marker_absent(user, f"setup-vault-{drop}")
+    assert not _marker_absent(user, f"setup-vault-{drop}")
 
 
-async def test_check_setup_empty_filtered_set(user, testdb, monkeypatch):
-    """An empty filtered set (a status filter matching no row): the
-    panel still renders the daemon lines plus the no-tasks state."""
+async def test_check_setup_no_tasks(user, testdb, monkeypatch):
+    """No tasks at all: the panel still renders the daemon lines plus
+    the no-tasks state (the check is system-wide, so there is no
+    filtered-set variant of it)."""
     monkeypatch.setenv("BW_API_URL", VAULT_URL)
     monkeypatch.delenv("BW_API_HOST", raising=False)
     _stub_vault_unlocked(monkeypatch)
     _stub_catalog(monkeypatch, entries=[{"service": "x"}])
-    testdb.create_task("cs-empty", "u1", enabled=True)
     await _login(user, testdb)
     await user.open("/")
 
-    _set_filter(user, "status-filter", "running")
-    user.find(marker="check-setup").click()
+    user.find(marker="system-pill").click()
     await _wait_setup(user)
 
     (label,) = user.find(marker="setup-no-tasks").elements
-    assert label.text == "No tasks in the filtered set"
+    assert label.text == "No tasks"
 
 
 async def test_check_setup_restores_the_environment(user, testdb,
@@ -1550,21 +1620,71 @@ async def test_check_setup_restores_the_environment(user, testdb,
     monkeypatch.setenv("BW_API_HOST", "env-host")
     testdb.set_setting("vault_api_url", VAULT_URL)
     testdb.set_setting("vault_api_host", "saved-host")
-    monkeypatch.setattr(dash, "bitwarden_api_check_status",
+    monkeypatch.setattr(sc, "bitwarden_api_check_status",
                         lambda url: (True, "unlocked"))
     monkeypatch.setattr(
-        dash, "vault_item_check",
+        sc, "vault_item_check",
         lambda *a, **k: {"state": "ok", "match_count": 1})
     _stub_catalog(monkeypatch, error="fetch failed: HTTP 404")
     testdb.create_task("cs-env", "u1", enabled=True)
     await _login(user, testdb)
     await user.open("/")
 
-    user.find(marker="check-setup").click()
+    user.find(marker="system-pill").click()
     await _wait_setup(user)
 
     assert os.environ["BW_API_URL"] == "http://env:6100"
     assert os.environ["BW_API_HOST"] == "env-host"
+
+
+async def test_system_pill_transitions_to_the_check_summary(
+        user, testdb, tmp_path, monkeypatch):
+    """The header's System pill (UI redesign): neutral ``System`` until
+    the first click, then the check's summary until the next click -
+    green ``System OK`` when nothing is wrong, amber ``N issues`` when
+    something is."""
+    monkeypatch.setenv("BW_API_URL", VAULT_URL)
+    monkeypatch.delenv("BW_API_HOST", raising=False)
+    monkeypatch.setattr(sc, "bitwarden_api_check_status",
+                        lambda url: (True, "unlocked"))
+    monkeypatch.setattr(
+        sc, "vault_item_check",
+        lambda *a, **k: {"state": "ok", "match_count": 1})
+    _stub_catalog(monkeypatch, entries=[{"service": "x"}])
+    recipe = tmp_path / "recipe.yaml"
+    recipe.write_text("services: []\n", encoding="utf-8")
+    monkeypatch.setattr(sc, "resolve_recipe_path",
+                        lambda stored, service: str(recipe))
+    testdb.create_task("sp-ok", "u1", enabled=True)
+    await _login(user, testdb)
+    await user.open("/")
+
+    (pill,) = user.find(marker="system-pill").elements
+    (pill_label,) = user.find(marker="system-pill-label").elements
+    assert pill_label.text == "System"
+
+    user.find(marker="system-pill").click()
+    await _wait_setup(user)
+    assert pill_label.text == "System OK"
+    assert "text-green-400" in " ".join(pill.classes)
+
+    # A blocked login plus a missing recipe make the next check amber.
+    bad_id = testdb.create_task("sp-bad", "u1", enabled=True)
+    testdb.conn.execute("UPDATE Task SET login_locked=1 WHERE id=?",
+                        (bad_id,))
+    testdb.conn.commit()
+    monkeypatch.setattr(
+        sc, "resolve_recipe_path",
+        lambda stored, service: str(recipe) if service == "sp-ok"
+        else str(tmp_path / "nope.yaml"))
+    user.find(marker="system-pill").click()
+    # The first panel's markers are still present, so _wait_setup would
+    # return before this second check lands: wait on the pill label.
+    await _wait(lambda: pill_label.text != "System OK",
+                "the pill label did not change to the second check's "
+                "summary")
+    assert pill_label.text == "2 issues"
+    assert "text-amber-400" in " ".join(pill.classes)
 
 
 if __name__ == "__main__":

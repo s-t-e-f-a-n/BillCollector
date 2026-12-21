@@ -13,4 +13,5 @@ browser/
 db/
 data/
 .bc.lock
+.nicegui/
 openwiki/.run.json

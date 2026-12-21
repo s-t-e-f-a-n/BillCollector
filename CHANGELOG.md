@@ -9,6 +9,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed
+
+- Validate all shipped recipes and require every named mock-portal regression
+  fixture without imposing a fixed catalog size. Preserve the Bourse Direct
+  exception to the mock-only shipped recipe policy.
+
 ### Security
 
 - Refresh the Ubuntu Noble `login` and `passwd` packages in the runtime image

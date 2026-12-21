@@ -11,22 +11,30 @@ shows the values); an invalid field writes nothing and notifies the
 failing keys' names; the git auto-commit switch round-trips
 ``true``/``false`` through the same Save; and the password change
 (its own action, not the single Save) validates length/match and then
-rejects the old password while accepting the new one.
+rejects the old password while accepting the new one. The W6 trigger-
+matrix hook is pinned too: a successful Save requests the setup
+check's background re-check (the re-check uses the just-saved vault
+URL, one status call, no navigation).
 """
 
+import asyncio
 import os
 import sys
+import time
 from pathlib import Path
 
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "apps"))
 
+from billcollector import catalog  # noqa: E402
 from billcollector.db import Database  # noqa: E402
 from billcollector.ui import auth  # noqa: E402
+from billcollector.ui import setup_check as sc  # noqa: E402
 
 GOOD_PASSWORD = "ui-test-pass-1"
 NEW_PASSWORD = "new-test-pass-9"
+VAULT_URL = "http://192.168.1.20:6100"
 
 # (key, value to save, value the Settings table must hold afterwards).
 TEXT_FIELDS = (
@@ -312,6 +320,59 @@ async def test_password_change_validates_length_and_match(user, testdb):
     user.find(marker="set-save-password").click()
     assert user.notify.contains("must match")
     assert auth.verify_password(GOOD_PASSWORD, auth.get_password_hash(testdb))
+
+
+async def _wait(predicate, message: str, timeout: float = 5.0) -> None:
+    """Poll until ``predicate()`` holds (the setup-check pass runs in a
+    worker thread, so the test yields until it settles)."""
+    deadline = time.monotonic() + timeout
+    while not predicate():
+        if time.monotonic() >= deadline:
+            raise AssertionError(message)
+        await asyncio.sleep(0.02)
+
+
+async def test_save_requests_the_background_setup_recheck(
+        user, testdb, monkeypatch):
+    """W6 trigger matrix (round 2, D2b): a successful Save requests the
+    setup check's background re-check - the re-check runs against the
+    just-saved vault URL (one status call, no other change) and the
+    page stays put (no navigation). The page-load pass (empty cache,
+    no vault URL yet) settles first with zero status calls."""
+    status_calls = []
+    monkeypatch.setattr(
+        sc, "bitwarden_api_check_status",
+        lambda url, deadline=None:
+            status_calls.append(url) or (True, "unlocked"))
+    monkeypatch.setattr(sc, "vault_item_check",
+                        lambda *a, **k: {"state": "ok", "match_count": 1})
+    monkeypatch.setattr(
+        catalog, "fetch_index_full",
+        lambda url, timeout=10, deadline=None:
+            ([], None, "2026-12-10T08:00:00+00:00", False))
+    await _login(user, testdb)
+    await user.open("/settings")
+
+    # Page load with the conftest-reset empty cache kicks one
+    # background pass; with no vault URL configured yet it makes no
+    # status call. Wait for it to settle so the save's re-check does
+    # not hit skip-if-busy.
+    await _wait(lambda: not sc.in_flight,
+                "the load-time pass did not settle")
+    assert status_calls == []
+
+    _field(user, "vault_api_url").value = VAULT_URL
+    user.find(marker="set-save").click()
+    assert user.notify.contains("Settings saved")
+
+    # The Save's hook requested exactly one background re-check, and
+    # it used the just-saved vault URL (not the environment).
+    await _wait(lambda: len(status_calls) == 1 and not sc.in_flight,
+                "the save did not trigger the background recheck")
+    assert status_calls == [VAULT_URL]
+
+    # No navigation: the settings page is still mounted.
+    assert user.find(marker="set-save").elements
 
 
 if __name__ == "__main__":

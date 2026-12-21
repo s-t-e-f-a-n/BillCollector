@@ -16,6 +16,7 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT / "apps"))
 
+from billcollector import config  # noqa: E402
 from billcollector.db import Database  # noqa: E402
 from billcollector.orchestrator import Orchestrator  # noqa: E402
 from billcollector.scheduler import TaskScheduler  # noqa: E402
@@ -41,5 +42,8 @@ ui_app.build_app(db, orchestrator, scheduler)
 nicegui_app.on_startup(startup)
 nicegui_app.on_shutdown(shutdown)
 
+# storage_secret (round 2 D6): enables app.storage.user, which the
+# collapsible-sidebar state persists into. Same wiring as production
+# (ui.app.start); in the simulation ui.run performs no server start.
 ui.run(host="127.0.0.1", port=8000, title="BillCollector",
-       show=False, reload=False)
+       show=False, reload=False, storage_secret=config.storage_secret())

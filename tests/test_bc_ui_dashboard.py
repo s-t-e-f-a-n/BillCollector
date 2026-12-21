@@ -51,9 +51,13 @@ their service/user position (the standing constraint).
 The dashboard UI redesign is pinned too: the health-based Status badge
 (running / Session / paused / ok / failed / idle, with its color),
 the two-line Last-run and Session cells, the ``queued`` badge, the
-prefix-free countdown, and the level-aware log section (All / Errors /
-Warnings tabs with live counts, a Copy action, and the
-``classify_level`` markers).
+prefix-free countdown, and the collapsible level-aware log section
+(the All / Errors (n) / Warnings (m) chips with live counts, the
+toggle arrow, a Copy action, and the ``classify_level`` markers).
+Round 2 (D3/D4/D5) adds the compact toolbar right group (Run filtered
+and Add task adjacent, both ``size=sm``, the Add task text label),
+the chip log header with its toggle, and the poll's local-only
+System-pill refresh.
 
 Re-plan C4 (O4) added the aggregated setup check; the redesign moved
 it out of the toolbar into the shared header's **System** pill
@@ -72,11 +76,13 @@ import asyncio
 import os
 import sys
 import tempfile
+import threading
 import time
 from datetime import datetime, timedelta
 from pathlib import Path
 
 import pytest
+from nicegui import app as nicegui_app
 from nicegui import ui
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "apps"))
@@ -91,7 +97,8 @@ from billcollector.ui import auth  # noqa: E402
 from billcollector.ui import session as ui_session  # noqa: E402
 from billcollector.ui import setup_check as sc  # noqa: E402
 from billcollector.ui.dashboard import (  # noqa: E402
-    _countdown, kpi_data, next_run, next_run_countdown)
+    REFRESH_INTERVAL, _countdown, _status_health, kpi_data, next_run,
+    next_run_countdown)
 from billcollector.ui.logpane import classify_level  # noqa: E402
 from billcollector.ui.setup_check import (  # noqa: E402
     run_setup_check, setup_catalog_line, setup_login_cell,
@@ -422,6 +429,21 @@ async def test_one_row_per_task_sorted_and_populated(user, testdb, tmp_path):
     assert all(r["login"] == "legacy" for r in rows)
 
 
+def test_status_health_maps_the_run_results():
+    """``_status_health`` (UI redesign): the resting badge maps the
+    newest run's result - ``failure`` / ``interrupted`` /
+    ``needs_attention`` to the red ``failed``, ``success`` to the green
+    ``ok``, and anything else (no run, ``cancelled``) to the grey
+    ``idle`` (the round-1 closeout's gap: the red branch was never
+    asserted)."""
+    assert _status_health("failure") == ("failed", "red")
+    assert _status_health("interrupted") == ("failed", "red")
+    assert _status_health("needs_attention") == ("failed", "red")
+    assert _status_health("success") == ("ok", "green")
+    assert _status_health("cancelled") == ("idle", "grey")
+    assert _status_health(None) == ("idle", "grey")
+
+
 async def test_login_column_reports_the_recipe_kind_and_budget_states(
         user, testdb, tmp_path, monkeypatch):
     """The Login column (C7): an unblocked row reports the effective
@@ -573,11 +595,12 @@ def test_classify_level_uses_the_content_markers():
 
 async def test_log_section_shows_level_tabs_counts_and_copy(
         user, testdb, tmp_path):
-    """The level-aware log section (UI redesign): the Logs title's
-    running counts, the All / Errors (n) / Warnings (m) tab labels, the
-    level views (the selected tab un-hides its pane), and the Copy
-    action (copies the active view's lines, the notify reports the
-    count)."""
+    """The level-aware log section (UI redesign, round 2 D4/D5): the
+    log body is collapsed by default (the toggle arrow flips the
+    chevron and un-hides the pane), then the Logs title's running
+    counts, the All / Errors (n) / Warnings (m) chip labels, the level
+    views (the selected chip un-hides its pane), and the Copy action
+    (copies the active view's lines, the notify reports the count)."""
     seed = _seed(testdb, tmp_path)
     # The followed run's log carries one error and one warning line
     # (content-marker classification, not a level token).
@@ -590,7 +613,20 @@ async def test_log_section_shows_level_tabs_counts_and_copy(
     await _login(user, testdb)
     await user.open("/")
 
-    # The first ~2 s poll refreshes the counts and the tab labels.
+    # Collapsed by default: the log body is hidden and the arrow points
+    # right (the views live inside the body).
+    (log_body,) = user.find(marker="log-body").elements
+    assert "hidden" in log_body.classes
+    (log_toggle,) = user.find(marker="log-toggle").elements
+    assert log_toggle.props.get("icon") == "chevron_right"
+
+    # The toggle expands the body and flips the arrow.
+    user.find(marker="log-toggle").click()
+    await _wait(lambda: "hidden" not in log_body.classes,
+                "the log body did not expand")
+    assert log_toggle.props.get("icon") == "expand_more"
+
+    # The first ~2 s poll refreshes the counts and the chip labels.
     await user.should_see("1 errors · 1 warnings", retries=10)
     await user.should_see("Errors (1)", retries=10)
     await user.should_see("Warnings (1)", retries=10)
@@ -834,6 +870,26 @@ async def test_run_filtered_respects_the_service_filter(user, testdb, tmp_path,
     assert started == []
     assert user.notify.contains("svc-b / user1 (active)")
     assert not user.notify.contains("Run enqueued")
+
+
+async def test_toolbar_right_group_is_compact_and_ordered(user, testdb,
+                                                          tmp_path):
+    """Round 2 D3: the toolbar's right group is the set-consuming Run
+    filtered and the filter-independent Add task, adjacent at the right
+    edge after the ui.space() - both compact ``size=sm`` buttons, and
+    Add task carries the text label (the icon-only tooltip is gone)."""
+    _seed(testdb, tmp_path)
+    await _login(user, testdb)
+    await user.open("/")
+
+    (run_btn,) = user.find(marker="run-filtered").elements
+    (add_btn,) = user.find(marker="add-task").elements
+    assert run_btn.props.get("size") == "sm"
+    assert add_btn.props.get("size") == "sm"
+    assert add_btn.text == "Add task"
+    # Creation order pins the row order: Run filtered precedes Add task
+    # (the ids are monotonic per client, as _latest relies on).
+    assert run_btn.id < add_btn.id
 
 
 def _latest(user, marker: str):
@@ -1228,10 +1284,11 @@ def _stub_vault_unlocked(monkeypatch) -> tuple[list, list]:
     status_calls = []
     monkeypatch.setattr(
         sc, "bitwarden_api_check_status",
-        lambda url: status_calls.append(url) or (True, "unlocked"))
+        lambda url, deadline=None:
+            status_calls.append(url) or (True, "unlocked"))
     item_calls = []
 
-    def fake_check(api_url, service, user, status=None):
+    def fake_check(api_url, service, user, status=None, deadline=None):
         item_calls.append((service, status))
         if service == "svc-a":
             return {"state": "ok", "match_count": 1}
@@ -1249,7 +1306,7 @@ def _stub_catalog(monkeypatch, entries=(), error=None) -> list:
     allows loopback only). Returns the list of requested URLs."""
     calls = []
 
-    def fake(url, timeout=10):
+    def fake(url, timeout=10, deadline=None):
         calls.append(url)
         return list(entries), error, "2026-12-10T08:00:00+00:00", False
 
@@ -1392,12 +1449,69 @@ def test_run_setup_check_shapes_the_result(tmp_path, monkeypatch):
         db.close()
 
 
+def test_run_setup_check_deadline_bounds_the_network_parts(tmp_path,
+                                                           monkeypatch):
+    """The deadline bound (D2c): with a near deadline and a stub that
+    sleeps ~1 s per call, the check returns quickly - only the in-flight
+    status call runs, the catalog fetch and the per-task item searches
+    are skipped past the deadline, the vault degrades to "unreachable"
+    and the catalog to "unavailable (check timed out)" (no hang)."""
+    db = Database(path=tmp_path / "bc.db")
+    try:
+        monkeypatch.setenv("BW_API_URL", VAULT_URL)
+        monkeypatch.delenv("BW_API_HOST", raising=False)
+
+        def slow_status(url, deadline=None):
+            time.sleep(1.0)
+            raise VaultAPIError("connection failed")
+
+        monkeypatch.setattr(sc, "bitwarden_api_check_status", slow_status)
+        item_calls = []
+
+        def slow_item(api_url, service, user, status=None, deadline=None):
+            item_calls.append(service)
+            time.sleep(1.0)
+            return {"state": "ok", "match_count": 1}
+
+        monkeypatch.setattr(sc, "vault_item_check", slow_item)
+        catalog_calls = []
+
+        def slow_catalog(url, timeout=10, deadline=None):
+            catalog_calls.append(url)
+            time.sleep(1.0)
+            return [], "fetch failed: hang", None, False
+
+        monkeypatch.setattr(catalog, "fetch_index_full", slow_catalog)
+        db.create_task("cs-dl-1", "u1", enabled=True)
+        db.create_task("cs-dl-2", "u1", enabled=True)
+
+        start = time.monotonic()
+        result = run_setup_check(db, deadline=start + 0.5)
+        elapsed = time.monotonic() - start
+
+        # One in-flight status call (~1 s) is all that runs: unbounded,
+        # the catalog fetch and the two item searches would add ~3 s.
+        assert elapsed < 2.0
+        assert result["vault"] == "unreachable"
+        assert result["catalog"] == \
+            {"state": "unavailable", "count": None,
+             "error": "check timed out"}
+        assert catalog_calls == []
+        assert item_calls == []
+        for row in result["tasks"]:
+            assert row["vault"] == "unreachable"
+            assert row["match_count"] is None
+    finally:
+        db.close()
+
+
 async def test_check_setup_renders_the_aggregated_states(user, testdb,
                                                           tmp_path,
                                                           monkeypatch):
-    """Unlocked vault: one status check for all tasks, then one item
-    check per task carrying the pre-checked status; the panel shows
-    the daemon lines and the per-task vault/recipe/login cells."""
+    """Unlocked vault: two passes (the page-load kick + the click),
+    each doing one status check for all tasks, then one item check per
+    task carrying the pre-checked status; the panel shows the daemon
+    lines and the per-task vault/recipe/login cells."""
     monkeypatch.setenv("BW_API_URL", VAULT_URL)
     monkeypatch.delenv("BW_API_HOST", raising=False)
     item_calls, status_calls = _stub_vault_unlocked(monkeypatch)
@@ -1420,12 +1534,25 @@ async def test_check_setup_renders_the_aggregated_states(user, testdb,
     await _login(user, testdb)
     await user.open("/")
 
+    # The page-load wiring kicked a background pass (the conftest reset
+    # the cache): wait for it to settle before the click, otherwise the
+    # click hits skip-if-busy and the in-flight load pass consumes the
+    # dirty flag, collapsing two passes into one.
+    await _wait(lambda: len(status_calls) == 1 and not sc.in_flight,
+                "the load-time pass did not settle")
+
     user.find(marker="system-pill").click()
     await _wait_setup(user)
 
-    assert status_calls == [VAULT_URL]
+    # The panel opened immediately with the load-pass result (markers
+    # present), so _wait_setup returned early: wait for the click pass
+    # to complete before the count assertions.
+    await _wait(lambda: len(status_calls) == 2 and len(item_calls) == 8,
+                "the click pass did not complete")
+
+    assert status_calls == [VAULT_URL, VAULT_URL]
     assert [c[0] for c in item_calls] == \
-        ["svc-a", "svc-b", "svc-c", "svc-d"]
+        ["svc-a", "svc-b", "svc-c", "svc-d"] * 2
     assert all(c[1] == (True, "unlocked") for c in item_calls)
     (vault,) = user.find(marker="setup-vault").elements
     assert vault.text == "Vault: reachable and unlocked"
@@ -1459,7 +1586,7 @@ async def test_check_setup_locked_marks_every_task(user, testdb,
     monkeypatch.setenv("BW_API_URL", VAULT_URL)
     monkeypatch.delenv("BW_API_HOST", raising=False)
     monkeypatch.setattr(sc, "bitwarden_api_check_status",
-                        lambda url: (True, "locked"))
+                        lambda url, deadline=None: (True, "locked"))
     item_calls = []
     monkeypatch.setattr(sc, "vault_item_check",
                         lambda *a, **k: item_calls.append(a) or None)
@@ -1515,7 +1642,7 @@ async def test_check_setup_unreachable_vault(user, testdb, monkeypatch):
     monkeypatch.setenv("BW_API_URL", VAULT_URL)
     monkeypatch.delenv("BW_API_HOST", raising=False)
 
-    def boom(url):
+    def boom(url, deadline=None):
         raise VaultAPIError("connection failed")
 
     monkeypatch.setattr(sc, "bitwarden_api_check_status", boom)
@@ -1571,11 +1698,12 @@ async def test_check_setup_is_system_wide(user, testdb, monkeypatch):
     status_calls = []
     monkeypatch.setattr(
         sc, "bitwarden_api_check_status",
-        lambda url: status_calls.append(url) or (True, "unlocked"))
+        lambda url, deadline=None:
+            status_calls.append(url) or (True, "unlocked"))
     item_calls = []
     monkeypatch.setattr(
         sc, "vault_item_check",
-        lambda api_url, service, user, status=None:
+        lambda api_url, service, user, status=None, deadline=None:
             item_calls.append(service)
             or {"state": "ok", "match_count": 1})
     _stub_catalog(monkeypatch, error="fetch failed: HTTP 404")
@@ -1584,12 +1712,21 @@ async def test_check_setup_is_system_wide(user, testdb, monkeypatch):
     await _login(user, testdb)
     await user.open("/")
 
+    # Settle the page-load pass before the click (the same skip-if-busy
+    # collapse as the aggregated-states test).
+    await _wait(lambda: len(status_calls) == 1 and not sc.in_flight,
+                "the load-time pass did not settle")
+
     _set_filter(user, "service-filter", "cs-f-keep")
     user.find(marker="system-pill").click()
     await _wait_setup(user)
 
-    # Every task is checked, not just the filtered row set.
-    assert sorted(item_calls) == ["cs-f-drop", "cs-f-keep"]
+    # Two full passes (load + click): every task is checked, not just
+    # the filtered row set - each service appears twice.
+    await _wait(lambda: len(item_calls) == 4,
+                "the click pass did not complete")
+    assert sorted(item_calls) == \
+        ["cs-f-drop", "cs-f-drop", "cs-f-keep", "cs-f-keep"]
     assert not _marker_absent(user, f"setup-vault-{keep}")
     assert not _marker_absent(user, f"setup-vault-{drop}")
 
@@ -1620,8 +1757,11 @@ async def test_check_setup_restores_the_environment(user, testdb,
     monkeypatch.setenv("BW_API_HOST", "env-host")
     testdb.set_setting("vault_api_url", VAULT_URL)
     testdb.set_setting("vault_api_host", "saved-host")
-    monkeypatch.setattr(sc, "bitwarden_api_check_status",
-                        lambda url: (True, "unlocked"))
+    status_calls = []
+    monkeypatch.setattr(
+        sc, "bitwarden_api_check_status",
+        lambda url, deadline=None:
+            status_calls.append(url) or (True, "unlocked"))
     monkeypatch.setattr(
         sc, "vault_item_check",
         lambda *a, **k: {"state": "ok", "match_count": 1})
@@ -1630,8 +1770,18 @@ async def test_check_setup_restores_the_environment(user, testdb,
     await _login(user, testdb)
     await user.open("/")
 
+    # Settle the page-load pass before the click: the two passes' env
+    # swaps (load + click) are serialized by env_lock.
+    await _wait(lambda: len(status_calls) == 1 and not sc.in_flight,
+                "the load-time pass did not settle")
+
     user.find(marker="system-pill").click()
     await _wait_setup(user)
+
+    # Wait until both passes' env swaps have finished (each pass
+    # restores the previous values before its in_flight flag clears).
+    await _wait(lambda: len(status_calls) == 2 and not sc.in_flight,
+                "the click pass did not complete")
 
     assert os.environ["BW_API_URL"] == "http://env:6100"
     assert os.environ["BW_API_HOST"] == "env-host"
@@ -1639,14 +1789,18 @@ async def test_check_setup_restores_the_environment(user, testdb,
 
 async def test_system_pill_transitions_to_the_check_summary(
         user, testdb, tmp_path, monkeypatch):
-    """The header's System pill (UI redesign): neutral ``System`` until
-    the first click, then the check's summary until the next click -
-    green ``System OK`` when nothing is wrong, amber ``N issues`` when
-    something is."""
+    """The header's System pill (round 2, D2b): the page-load pass
+    settles the pill to green ``System OK`` before any click, a click
+    opens the panel immediately with that summary, and the second
+    click's pass updates the pill to amber ``N issues`` while the open
+    panel is re-rendered (no reopen needed)."""
     monkeypatch.setenv("BW_API_URL", VAULT_URL)
     monkeypatch.delenv("BW_API_HOST", raising=False)
-    monkeypatch.setattr(sc, "bitwarden_api_check_status",
-                        lambda url: (True, "unlocked"))
+    status_calls = []
+    monkeypatch.setattr(
+        sc, "bitwarden_api_check_status",
+        lambda url, deadline=None:
+            status_calls.append(url) or (True, "unlocked"))
     monkeypatch.setattr(
         sc, "vault_item_check",
         lambda *a, **k: {"state": "ok", "match_count": 1})
@@ -1661,12 +1815,27 @@ async def test_system_pill_transitions_to_the_check_summary(
 
     (pill,) = user.find(marker="system-pill").elements
     (pill_label,) = user.find(marker="system-pill-label").elements
-    assert pill_label.text == "System"
 
+    # The cache is empty at page load, so the load-time wiring kicked a
+    # background pass; the all-OK stubs settle the pill to green
+    # "System OK" before any click.
+    await _wait(lambda: pill_label.text == "System OK",
+                "the load-time pass did not settle the pill")
+    assert "text-green-400" in " ".join(pill.classes)
+
+    # The click opens the panel immediately with the load-pass summary
+    # (no placeholder, no network wait) and kicks a second pass.
     user.find(marker="system-pill").click()
     await _wait_setup(user)
     assert pill_label.text == "System OK"
     assert "text-green-400" in " ".join(pill.classes)
+
+    # Let that pass settle before the next change: while it is in
+    # flight, the second click's re-check would hit skip-if-busy and
+    # the in-flight pass (already all OK) would consume the dirty flag
+    # without a follow-up pass.
+    await _wait(lambda: not sc.in_flight,
+                "the first click's pass did not settle")
 
     # A blocked login plus a missing recipe make the next check amber.
     bad_id = testdb.create_task("sp-bad", "u1", enabled=True)
@@ -1679,12 +1848,460 @@ async def test_system_pill_transitions_to_the_check_summary(
         else str(tmp_path / "nope.yaml"))
     user.find(marker="system-pill").click()
     # The first panel's markers are still present, so _wait_setup would
-    # return before this second check lands: wait on the pill label.
-    await _wait(lambda: pill_label.text != "System OK",
-                "the pill label did not change to the second check's "
-                "summary")
+    # return before this second check lands. Wait on the pass call
+    # count, not the pill label: the poll's local refresh (round 2
+    # D2b) can already have turned the pill amber before this click,
+    # and only the network pass re-renders the open panel's vault cell
+    # with the pass's item state (the assertion below).
+    await _wait(lambda: len(status_calls) == 3 and not sc.in_flight,
+                "the second check's pass did not settle")
     assert pill_label.text == "2 issues"
     assert "text-amber-400" in " ".join(pill.classes)
+    # The open panel was re-rendered by the second pass's completion
+    # (no reopen): the new task's vault cell carries the pass's item
+    # state instead of the cache-fallback text it had at the immediate
+    # open, and its login cell shows the DB-derived block state.
+    (bad_vault,) = user.find(marker=f"setup-vault-{bad_id}").elements
+    assert bad_vault.text == "vault item OK"
+    (bad_login,) = user.find(marker=f"setup-login-{bad_id}").elements
+    assert bad_login.text == "login blocked"
+
+
+async def test_setup_panel_sits_on_an_opaque_card_surface(
+        user, testdb, tmp_path, monkeypatch):
+    """Round 3: the System panel's content renders on an opaque
+    ``ui.card`` (a dialog has no surface of its own) - exactly one
+    card inside the ``setup-dialog`` marker, with the result rows
+    inside it; a bare column would show the page through the text."""
+    monkeypatch.setenv("BW_API_URL", VAULT_URL)
+    monkeypatch.delenv("BW_API_HOST", raising=False)
+    _stub_vault_unlocked(monkeypatch)
+    _stub_catalog(monkeypatch, entries=[{"service": "x"}])
+    recipe = tmp_path / "recipe.yaml"
+    recipe.write_text("services: []\n", encoding="utf-8")
+    monkeypatch.setattr(sc, "resolve_recipe_path",
+                        lambda stored, service: str(recipe))
+    testdb.create_task("sp-card", "u1", enabled=True)
+    await _login(user, testdb)
+    await user.open("/")
+
+    user.find(marker="system-pill").click()
+    await _wait_setup(user)
+
+    with user.scope(marker="setup-dialog"):
+        cards = user.find(kind=ui.card).elements
+        assert len(cards) == 1
+        (vault,) = user.find(marker="setup-vault").elements
+
+
+async def test_system_pill_carries_the_centered_flex_classes(
+        user, testdb, monkeypatch):
+    """D2a: the System pill keeps ``flex items-center`` both in its
+    initial classes and in the ``classes(replace=...)`` after a check,
+    so its height matches the Daemon pill instead of stacking the dot
+    and the label vertically."""
+    monkeypatch.setenv("BW_API_URL", VAULT_URL)
+    monkeypatch.delenv("BW_API_HOST", raising=False)
+    _stub_vault_unlocked(monkeypatch)
+    _stub_catalog(monkeypatch, entries=[{"service": "x"}])
+    await _login(user, testdb)
+    await user.open("/")
+
+    (pill,) = user.find(marker="system-pill").elements
+    assert "flex items-center" in " ".join(pill.classes)
+
+    user.find(marker="system-pill").click()
+    await _wait_setup(user)
+    assert "flex items-center" in " ".join(pill.classes)
+
+
+def _gated_second_status(monkeypatch) -> tuple[list, threading.Event]:
+    """A ``bitwarden_api_check_status`` stub that runs the first call
+    (the load pass) free and holds the second (the first click's
+    re-check) on a gate: the click pass's in-place re-render is
+    therefore fully under the test's control (the round 2 D2 fix
+    tests drain it before observing the poll / a re-click)."""
+    status_calls = []
+    gate = threading.Event()
+
+    def gated_status(url, deadline=None):
+        status_calls.append(url)
+        if len(status_calls) == 2:
+            gate.wait()
+        return (True, "unlocked")
+
+    monkeypatch.setattr(sc, "bitwarden_api_check_status", gated_status)
+    return status_calls, gate
+
+
+async def test_setup_panel_poll_does_not_rerender_unchanged_content(
+        user, testdb, monkeypatch):
+    """Round 2 D2 fix (poll): while the panel is open and the content
+    signature is unchanged, the ~2 s dashboard poll's local refresh
+    re-renders nothing - the persistent dialog and the vault row stay
+    the same element instances across the poll (no flash)."""
+    monkeypatch.setenv("BW_API_URL", VAULT_URL)
+    monkeypatch.delenv("BW_API_HOST", raising=False)
+    status_calls, gate = _gated_second_status(monkeypatch)
+    monkeypatch.setattr(
+        sc, "vault_item_check",
+        lambda *a, **k: {"state": "ok", "match_count": 1})
+    _stub_catalog(monkeypatch, entries=[{"service": "x"}])
+    testdb.create_task("d2-poll", "u1", enabled=True)
+    await _login(user, testdb)
+    await user.open("/")
+
+    # The load pass settles the cache (one status call).
+    await _wait(lambda: len(status_calls) == 1 and not sc.in_flight,
+                "the load pass did not settle")
+
+    # The click opens the panel immediately and kicks the gated click
+    # pass (held, so its re-render cannot race the capture below).
+    user.find(marker="system-pill").click()
+    await _wait_setup(user)
+    (dialog,) = user.find(marker="setup-dialog").elements
+    (vault,) = user.find(marker="setup-vault").elements
+
+    # Release the click pass: its completion re-renders the open panel
+    # in place (checked_at_wall advances the signature). Wait for that
+    # re-render to land, then capture the stable elements.
+    gate.set()
+    await _wait(lambda: len(status_calls) == 2 and not sc.in_flight,
+                "the click pass did not settle")
+    await _wait(lambda: user.find(marker="setup-vault").elements != {vault},
+                "the click pass's in-place re-render did not land")
+    (dialog,) = user.find(marker="setup-dialog").elements
+    (vault,) = user.find(marker="setup-vault").elements
+
+    # REFRESH_INTERVAL plus margin: the dashboard poll fires and its
+    # local refresh recomputes an identical content signature, so it
+    # re-renders nothing - the same instances survive.
+    await asyncio.sleep(REFRESH_INTERVAL + 1.0)
+    assert user.find(marker="setup-dialog").elements == {dialog}
+    assert user.find(marker="setup-vault").elements == {vault}
+
+
+async def test_setup_panel_second_click_reuses_the_dialog(
+        user, testdb, monkeypatch):
+    """Round 2 D2 fix (re-click): a second pill click with unchanged
+    content reuses the one persistent dialog (open() on the open
+    dialog is a no-op): exactly one ``setup-dialog`` (the same
+    instance) and one ``setup-vault`` row at all times - no
+    close/delete/recreate, no duplicates."""
+    monkeypatch.setenv("BW_API_URL", VAULT_URL)
+    monkeypatch.delenv("BW_API_HOST", raising=False)
+    status_calls, gate = _gated_second_status(monkeypatch)
+    monkeypatch.setattr(
+        sc, "vault_item_check",
+        lambda *a, **k: {"state": "ok", "match_count": 1})
+    _stub_catalog(monkeypatch, entries=[{"service": "x"}])
+    testdb.create_task("d2-reuse", "u1", enabled=True)
+    await _login(user, testdb)
+    await user.open("/")
+
+    # The load pass settles the cache (one status call).
+    await _wait(lambda: len(status_calls) == 1 and not sc.in_flight,
+                "the load pass did not settle")
+
+    # First click: the panel opens with the last known result and the
+    # gated click pass is held, so the first-render elements are stable.
+    user.find(marker="system-pill").click()
+    await _wait_setup(user)
+    (dialog,) = user.find(marker="setup-dialog").elements
+    (vault,) = user.find(marker="setup-vault").elements
+
+    # Release the click pass; its completion re-renders the open panel
+    # in place (checked_at_wall advances the signature).
+    gate.set()
+    await _wait(lambda: len(status_calls) == 2 and not sc.in_flight,
+                "the click pass did not settle")
+    await _wait(lambda: user.find(marker="setup-vault").elements != {vault},
+                "the click pass's in-place re-render did not land")
+
+    # Second click with unchanged content: no new dialog, no
+    # duplicated rows; its re-check completes and re-renders in place.
+    user.find(marker="system-pill").click()
+    await _wait(lambda: len(status_calls) == 3 and not sc.in_flight,
+                "the second click's pass did not settle")
+    assert user.find(marker="setup-dialog").elements == {dialog}
+    assert len(user.find(marker="setup-vault").elements) == 1
+
+
+async def test_fresh_navigation_within_the_ttl_does_not_rehit_the_network(
+        user, testdb, monkeypatch):
+    """Round 2 D2b trigger matrix - page load: the first navigation
+    warms the cache (one network pass); a later navigation while the
+    cache is warm, not dirty, and not older than STALE_AFTER applies
+    only the local refresh, so the vault stub's call count does not
+    increase (the external-change pickup stays on the TTL, not on every
+    navigation)."""
+    monkeypatch.setenv("BW_API_URL", VAULT_URL)
+    monkeypatch.delenv("BW_API_HOST", raising=False)
+    _, status_calls = _stub_vault_unlocked(monkeypatch)
+    _stub_catalog(monkeypatch, entries=[{"service": "x"}])
+    testdb.create_task("fn-ok", "u1", enabled=True)
+    await _login(user, testdb)
+    await user.open("/")
+
+    # The cache was empty at page load, so the load-time wiring kicked
+    # one network pass; wait for it to settle.
+    await _wait(lambda: len(status_calls) == 1 and not sc.in_flight,
+                "the load-time pass did not settle")
+    assert sc.result is not None
+
+    # A fresh navigation within the TTL: the warm, not-dirty, not-stale
+    # cache makes the re-check not due, so the page load applies only the
+    # local refresh. request_recheck would set in_flight synchronously
+    # during the page build, so its absence is deterministic.
+    await user.open("/tasks")
+    assert sc.in_flight is False
+    assert len(status_calls) == 1
+    assert sc.result is not None
+
+
+async def test_stale_cache_triggers_a_recheck_on_the_next_page_load(
+        user, testdb, monkeypatch):
+    """Round 2 D2b trigger matrix - page-load TTL: once the cache is
+    older than STALE_AFTER, the next navigation runs a new network pass
+    (the external-change pickup within the TTL window)."""
+    monkeypatch.setenv("BW_API_URL", VAULT_URL)
+    monkeypatch.delenv("BW_API_HOST", raising=False)
+    _, status_calls = _stub_vault_unlocked(monkeypatch)
+    _stub_catalog(monkeypatch, entries=[{"service": "x"}])
+    testdb.create_task("ttl-ok", "u1", enabled=True)
+    await _login(user, testdb)
+    await user.open("/")
+
+    # Warm the cache with one pass.
+    await _wait(lambda: len(status_calls) == 1 and not sc.in_flight,
+                "the load-time pass did not settle")
+
+    # Make the cache immediately stale: STALE_AFTER = 0 means the cache is
+    # older than the TTL the moment the next navigation reads it.
+    monkeypatch.setattr(sc, "STALE_AFTER", 0)
+    await user.open("/tasks")
+
+    # The stale cache triggered a new network pass (one more status check).
+    await _wait(lambda: len(status_calls) == 2 and not sc.in_flight,
+                "the stale cache did not trigger a re-check")
+    assert status_calls == [VAULT_URL, VAULT_URL]
+
+
+# ---- Collapsible sidebar (round 2, D6) --------------------------------------
+
+
+def _menu_label(item) -> ui.label:
+    """The page-name label of a menu item: the link's second child
+    (the item's first child is the item's tooltip)."""
+    (_tip, link) = item.default_slot.children
+    (_icon, label) = link.default_slot.children
+    return label
+
+
+async def test_sidebar_toggle_collapses_and_expands(user, testdb):
+    """D6: the header's sidebar-toggle collapses the drawer (labels
+    hidden, 64 px) and persists the choice in the per-browser-session
+    user storage; a second click expands it again."""
+    await _login(user, testdb)
+    await user.open("/")
+
+    (drawer,) = user.find(marker="left-menu").elements
+    (item,) = user.find(marker="menu-dashboard").elements
+    label = _menu_label(item)
+    assert drawer.props.get("width") == 176
+    assert "hidden" not in label.classes
+
+    user.find(marker="sidebar-toggle").click()
+    assert drawer.props.get("width") == 64
+    assert "hidden" in label.classes
+    assert nicegui_app.storage.user["sidebar_collapsed"] is True
+
+    user.find(marker="sidebar-toggle").click()
+    assert drawer.props.get("width") == 176
+    assert "hidden" not in label.classes
+    assert nicegui_app.storage.user["sidebar_collapsed"] is False
+
+
+async def test_menu_items_stay_on_a_single_row(user, testdb):
+    """D1: every menu item is one flex row (icon left, label right) that
+    never wraps. The row is ``flex-nowrap`` and the label truncates
+    (min-width 0 + ellipsis) instead of dropping below its icon once the
+    two longest labels (Dashboard, Downloads) run out of horizontal space."""
+    await _login(user, testdb)
+    await user.open("/")
+
+    for marker in ("menu-dashboard", "menu-downloads"):
+        (item,) = user.find(marker=marker).elements
+        (_tip, link) = item.default_slot.children
+        (_icon, label) = link.default_slot.children
+        link_classes = " ".join(link.classes)
+        label_classes = " ".join(label.classes)
+        assert "flex-nowrap" in link_classes
+        for cls in ("min-w-0", "whitespace-nowrap", "overflow-hidden",
+                    "text-ellipsis"):
+            assert cls in label_classes
+
+
+# ---- Hybrid state machine (round 2, D2b) -----------------------------------
+
+def _wait_module(predicate, message: str, timeout: float = 5.0) -> None:
+    """Sync poll for the module-level state machine tests (the
+    background pass runs in a worker thread)."""
+    end = time.monotonic() + timeout
+    while not predicate():
+        if time.monotonic() >= end:
+            raise AssertionError(message)
+        time.sleep(0.01)
+
+
+def test_request_recheck_skips_if_busy_and_consumes_dirty(tmp_path,
+                                                          monkeypatch):
+    """Skip-if-busy + dirty (D2b): while a pass is in flight, a
+    second request starts no concurrent pass (the vault call count
+    stays put) and marks the cache dirty; after the in-flight pass
+    completes, a fresh request runs exactly one more pass and
+    consumes the flag."""
+    db = Database(path=tmp_path / "bc.db")
+    try:
+        db.create_task("cs-busy", "u1", enabled=True)
+        monkeypatch.setenv("BW_API_URL", VAULT_URL)
+        monkeypatch.delenv("BW_API_HOST", raising=False)
+        release = threading.Event()
+        status_calls = []
+
+        def gated_status(url, deadline=None):
+            status_calls.append(url)
+            release.wait()
+            return (True, "unlocked")
+
+        monkeypatch.setattr(sc, "bitwarden_api_check_status", gated_status)
+        monkeypatch.setattr(
+            sc, "vault_item_check",
+            lambda *a, **k: {"state": "ok", "match_count": 1})
+        _stub_catalog(monkeypatch, entries=[{"service": "x"}])
+
+        sc.request_recheck(db)
+        _wait_module(lambda: len(status_calls) == 1,
+                     "the first re-check pass did not start")
+
+        # Second request while the first is in flight: no concurrent
+        # pass, only the dirty flag.
+        sc.request_recheck(db)
+        assert len(status_calls) == 1
+        assert sc.dirty is True
+
+        release.set()
+        _wait_module(lambda: sc.in_flight is False
+                     and sc.result is not None,
+                     "the first re-check pass did not complete")
+
+        # A fresh request after the release runs exactly one more
+        # pass (the dirty flag is consumed on completion).
+        sc.request_recheck(db)
+        _wait_module(lambda: len(status_calls) == 2,
+                     "the post-release re-check pass did not start")
+        _wait_module(lambda: sc.in_flight is False and sc.dirty is False,
+                     "the second re-check pass did not complete")
+        assert len(status_calls) == 2
+    finally:
+        db.close()
+
+
+def test_reset_state_clears_the_cached_check(tmp_path, monkeypatch):
+    """Cache isolation (D2b): after a completed pass,
+    ``local_refresh`` merges fresh rows with the cached network state
+    (a task created after the pass falls back to the vault state);
+    ``reset_state()`` clears everything - a fresh ``local_refresh``
+    returns ``None`` again."""
+    db = Database(path=tmp_path / "bc.db")
+    try:
+        db.create_task("cs-cache", "u1", enabled=True)
+        monkeypatch.setenv("BW_API_URL", VAULT_URL)
+        monkeypatch.delenv("BW_API_HOST", raising=False)
+        monkeypatch.setattr(
+            sc, "bitwarden_api_check_status",
+            lambda url, deadline=None: (True, "unlocked"))
+        monkeypatch.setattr(
+            sc, "vault_item_check",
+            lambda *a, **k: {"state": "ok", "match_count": 1})
+        _stub_catalog(monkeypatch, entries=[{"service": "x"}])
+
+        sc.request_recheck(db)
+        _wait_module(lambda: sc.result is not None,
+                     "the re-check pass did not complete")
+        assert sc.checked_at_wall is not None
+        assert sc.local_refresh(db) is not None
+
+        # A task created after the pass has no item check of its own:
+        # it inherits the vault state.
+        new_id = db.create_task("cs-cache-new", "u2", enabled=True)
+        fresh = sc.local_refresh(db)
+        row = next(r for r in fresh["tasks"] if r["id"] == new_id)
+        assert row["vault"] == "unlocked"
+        assert row["match_count"] is None
+
+        sc.reset_state()
+        assert sc.result is None
+        assert sc.checked_at is None
+        assert sc.checked_at_wall is None
+        assert sc.dirty is False
+        assert sc.in_flight is False
+        assert sc.local_refresh(db) is None
+    finally:
+        db.close()
+
+
+async def test_dashboard_poll_piggybacks_the_local_pill_refresh(
+        user, testdb, tmp_path, monkeypatch):
+    """Round 2 D2b piggyback: with a warm cache, a task inserted
+    directly in the DB (no stale mark, no re-check hook) reaches the
+    header System pill through the dashboard's ~2 s poll alone - the
+    poll's local refresh turns the pill amber (the new auto task's
+    missing recipe) without any further vault call (no network pass is
+    kicked)."""
+    monkeypatch.setenv("BW_API_URL", VAULT_URL)
+    monkeypatch.delenv("BW_API_HOST", raising=False)
+    status_calls = []
+    monkeypatch.setattr(
+        sc, "bitwarden_api_check_status",
+        lambda url, deadline=None:
+            status_calls.append(url) or (True, "unlocked"))
+    monkeypatch.setattr(
+        sc, "vault_item_check",
+        lambda *a, **k: {"state": "ok", "match_count": 1})
+    _stub_catalog(monkeypatch, entries=[{"service": "x"}])
+    recipe = tmp_path / "recipe.yaml"
+    recipe.write_text("services: []\n", encoding="utf-8")
+    monkeypatch.setattr(
+        sc, "resolve_recipe_path",
+        lambda stored, service: str(recipe) if service == "pb-ok"
+        else str(tmp_path / "nope.yaml"))
+    testdb.create_task("pb-ok", "u1", enabled=True)
+    await _login(user, testdb)
+    await user.open("/")
+
+    (pill,) = user.find(marker="system-pill").elements
+    (pill_label,) = user.find(marker="system-pill-label").elements
+
+    # The cache was empty at page load, so the load-time wiring kicked
+    # one network pass; the all-OK stubs settle the pill to green.
+    await _wait(lambda: len(status_calls) == 1 and not sc.in_flight
+                and pill_label.text == "System OK",
+                "the load-time pass did not settle the pill green")
+
+    # A new auto task with a missing recipe lands directly in the DB:
+    # no stale mark, no re-check hook - only the ~2 s poll's local
+    # refresh can carry it to the pill.
+    testdb.create_task("pb-miss", "u1", enabled=True, cron="0 0 1 * *")
+    # REFRESH_INTERVAL plus margin: the poll's local refresh recomputes
+    # the rows from the DB (the new task's recipe is missing) and turns
+    # the pill amber - with no further vault call.
+    await _wait(lambda: pill_label.text == "1 issue",
+                "the poll's local refresh did not turn the pill amber",
+                timeout=REFRESH_INTERVAL + 3.0)
+    assert "text-amber-400" in " ".join(pill.classes)
+    assert len(status_calls) == 1
+    assert sc.in_flight is False
 
 
 if __name__ == "__main__":

@@ -12,6 +12,10 @@ the repo's ``apps/data``, ``apps/db``, etc. Existing tests that pass explicit
 paths or patch ``config`` attributes keep their own fixtures and are
 unaffected. ``BC_BROWSER_DIR`` is deliberately NOT redirected: the repo
 browser build must stay where Playwright expects it.
+``NICEGUI_STORAGE_PATH`` likewise points NiceGUI's persistent user
+storage (the collapsible-sidebar state, round 2 D6) into the same temp
+root; ``Storage.path`` is read when ``nicegui.storage`` is imported, so
+the redirect must land before any test module imports nicegui.
 """
 
 import atexit
@@ -41,6 +45,11 @@ os.environ["BC_DB_FILE"] = str(_TEST_ROOT / "db" / "bc.db")
 os.environ["BC_PROFILE_ROOT"] = str(_TEST_ROOT / "profiles")
 os.environ["BC_LOG_DIR"] = str(_TEST_ROOT / "logs")
 os.environ["BC_DOWNLOAD_DIR"] = str(_TEST_ROOT / "downloads")
+# The collapsible-sidebar state (round 2 D6) persists in NiceGUI's
+# user storage. Storage.path is a class attribute read when
+# nicegui.storage is imported, so the path must be set here, before
+# any test module imports nicegui.
+os.environ["NICEGUI_STORAGE_PATH"] = str(_TEST_ROOT / ".nicegui")
 atexit.register(shutil.rmtree, _TEST_ROOT, ignore_errors=True)
 
 
@@ -78,3 +87,24 @@ def isolate_test_transports_and_signals(monkeypatch):
     yield
     for sig, handler in handlers.items():
         signal.signal(sig, handler)
+
+
+@pytest.fixture(autouse=True)
+def reset_setup_check_state():
+    """Per-test reset of the setup-check hybrid-model cache (round 2
+    D2b). The module state in ``billcollector.ui.setup_check`` is
+    process-wide and the User simulation runs in the pytest process,
+    so a cached check result must not leak between tests."""
+    from billcollector.ui import setup_check
+    setup_check.reset_state()
+
+
+@pytest.fixture(autouse=True)
+def clean_vault_env(monkeypatch):
+    """Per-test clean vault env (round 2, D2b). A ``BW_API_URL`` /
+    ``BW_API_HOST`` inherited from the runner's shell would point the
+    setup check's worker thread at a real vault and trip the socket
+    guard, so both are deleted for every test; tests that need them
+    set them explicitly."""
+    monkeypatch.delenv("BW_API_URL", raising=False)
+    monkeypatch.delenv("BW_API_HOST", raising=False)

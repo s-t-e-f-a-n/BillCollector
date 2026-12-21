@@ -119,7 +119,7 @@ def register_settings(db: Database) -> None:
         redirect = require_auth(request)
         if redirect is not None:
             return redirect
-        build_layout(active="Settings", db=db)
+        system_pill = build_layout(active="Settings", db=db)
 
         ui.label("Settings").classes("text-h6")
 
@@ -302,6 +302,10 @@ def register_settings(db: Database) -> None:
                     db.set_setting("recipe_catalog_enabled",
                                    "true" if catalog_switch.value
                                    else "false")
+                    # The saved settings can change the check targets
+                    # (vault, catalog URL): request the background
+                    # re-check (round 2 D2b trigger matrix).
+                    system_pill.request_recheck()
                     ui.notify("Settings saved", type="positive")
 
                 save_btn.on("click", on_save_all)

@@ -349,7 +349,8 @@ def _render_step(container, entry) -> None:
 
 
 def _render_catalog_preview(db: Database, entry: dict, text: str,
-                            service: str, path, tasks) -> None:
+                            service: str, path, tasks,
+                            system_pill=None) -> None:
     """The pre-install preview stage (Recipe Library W5): the
     read-only view of the catalog recipe of a service without a local
     file - the entry's name, description, origin badge, version,
@@ -357,7 +358,10 @@ def _render_catalog_preview(db: Database, entry: dict, text: str,
     does, in reading order - D5.1 ``parse_steps`` with the editor
     sidebar's renderer), the trust note, the **Install** action (the
     full catalog gate, D4; success reloads the page into the editor),
-    and the **New task** deep link (``/?new_task=<service>``)."""
+    and the **New task** deep link (``/?new_task=<service>``).
+    ``system_pill`` (the layout handle) gets a local-only refresh after
+    a successful install (the recipe presence changed, round 2 D2b
+    trigger matrix); ``None`` skips it."""
     with ui.card().classes("w-full border border-slate-800") \
             .mark("recipe-preview"):
         with ui.row().classes("w-full items-center gap-3"):
@@ -422,6 +426,10 @@ def _render_catalog_preview(db: Database, entry: dict, text: str,
             written)."""
             ok, error = await asyncio.to_thread(catalog.install, db, entry)
             if ok:
+                # The recipe file exists now: the pill's local state
+                # (recipe presence) changed (local only, no network).
+                if system_pill is not None:
+                    system_pill.refresh_local()
                 ui.navigate.to(f"/recipes/{service}")
             else:
                 ui.notify((error or "").split("\n")[0] or "install failed",
@@ -435,7 +443,8 @@ def _render_catalog_preview(db: Database, entry: dict, text: str,
             install_btn.on("click", on_install)
 
 
-def _render_catalog_card(db: Database, entry: dict, service: str) -> None:
+def _render_catalog_card(db: Database, entry: dict, service: str,
+                         system_pill=None) -> None:
     """The catalog card on the editor (Recipe Library W6): for a
     service whose local recipe file exists and which the catalog index
     carries, a small card under the header row - the entry's origin
@@ -447,7 +456,9 @@ def _render_catalog_card(db: Database, entry: dict, service: str) -> None:
     (Replace runs the full catalog install gate in a worker thread and
     reloads the page, so the editor shows the updated file; a failed
     install notifies with the first error line, nothing written). The
-    card adds to the editor, never replaces it."""
+    card adds to the editor, never replaces it. ``system_pill`` (the
+    layout handle) gets a local-only refresh after a successful update
+    (round 2 D2b trigger matrix); ``None`` skips it."""
     origin = str(entry.get("origin") or "community")
     state = catalog.row_state(entry)
     with ui.card().classes("w-full border border-slate-800") \
@@ -500,6 +511,11 @@ def _render_catalog_card(db: Database, entry: dict, service: str) -> None:
                     ok, error = await asyncio.to_thread(
                         catalog.install, db, entry)
                     if ok:
+                        # The local file changed: the pill's local state
+                        # (recipe presence) is refreshed (local only, no
+                        # network).
+                        if system_pill is not None:
+                            system_pill.refresh_local()
                         ui.navigate.to(f"/recipes/{service}")
                     else:
                         ui.notify((error or "").split("\n")[0]
@@ -522,7 +538,7 @@ def register_recipe_editor(db: Database, orchestrator: Orchestrator) -> None:
         redirect = require_auth(request)
         if redirect is not None:
             return redirect
-        build_layout(active="Recipes", db=db)
+        system_pill = build_layout(active="Recipes", db=db)
 
         path = config.recipe_path_for(service)
         # UI edits are written to the overlay save path (a save of a built-in
@@ -556,7 +572,8 @@ def register_recipe_editor(db: Database, orchestrator: Orchestrator) -> None:
                         catalog.fetch_recipe_file, url, entry)
                     if preview_error is None:
                         _render_catalog_preview(db, entry, preview_text,
-                                                service, path, tasks)
+                                                service, path, tasks,
+                                                system_pill)
                         return
         if preview_error is not None:
             ui.label(f"Catalog recipe fetch failed: {preview_error}") \
@@ -623,7 +640,7 @@ def register_recipe_editor(db: Database, orchestrator: Orchestrator) -> None:
                 entry = next((e for e in entries
                               if str(e["service"]) == key), None)
                 if entry is not None:
-                    _render_catalog_card(db, entry, service)
+                    _render_catalog_card(db, entry, service, system_pill)
 
         if proposal_text is not None:
             ui.label(

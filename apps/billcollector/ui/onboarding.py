@@ -72,6 +72,7 @@ from ..vault import (
 )
 from vault_transport import VaultTransportError, pinned_api_url
 
+from . import setup_check
 from .auth import is_onboarding_active, require_auth
 from .layout import build_layout
 from .tasks import DEFAULT_CRON, _valid_cron
@@ -398,6 +399,10 @@ def register_onboarding(db: Database, orchestrator: Orchestrator,
                                     enabled = int(bool(toggle.value))
                                     db.update_task(task_id, enabled=enabled)
                                     scheduler.sync_task(task_id)
+                                    # The page has no pill: mark the
+                                    # cached check stale (the next page
+                                    # load re-checks the network parts).
+                                    setup_check.mark_stale()
                                     state = "enabled" if enabled else "disabled"
                                     ui.notify(
                                         f"Task {task['service']} / "
@@ -421,6 +426,7 @@ def register_onboarding(db: Database, orchestrator: Orchestrator,
                     table are added (the duplicate guard still applies),
                     including ones the user deleted (M4 C2, decision 2)."""
                     created = db.import_ini(force=True)
+                    setup_check.mark_stale()
                     render_tasks()
                     ui.notify(
                         f"INI import: {created} task(s) added (existing "
@@ -555,6 +561,9 @@ def register_onboarding(db: Database, orchestrator: Orchestrator,
                             config.profile_dir_for(service, user_)),
                         mode=mode, start_url=start_url)
                     scheduler.sync_task(new_id)
+                    # The page has no pill: mark the cached check stale
+                    # (the next page load re-checks the network parts).
+                    setup_check.mark_stale()
                     service_input.value = ""
                     user_input.value = ""
                     start_url_input.value = ""

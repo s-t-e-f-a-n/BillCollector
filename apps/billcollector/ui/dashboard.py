@@ -6,15 +6,18 @@ specification"; UI redesign: .kilo/plans/1797639106745-dashboard-ui-
 redesign.md): a content title, a KPI strip, a full-width toolbar row
 grouped by filter scope - the set-defining service/status selects and
 the filtered-set ``[N queued]`` badge, then the set-consuming **Run
-filtered** action, and the filter-independent **Add task** button
-parked at the right edge - one table row per task (health-based status
+filtered** action and the filter-independent **Add task** button
+adjacent at the right edge (both compact) - one table row per task
+(health-based status
 badge, ``waiting`` rows highlighted, rows keep their service/user
 position) with a per-row icon action column - the morphing
 **Run/Pause** button (play/pause icon, a hover tooltip carries the
 action text), **Stop**, **Edit** and **View run** (navigates same-tab
 to the run's session page, ``/runs/<run_id>``; a live run opens the
-live session view, a finished one its ended view) - and a
-level-aware log section (All / Errors / Warnings tabs + Copy) whose
+live session view, a finished one its ended view) - and a collapsible
+level-aware log section (a single header row: the toggle arrow, the
+Logs title with the running counts, the All / Errors (n) / Warnings
+(m) chip buttons, and Copy; the pane is collapsed by default) whose
 pane follows the selected run.
 
 The health-based Status badge (UI redesign): resting rows show the
@@ -49,10 +52,14 @@ dialog (cron + enabled); each change hits
 ``db.create_task``/``db.update_task`` + ``scheduler.sync_task``.
 
 ``ui.timer`` polls the DB (~2 s) and refreshes the table, badges, and
-KPI strip (WAL reads); the log pane reads the run's log file once,
-then follows the orchestrator's log subscribers (D2.2) - re-pointing
-at the run it should follow on every poll, so a run started via Run
-now after the page load streams live too. Step screenshot thumbnails
+KPI strip (WAL reads), the log section's counts and chip labels, and
+- piggybacking the same poll - applies the header **System** pill's
+local-only refresh (no network; round 2 D2b), so a task or recipe
+change that lands outside a re-check hook still reaches the pill on
+the next poll. The log pane reads the run's log file once, then
+follows the orchestrator's log subscribers (D2.2) - re-pointing at
+the run it should follow on every poll, so a run started via Run now
+after the page load streams live too. Step screenshot thumbnails
 are no longer shown on the dashboard (UI redesign); they live in the
 task detail's run expansion (D4.1b).
 """
@@ -460,9 +467,9 @@ def register_dashboard(db: Database, orchestrator: Orchestrator,
         redirect = require_auth(request)
         if redirect is not None:
             return redirect
-        build_layout(active="Dashboard",
-                     daemon_running=scheduler.scheduler.running,
-                     db=db)
+        system_pill = build_layout(active="Dashboard",
+                                   daemon_running=scheduler.scheduler.running,
+                                   db=db)
         ui.label("Dashboard").classes("text-h5 font-bold") \
             .mark("content-title")
 
@@ -493,60 +500,101 @@ def register_dashboard(db: Database, orchestrator: Orchestrator,
         # ---- Toolbar row (below the KPI strip) ---------------------------
         # One full-width row grouped by filter scope: A) the set-defining
         # filters (service/status selects, the filtered-set queued badge),
-        # B) the set-consuming action (Run filtered) next to them, C) the
-        # filter-independent action parked at the right edge (Add task, an
-        # icon button). The system-wide setup check lives in the shared
+        # then B) the set-consuming action (Run filtered) and C) the
+        # filter-independent action (Add task) adjacent at the right edge
+        # after the ui.space() (round 2 D3: both compact size=sm buttons;
+        # Add task carries the text label instead of the icon-only
+        # tooltip). The system-wide setup check lives in the shared
         # header's System pill (layout.build_layout with db).
         with ui.row().classes("w-full items-center gap-3"):
             service_select = ui.select(["All"] + services, value="All",
-                                       label="Service").classes("w-52") \
+                                        label="Service").classes("w-52") \
                 .mark("service-filter")
             status_select = ui.select(["All"] + list(STATUSES), value="All",
-                                      label="Status").classes("w-40") \
+                                       label="Status").classes("w-40") \
                 .mark("status-filter")
             waiting_badge = ui.badge(f"{waiting} queued",
                                      color="orange" if waiting else "grey")
-            run_filtered_btn = ui.button("Run filtered", icon="play_arrow") \
-                .mark("run-filtered")
             ui.space()
-            add_task_btn = ui.button(icon="add").mark("add-task")
-            with add_task_btn:
-                ui.tooltip("Add task")
+            run_filtered_btn = ui.button("Run filtered", icon="play_arrow") \
+                .props("size=sm").mark("run-filtered")
+            add_task_btn = ui.button("Add task", icon="add") \
+                .props("size=sm").mark("add-task")
 
         table = ui.table(columns=COLUMNS, rows=rows).classes("w-full")
         table.add_slot("body", ROW_BODY)
 
-        # ---- Log section (level-aware views, UI redesign) ----------------
-        # A "Logs" title with the error/warning counts, the view tabs
-        # (All / Errors (n) / Warnings (m)), the Copy action (copies the
-        # active view's retained lines), and the level-aware pane that
-        # follows the selected run: all lines, errors only, warnings only.
+        # ---- Log section (level-aware views, round 2 D4/D5) --------------
+        # A single header row: [toggle arrow] [Logs] [counts] [All]
+        # [Errors (n)] [Warnings (m)] <space> [Copy]. The level views are
+        # compact chip buttons (round 2 D4, replacing the old ui.tabs -
+        # the log-tab-* markers stay) with the active chip in primary
+        # and the rest grey-9; the running counts sit beside the title.
+        # The pane is built inside the log-body wrapper, collapsed by
+        # default (round 2 D5): the toggle arrow flips the hidden class
+        # and its chevron, and the LogPane keeps following the run while
+        # collapsed, so the header counts stay live.
         with ui.row().classes("w-full items-center gap-3"):
+            log_toggle_btn = ui.button(icon="chevron_right") \
+                .props("flat dense").mark("log-toggle")
             ui.label("Logs").classes("text-h6").mark("log-title")
             log_counts = ui.label("").classes(
                 "text-xs text-slate-400").mark("log-counts")
+            log_tab_all = ui.button("All", color="primary") \
+                .props("size=sm").mark("log-tab-all")
+            log_tab_err = ui.button("Errors (0)", color="grey-9") \
+                .props("size=sm").mark("log-tab-error")
+            log_tab_warn = ui.button("Warnings (0)", color="grey-9") \
+                .props("size=sm").mark("log-tab-warning")
             ui.space()
             copy_btn = ui.button(icon="content_copy").mark("log-copy")
             with copy_btn:
                 ui.tooltip("Copy the visible log lines")
-        with ui.tabs().classes("w-full") as log_tabs:
-            ui.tab("all", label="All").mark("log-tab-all")
-            log_tab_err = ui.tab("error", label="Errors (0)") \
-                .mark("log-tab-error")
-            log_tab_warn = ui.tab("warning", label="Warnings (0)") \
-                .mark("log-tab-warning")
-        pane = LogPane(orchestrator, with_levels=True)
-        pane.log.mark("log-view-all")
-        pane.log_error.mark("log-view-error")
-        pane.log_warning.mark("log-view-warning")
-        log_tabs.on_value_change(
-            lambda e: pane.set_view(e.value or "all"))
+
+        log_body = ui.column().classes("w-full gap-2 hidden") \
+            .mark("log-body")
+        with log_body:
+            pane = LogPane(orchestrator, with_levels=True)
+            pane.log.mark("log-view-all")
+            pane.log_error.mark("log-view-error")
+            pane.log_warning.mark("log-view-warning")
+
+        # The active level view (D4: a closure var replaces the old
+        # tabs' value - on_copy and the chip color sync read it).
+        active_view = "all"
+        chips = (("all", log_tab_all), ("error", log_tab_err),
+                 ("warning", log_tab_warn))
+
+        def set_active_view(view: str) -> None:
+            """A level chip: switch the pane to that view and re-sync
+            the chip colors (active primary, the rest grey-9)."""
+            nonlocal active_view
+            active_view = view
+            pane.set_view(view)
+            for name, chip in chips:
+                chip.props(
+                    f"color={'primary' if name == view else 'grey-9'}")
+
+        for name, chip in chips:
+            chip.on("click", lambda _e, view=name: set_active_view(view))
+
+        def on_log_toggle(_e) -> None:
+            """Toggle the log body (D5): flip the hidden class and the
+            arrow's chevron; the pane keeps following the run while
+            collapsed, so the header counts stay live."""
+            if "hidden" in log_body.classes:
+                log_body.classes(remove="hidden")
+                log_toggle_btn.props("icon=expand_more")
+            else:
+                log_body.classes("hidden")
+                log_toggle_btn.props("icon=chevron_right")
+
+        log_toggle_btn.on("click", on_log_toggle)
 
         def on_copy(_e) -> None:
             """Copy the active log view's retained lines to the
             clipboard (the pane keeps the per-view line lists)."""
-            view = log_tabs.value or "all"
-            lines = pane.lines[view]
+            lines = pane.lines[active_view]
             if lines:
                 ui.clipboard.write("\n".join(lines))
                 ui.notify(f"Copied {len(lines)} log line(s)")
@@ -570,7 +618,11 @@ def register_dashboard(db: Database, orchestrator: Orchestrator,
         def refresh() -> None:
             """DB poll (~2 s): rebuild the table, the queued badge, and
             the KPI strip, re-point the log pane at the run it should
-            follow, and refresh the log section's counts and tab labels."""
+            follow, refresh the log section's counts and chip labels,
+            and apply the header System pill's local-only refresh
+            (round 2 D2b piggyback: no network, so a task or recipe
+            change that lands outside a re-check hook still reaches the
+            pill on this poll)."""
             rows = build_rows(db, scheduler,
                               service=service_select.value or "All",
                               status=status_select.value or "All")
@@ -587,8 +639,9 @@ def register_dashboard(db: Database, orchestrator: Orchestrator,
             log_counts.set_text(
                 f"{pane.error_count} errors · "
                 f"{pane.warning_count} warnings")
-            log_tab_err.set_label(f"Errors ({pane.error_count})")
-            log_tab_warn.set_label(f"Warnings ({pane.warning_count})")
+            log_tab_err.set_text(f"Errors ({pane.error_count})")
+            log_tab_warn.set_text(f"Warnings ({pane.warning_count})")
+            system_pill.refresh_local()
 
         service_select.on_value_change(lambda _e: refresh())
         status_select.on_value_change(lambda _e: refresh())
@@ -643,7 +696,8 @@ def register_dashboard(db: Database, orchestrator: Orchestrator,
 
         def on_add_task(_e) -> None:
             """Toolbar Add task (D3.3): the create dialog."""
-            open_task_dialog(db, scheduler, refresh)
+            open_task_dialog(db, scheduler, refresh,
+                             on_saved=system_pill.request_recheck)
 
         add_task_btn.on("click", on_add_task)
 
@@ -655,7 +709,8 @@ def register_dashboard(db: Database, orchestrator: Orchestrator,
         new_task_service = request.query_params.get("new_task")
         if new_task_service:
             open_task_dialog(db, scheduler, refresh,
-                             service=new_task_service)
+                             service=new_task_service,
+                             on_saved=system_pill.request_recheck)
 
         async def on_row_action(e) -> None:
             """Row action buttons (D3.2/D3.3): Run/Pause/Resume / Stop /
@@ -724,7 +779,8 @@ def register_dashboard(db: Database, orchestrator: Orchestrator,
                     ui.notify(f"{detail.get('task', task_id)}: no live "
                               "runner to stop", type="warning")
             elif detail.get("action") == "edit":
-                open_task_dialog(db, scheduler, refresh, task_id=task_id)
+                open_task_dialog(db, scheduler, refresh, task_id=task_id,
+                                 on_saved=system_pill.request_recheck)
                 return
             # Refresh immediately so the button states (the morphing
             # button per status, Stop enabled while running or waiting)

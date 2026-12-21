@@ -16,9 +16,42 @@ by :func:`system_check_summary` for the header pill.
 
 Extracted from ``dashboard.py`` so ``layout.py`` can offer the check
 without importing the dashboard page (import-cycle safety).
+
+Hybrid update model (dashboard UI round 2, D2b): the header pill
+always shows *fresh local state + last known network state*. The
+process-wide module state below (the UI runs in the daemon process, so
+one cache serves all pages/clients) holds the last completed network
+check (``result``), its monotonic timestamp (``checked_at``), its
+wall-clock timestamp (``checked_at_wall``, the panel's "Checked
+HH:MM:SS" line), the ``dirty`` flag, and the ``in_flight`` flag,
+guarded by ``lock`` (state transitions and cache reads only - never
+held during network I/O, so skip-if-busy and ``local_refresh`` are
+never blocked by a check). A second lock, ``env_lock``, serializes
+the environment swap in :func:`run_setup_check` around the vault
+status check so concurrent checks never interleave their
+``BW_API_URL`` / ``BW_API_HOST`` exports.
+
+- :func:`local_refresh` recomputes the per-task rows from the current
+  DB/fs merged with the cached network state - no network, and
+  ``None`` while there is no cache yet.
+- :func:`request_recheck` runs one bounded network pass in a worker
+  thread (``deadline = now + CHECK_DEADLINE_SECONDS``).
+
+Network passes happen only for specific reasons (the trigger matrix):
+page load only when the cache is empty, dirty, or older than
+``STALE_AFTER`` seconds; settings saved; a task created/updated; a
+pill click (always); and external changes (vault unlock/lock, catalog
+publish, disk-edited recipe) at the next page load via the TTL.
+Guarantees: at most one pass in flight, nothing is ever queued (a
+request while one is in flight only marks the cache dirty), the event
+loop is never blocked (worker thread), no call awaits the network, and
+every pass returns within roughly ``CHECK_DEADLINE_SECONDS``.
 """
 
 import os
+import threading
+import time
+from datetime import datetime
 from pathlib import Path
 
 from nicegui import ui
@@ -33,9 +66,37 @@ from ..vault import (
 )
 from vault_transport import VaultTransportError
 
+# Hybrid update model state (process-wide; see the module docstring).
+# ``result``: the last completed network check (the
+# :func:`run_setup_check` shape) or ``None``; ``checked_at``: its
+# monotonic timestamp; ``checked_at_wall``: its wall-clock timestamp
+# (the panel's "Checked HH:MM:SS" line); ``dirty``: a trigger fired
+# while a pass was in flight (or the last pass errored);
+# ``in_flight``: one background pass is running.
+STALE_AFTER = 600
+CHECK_DEADLINE_SECONDS = 20
+
+result: dict | None = None
+checked_at: float | None = None
+checked_at_wall: datetime | None = None
+dirty = False
+in_flight = False
+lock = threading.Lock()
+# Serializes the BW_API_URL/BW_API_HOST swap in run_setup_check (held
+# around the vault status check, unlike ``lock`` it is held during
+# network I/O - the two locks are never nested).
+env_lock = threading.Lock()
+
+
+def _deadline_passed(deadline: float | None) -> bool:
+    """True when the setup-check deadline (monotonic seconds) has passed;
+    ``None`` is unbounded (today's behavior)."""
+    return deadline is not None and time.monotonic() >= deadline
+
 
 def run_setup_check(db: Database, service: str = "All",
-                    status: str = "All") -> dict:
+                    status: str = "All",
+                    deadline: float | None = None) -> dict:
     """Compute the setup check result (O4).
 
     Runs in a worker thread from the UI (the network calls must not
@@ -45,7 +106,16 @@ def run_setup_check(db: Database, service: str = "All",
     Every failure degrades into a state word - the check never raises.
     Returns ``{"vault", "catalog", "tasks"}``: the vault state, the
     catalog state, and one row per task in the filtered set (the same
-    filters build_rows uses)."""
+    filters build_rows uses).
+
+    ``deadline`` (monotonic seconds, optional) bounds the network parts:
+    each network call is gated on the deadline, and a call whose budget
+    is already spent is skipped - the affected part degrades to its
+    failure state word (the vault reads ``"unreachable"``, the catalog
+    ``"unavailable (check timed out)"``, the item rows inherit the vault
+    state) while the local parts (task set, recipe presence, login-block)
+    are always computed. The default ``None`` keeps the unbounded
+    behavior of the run preflight."""
     tasks = [t for t in db.list_tasks()
              if (service == "All" or t["service"] == service)
              and (status == "All" or t["status"] == status)]
@@ -53,22 +123,34 @@ def run_setup_check(db: Database, service: str = "All",
     api_url, api_host = config.vault_settings(db)
     vault_state = "not configured"
     checked_status = None
-    if api_url:
+    if api_url and _deadline_passed(deadline):
+        vault_state = "unreachable"
+    elif api_url:
         saved_env = {name: os.environ.get(name)
                      for name in ("BW_API_URL", "BW_API_HOST")}
-        os.environ["BW_API_URL"] = api_url
-        os.environ["BW_API_HOST"] = api_host
-        try:
+        # env_lock serializes the environment swap (design D2b): two
+        # concurrent checks must not interleave their exports of the
+        # effective (url, host) pair. It is deliberately not ``lock``
+        # (held here during the network status check) so the
+        # skip-if-busy transition and local_refresh stay responsive.
+        with env_lock:
+            os.environ["BW_API_URL"] = api_url
+            os.environ["BW_API_HOST"] = api_host
             try:
-                ok, state = bitwarden_api_check_status(api_url)
-            except (VaultTransportError, VaultAPIError):
-                ok, state = False, None
-        finally:
-            for name, value in saved_env.items():
-                if value is None:
-                    os.environ.pop(name, None)
-                else:
-                    os.environ[name] = value
+                try:
+                    if deadline is None:
+                        ok, state = bitwarden_api_check_status(api_url)
+                    else:
+                        ok, state = bitwarden_api_check_status(
+                            api_url, deadline=deadline)
+                except (VaultTransportError, VaultAPIError):
+                    ok, state = False, None
+            finally:
+                for name, value in saved_env.items():
+                    if value is None:
+                        os.environ.pop(name, None)
+                    else:
+                        os.environ[name] = value
         if ok and state == "unlocked":
             vault_state = "unlocked"
             checked_status = (ok, state)
@@ -80,9 +162,16 @@ def run_setup_check(db: Database, service: str = "All",
     catalog_url = catalog.catalog_url(db)
     if catalog_url is None:
         catalog_state = {"state": "disabled", "count": None, "error": None}
+    elif _deadline_passed(deadline):
+        catalog_state = {"state": "unavailable", "count": None,
+                         "error": "check timed out"}
     else:
-        entries, error, _fetched_at, _stale = \
-            catalog.fetch_index_full(catalog_url)
+        if deadline is None:
+            entries, error, _fetched_at, _stale = \
+                catalog.fetch_index_full(catalog_url)
+        else:
+            entries, error, _fetched_at, _stale = \
+                catalog.fetch_index_full(catalog_url, deadline=deadline)
         if error is None:
             catalog_state = {"state": "ok", "count": len(entries),
                              "error": None}
@@ -92,29 +181,21 @@ def run_setup_check(db: Database, service: str = "All",
 
     rows = []
     for t in tasks:
-        if checked_status is not None:
-            check = vault_item_check(api_url, t["service"], t["user"],
-                                     status=checked_status)
+        if (checked_status is not None
+                and not _deadline_passed(deadline)):
+            if deadline is None:
+                check = vault_item_check(api_url, t["service"], t["user"],
+                                         status=checked_status)
+            else:
+                check = vault_item_check(api_url, t["service"], t["user"],
+                                         status=checked_status,
+                                         deadline=deadline)
             item_state = check["state"]
             match_count = check["match_count"]
         else:
             item_state = vault_state
             match_count = None
-        if (t["mode"] or "auto") == "manual":
-            recipe_state = "manual"
-        else:
-            recipe_state = ("present"
-                            if Path(
-                                resolve_recipe_path(
-                                    t["recipe_file"],
-                                    t["service"])).exists()
-                            else "missing")
-        if t["login_locked"]:
-            login_state = "blocked"
-        elif t["login_pending_run_id"] is not None:
-            login_state = "pending"
-        else:
-            login_state = "ok"
+        recipe_state, login_state = _local_row_fields(t)
         rows.append({
             "id": t["id"],
             "service": t["service"],
@@ -126,6 +207,140 @@ def run_setup_check(db: Database, service: str = "All",
             "login": login_state,
         })
     return {"vault": vault_state, "catalog": catalog_state, "tasks": rows}
+
+
+def _local_row_fields(t: dict) -> tuple[str, str]:
+    """One task's local (no-network) row states: (recipe, login).
+
+    The recipe cell follows the auto-only rule (a manual task needs no
+    recipe, the same rule as the missing-recipe warning); the login
+    cell maps the task's budget columns."""
+    if (t["mode"] or "auto") == "manual":
+        recipe_state = "manual"
+    else:
+        recipe_state = ("present"
+                        if Path(
+                            resolve_recipe_path(
+                                t["recipe_file"],
+                                t["service"])).exists()
+                        else "missing")
+    if t["login_locked"]:
+        login_state = "blocked"
+    elif t["login_pending_run_id"] is not None:
+        login_state = "pending"
+    else:
+        login_state = "ok"
+    return recipe_state, login_state
+
+
+def local_refresh(db: Database) -> dict | None:
+    """Fresh local state + last known network state (no network).
+
+    Recomputes the per-task rows from the current DB/fs (task set,
+    recipe presence, login-block state) merged with the cached
+    vault/catalog state; a task missing from the cache falls back to
+    the vault state (the ``checked_status is None`` semantics of
+    :func:`run_setup_check`). Returns ``None`` while there is no cache
+    yet. Cost: one ``db.list_tasks()`` + one ``Path.exists()`` per
+    task - negligible, safe to call from the event loop."""
+    with lock:
+        cached = result
+        if cached is None:
+            return None
+    rows = []
+    for t in db.list_tasks():
+        cached_row = next(
+            (r for r in cached["tasks"] if r["id"] == t["id"]), None)
+        if cached_row is None:
+            item_state = cached["vault"]
+            match_count = None
+        else:
+            item_state = cached_row["vault"]
+            match_count = cached_row["match_count"]
+        recipe_state, login_state = _local_row_fields(t)
+        rows.append({
+            "id": t["id"],
+            "service": t["service"],
+            "user": t["user"],
+            "task": f"{t['service']} / {t['user'] or '—'}",
+            "vault": item_state,
+            "match_count": match_count,
+            "recipe": recipe_state,
+            "login": login_state,
+        })
+    return {"vault": cached["vault"], "catalog": cached["catalog"],
+            "tasks": rows}
+
+
+def request_recheck(db: Database, updater=None) -> None:
+    """Start one bounded network re-check in a worker thread.
+
+    Skip-if-busy: while a pass is in flight this only marks the cache
+    dirty and returns (nothing is ever queued). Otherwise it runs
+    :func:`run_setup_check` with ``deadline = now +
+    CHECK_DEADLINE_SECONDS``. On completion the cache is updated (the
+    result, plus both timestamps - the timestamps also on error, so
+    the TTL logic never spins), the dirty flag is consumed, and
+    ``updater(result)`` is called. On an unexpected error the result
+    cache is left as it was, the dirty flag is set, and
+    ``updater(None)`` is called so the caller can reset its display to
+    neutral. The caller never blocks; ``updater`` runs in the worker
+    thread and must tolerate the kicking page having unloaded (the
+    cache update happens either way)."""
+    global in_flight, dirty
+    with lock:
+        if in_flight:
+            dirty = True
+            return
+        in_flight = True
+
+    def _pass() -> None:
+        global result, checked_at, checked_at_wall, in_flight, dirty
+        error = False
+        outcome = None
+        try:
+            outcome = run_setup_check(
+                db, deadline=time.monotonic() + CHECK_DEADLINE_SECONDS)
+        except Exception:
+            error = True
+        with lock:
+            checked_at = time.monotonic()
+            checked_at_wall = datetime.now()
+            in_flight = False
+            if error:
+                dirty = True
+            else:
+                result = outcome
+                dirty = False
+        if updater is not None:
+            try:
+                updater(None if error else outcome)
+            except Exception:
+                pass
+
+    threading.Thread(target=_pass, name="setup-check",
+                     daemon=True).start()
+
+
+def mark_stale() -> None:
+    """Mark the cache dirty without any network work.
+
+    For triggers on pages without a pill (onboarding): the next page
+    load sees ``dirty`` and re-checks the network parts."""
+    global dirty
+    with lock:
+        dirty = True
+
+
+def reset_state() -> None:
+    """Test hook: clear the hybrid-model cache and flags entirely."""
+    global result, checked_at, checked_at_wall, dirty, in_flight
+    with lock:
+        result = None
+        checked_at = None
+        checked_at_wall = None
+        dirty = False
+        in_flight = False
 
 
 def setup_vault_line(vault_state: str) -> tuple[str, str]:
@@ -227,41 +442,56 @@ def system_check_summary(result: dict) -> tuple[str, str]:
             "amber")
 
 
+def render_setup_content(result: dict) -> None:
+    """Render the setup check result content into the current slot
+    (O4; round 2 D2 fix): the "Check setup" title, the last-checked
+    timestamp line (``"Checked HH:MM:SS"``, the hybrid model's
+    ``checked_at_wall`` - rendered when a network pass has completed),
+    the vault line, the catalog line, and one row per task (vault item
+    / recipe / login-block cells; a no-tasks state when there are no
+    tasks at all). The persistent panel in ``layout.build_layout``
+    swaps this content in place on every completed pass (on an opaque
+    ``ui.card`` surface, round 3); the dialog wrapper
+    :func:`render_setup_result` keeps the standalone form."""
+    ui.label("Check setup").classes("text-h6")
+    if checked_at_wall is not None:
+        ui.label(f"Checked {checked_at_wall:%H:%M:%S}") \
+            .classes("text-slate-400").mark("setup-checked-at")
+    vault_text, vault_css = setup_vault_line(result["vault"])
+    ui.label(vault_text).classes(f"m-2 {vault_css}") \
+        .mark("setup-vault")
+    catalog_text, catalog_css = setup_catalog_line(result["catalog"])
+    ui.label(catalog_text).classes(f"m-2 {catalog_css}") \
+        .mark("setup-catalog")
+    with ui.column().classes("w-full gap-1"):
+        if not result["tasks"]:
+            ui.label("No tasks") \
+                .classes("text-slate-400").mark("setup-no-tasks")
+        for row in result["tasks"]:
+            with ui.row().classes("w-full items-center gap-3"):
+                ui.label(f"#{row['id']} · {row['task']}") \
+                    .classes("w-52")
+                item_text, item_css = setup_vault_cell(row)
+                ui.label(item_text).classes(
+                    f"w-80 text-sm {item_css}") \
+                    .mark(f"setup-vault-{row['id']}")
+                recipe_text, recipe_css = setup_recipe_cell(row)
+                ui.label(recipe_text).classes(
+                    f"text-sm {recipe_css}") \
+                    .mark(f"setup-recipe-{row['id']}")
+                login_text, login_css = setup_login_cell(row)
+                ui.label(login_text).classes(
+                    f"text-sm {login_css}") \
+                    .mark(f"setup-login-{row['id']}")
+
+
 def render_setup_result(result: dict):
-    """The setup check result dialog (O4): the vault line, the catalog
-    line, and one row per task (vault item / recipe / login-block
-    cells; a no-tasks state when there are no tasks at all). Returns
-    the dialog - the caller keeps it to close the previous panel
-    before the next check (one dialog at a time)."""
-    with ui.dialog() as dialog:
+    """The setup check result dialog (O4): a standalone dialog
+    wrapping :func:`render_setup_content` on an opaque ``ui.card``
+    surface (round 3 - a bare column inside a dialog has no
+    background). Returns the dialog."""
+    with ui.dialog() as dialog, ui.card().classes("w-[640px]"):
         dialog.open()
-        with ui.column().classes("w-[640px] gap-2"):
-            ui.label("Check setup").classes("text-h6")
-            vault_text, vault_css = setup_vault_line(result["vault"])
-            ui.label(vault_text).classes(f"m-2 {vault_css}") \
-                .mark("setup-vault")
-            catalog_text, catalog_css = setup_catalog_line(
-                result["catalog"])
-            ui.label(catalog_text).classes(f"m-2 {catalog_css}") \
-                .mark("setup-catalog")
-            with ui.column().classes("w-full gap-1"):
-                if not result["tasks"]:
-                    ui.label("No tasks") \
-                        .classes("text-slate-400").mark("setup-no-tasks")
-                for row in result["tasks"]:
-                    with ui.row().classes("w-full items-center gap-3"):
-                        ui.label(f"#{row['id']} · {row['task']}") \
-                            .classes("w-52")
-                        item_text, item_css = setup_vault_cell(row)
-                        ui.label(item_text).classes(
-                            f"w-80 text-sm {item_css}") \
-                            .mark(f"setup-vault-{row['id']}")
-                        recipe_text, recipe_css = setup_recipe_cell(row)
-                        ui.label(recipe_text).classes(
-                            f"text-sm {recipe_css}") \
-                            .mark(f"setup-recipe-{row['id']}")
-                        login_text, login_css = setup_login_cell(row)
-                        ui.label(login_text).classes(
-                            f"text-sm {login_css}") \
-                            .mark(f"setup-login-{row['id']}")
+        with ui.column().classes("w-full gap-2"):
+            render_setup_content(result)
     return dialog

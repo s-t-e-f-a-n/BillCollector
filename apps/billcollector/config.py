@@ -7,6 +7,7 @@ keeps the test suite from touching the production ``apps/`` data.
 """
 
 import os
+import secrets
 from pathlib import Path
 
 # The package lives at apps/billcollector/, so the app root is the parent dir.
@@ -30,6 +31,12 @@ RUN_DIR = DATA_DIR / "runs"
 BROWSER_DIR = Path(os.environ.get("BC_BROWSER_DIR") or APP_DIR / "browser")
 PROFILE_ROOT = _path("BC_PROFILE_ROOT", BROWSER_DIR / "profiles")
 DOWNLOAD_DIR = _path("BC_DOWNLOAD_DIR", APP_DIR / "Downloads")
+
+# The storage secret signs NiceGUI's session cookies, which back the
+# per-user storage (``app.storage.user`` - the collapsible-sidebar
+# state, dashboard UI round 2). Generated once per install and persisted
+# next to the data (see :func:`storage_secret`).
+STORAGE_SECRET_FILE = DATA_DIR / "nicegui-storage-secret"
 
 # Recipes stay as git-versioned YAML on disk (decision 7).
 RECIPE_DIR = APP_DIR / "recipes_playwright"
@@ -93,6 +100,22 @@ def ensure_dirs() -> None:
         d.mkdir(parents=True, exist_ok=True)
     if RECIPE_EXTRA_DIR is not None:
         RECIPE_EXTRA_DIR.mkdir(parents=True, exist_ok=True)
+
+
+def storage_secret() -> str:
+    """The NiceGUI storage secret, which signs the session cookies that
+    back ``app.storage.user`` (the collapsible-sidebar state, dashboard
+    UI round 2). Generated once per install and persisted in
+    ``STORAGE_SECRET_FILE`` with owner-only permissions, so a daemon
+    restart keeps the same sessions; an existing value is read back
+    untouched."""
+    if STORAGE_SECRET_FILE.exists():
+        return STORAGE_SECRET_FILE.read_text(encoding="utf-8").strip()
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    secret = secrets.token_urlsafe(32)
+    STORAGE_SECRET_FILE.write_text(secret, encoding="utf-8")
+    os.chmod(STORAGE_SECRET_FILE, 0o600)
+    return secret
 
 
 def load_env() -> None:

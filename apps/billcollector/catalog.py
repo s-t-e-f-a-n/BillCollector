@@ -36,6 +36,8 @@ state (the D3 hard guarantee).
 import hashlib
 import json
 import logging
+import os
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -151,10 +153,21 @@ def _parse_entries(payload):
     return entries
 
 
-def _fetch_fresh(url, timeout=INDEX_TIMEOUT):
+def _fetch_fresh(url, timeout=INDEX_TIMEOUT, deadline=None):
     """One bounded GET + defensive parse: ``(entries, error,
     fetched_at)`` - on success ``error`` is None; on any failure the
-    entries are ``[]`` and ``fetched_at`` is None."""
+    entries are ``[]`` and ``fetched_at`` is None.
+
+    ``deadline`` (monotonic seconds, optional) is the setup-check bound:
+    the fetch is skipped entirely once the deadline has passed (``error``
+    is ``"check timed out"``); otherwise the request timeout is capped at
+    the remaining budget. The default ``None`` keeps the unbounded fetch
+    (the install/seed path is untouched)."""
+    if deadline is not None:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return [], "check timed out", None
+        timeout = min(timeout, remaining)
     try:
         response = requests.get(url, timeout=timeout)
     except requests.RequestException as e:
@@ -174,15 +187,19 @@ def _fetch_fresh(url, timeout=INDEX_TIMEOUT):
     return entries, None, fetched_at
 
 
-def fetch_index_full(url, timeout=INDEX_TIMEOUT):
+def fetch_index_full(url, timeout=INDEX_TIMEOUT, deadline=None):
     """GET the catalog index at ``url`` and parse it defensively.
 
     Returns ``(entries, error, fetched_at, stale)``: on a fresh
     success ``error`` is None and ``stale`` is False; when the fetch
     fails and a cache for exactly this URL exists, the cached entries
     are served with ``stale`` True and the fetch ``error``; otherwise
-    the entries are ``[]``. Never raises to the caller."""
-    entries, error, fetched_at = _fetch_fresh(url, timeout)
+    the entries are ``[]``. Never raises to the caller.
+
+    ``deadline`` (monotonic seconds, optional) is the setup-check bound,
+    passed to the fetch: a deadline that has already passed reports the
+    fetch as ``"check timed out"``."""
+    entries, error, fetched_at = _fetch_fresh(url, timeout, deadline=deadline)
     if error is None:
         return entries, None, fetched_at, False
     payload, cached_at = _read_cache(url)
@@ -242,9 +259,13 @@ def install(db, entry):
     """Fetch + validate + write the recipe of ``entry`` (D4).
 
     The file is fetched via :func:`fetch_recipe_file`, passed through
-    the full ``recipes.validate_recipe`` gate, and written to
-    ``config.recipe_save_path_for`` (the overlay when configured,
-    else the built-in dir). With ``git_commit_enabled`` a best-effort
+    the full ``recipes.validate_recipe`` gate, and written atomically
+    to ``config.recipe_save_path_for`` (the overlay when configured,
+    else the built-in dir): the content goes to a ``.tmp`` sibling and
+    ``os.replace`` moves it into place, so a reader never observes an
+    empty or partial recipe file (the install runs in a worker thread
+    while the UI keeps serving). With ``git_commit_enabled`` a
+    best-effort
     :func:`gitcommit.git_commit` follows (message
     ``recipe(<service>): installed from catalog``) - a commit failure
     is a partial success (the editor's "saved, but git commit failed"
@@ -264,10 +285,16 @@ def install(db, entry):
     if not ok:
         return False, f"validation failed: {gate_error}"
     path = config.recipe_save_path_for(service)
+    tmp = path.with_name(path.name + ".tmp")
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(text, encoding="utf-8")
+        tmp.write_text(text, encoding="utf-8")
+        os.replace(tmp, path)
     except OSError as e:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
         return False, f"cannot write recipe file: {e}"
     value = str(db.get_setting("git_commit_enabled") or "").strip().lower()
     if value in _TRUTHY:

@@ -45,7 +45,8 @@ def _valid_cron(cron: str) -> bool:
 
 def open_task_dialog(db: Database, scheduler: TaskScheduler, refresh,
                      task_id: int | None = None,
-                     service: str | None = None) -> None:
+                     service: str | None = None,
+                     on_saved=None) -> None:
     """Open the create dialog (``task_id`` None) or the edit dialog.
 
     The content renders in a fixed-width card: a bare ``q-dialog`` floats
@@ -55,7 +56,10 @@ def open_task_dialog(db: Database, scheduler: TaskScheduler, refresh,
     table so the change is visible without waiting for the ~2 s poll.
     ``service`` (create dialog only) prefills the service input (the
     recipe catalog's "New task" deep link); the recipe-label auto-update
-    covers the rest."""
+    covers the rest. ``on_saved`` is an optional no-arg callback invoked
+    after a successful create/update (before ``refresh()``) - the
+    round 2 D2b trigger-matrix hook (the caller passes its layout
+    handle's ``request_recheck``)."""
     task = db.get_task(task_id) if task_id is not None else None
 
     with ui.dialog() as dialog, ui.card().classes("w-96"):
@@ -184,6 +188,8 @@ def open_task_dialog(db: Database, scheduler: TaskScheduler, refresh,
                 scheduler.sync_task(task_id)
                 ui.notify(f"Task {task['service']} / {task['user'] or '—'} "
                           "updated")
+            if on_saved is not None:
+                on_saved()
             refresh()
             dialog.close()
 

@@ -38,6 +38,7 @@ from nicegui import app as nicegui_app
 from nicegui import core as _nicegui_core
 from nicegui import ui
 
+from .. import config
 from ..db import Database
 from ..orchestrator import Orchestrator
 from ..scheduler import TaskScheduler
@@ -203,4 +204,8 @@ def start(host: str, port: int) -> None:
 
     nicegui_app.on_startup(startup)
     nicegui_app.on_shutdown(shutdown)
-    ui.run(host=host, port=port, title="BillCollector", show=False, reload=False)
+    # storage_secret enables app.storage.user (the collapsible-sidebar
+    # state, round 2 D6): without it the request tracking middleware is
+    # never added and every storage.user access raises.
+    ui.run(host=host, port=port, title="BillCollector", show=False,
+           reload=False, storage_secret=config.storage_secret())

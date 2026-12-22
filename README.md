@@ -418,7 +418,7 @@ The vault API can equally be configured from the UI (wizard or Settings; [Daemon
 
 #### Sync cache after a vault change
 
-Credential changes made in the Vaultwarden Web UI can be served stale by the Bitwarden API's sync cache. If a run keeps using a value you changed in the Web UI, force a resync of the `bw serve` cache:
+Credential changes made in the Vaultwarden Web UI can be served stale by the Bitwarden API's sync cache. If a run keeps using a value you changed in the Web UI, or a newly created item is not found, force a resync of the `bw serve` cache. In the UI, press **Sync vault** in the System panel (header **System** pill → "Check setup") or in Settings → Vault: it triggers the resync and immediately re-runs the setup check, so the new vault state shows up in the panel within ~20 s. For headless operation (or as a fallback), force the resync from the shell:
 
 ```bash
 curl -sX POST "$BW_API_URL/sync?force=true"

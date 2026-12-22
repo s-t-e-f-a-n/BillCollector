@@ -11,6 +11,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [v0.9] - 2026-12-21
 
+### Added
+
+- Dashboard UI redesign: System status pill in the shared header runs the
+  setup check on demand (green/amber summary), task rows show a health status
+  badge (ok/failed/idle/running/paused/Session) with queued count, the log
+  view is level-aware with All / Errors / Warnings tabs and copy, and the
+  next-run countdown shows service/user detail.
+- Dashboard UI round 2: bounded setup-check deadline, collapsible sidebar,
+  refreshed recipes/settings/tasks/onboarding pages, opaque setup-dialog
+  surface, and sidebar geometry fixes.
+
 ### Fixed
 
 - Validate all shipped recipes and require every named mock-portal regression

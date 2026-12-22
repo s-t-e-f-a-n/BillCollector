@@ -40,6 +40,9 @@ available and idempotent. ``ui_password_hash``, ``session_secret`` and
 ``onboarding_done`` are not part of this form.
 """
 
+import asyncio
+from datetime import datetime
+
 from fastapi import Request
 from nicegui import ui
 
@@ -47,6 +50,7 @@ from .. import catalog, config
 from ..db import Database
 from .auth import MIN_PASSWORD_LENGTH, hash_password, require_auth, set_password_hash
 from .layout import build_layout
+from .setup_check import request_sync
 
 # (key, label, kind, hint): one entry per daemon setting. ``kind``
 # drives the input element and the validation: ``text`` (non-empty),
@@ -120,6 +124,11 @@ def register_settings(db: Database) -> None:
         if redirect is not None:
             return redirect
         system_pill = build_layout(active="Settings", db=db)
+        # The vault sync's completion callback arrives from the worker
+        # thread; marshal its UI work onto this page's event loop and
+        # re-enter the page's slot (the layout updater pattern).
+        loop = asyncio.get_running_loop()
+        client = ui.context.client
 
         ui.label("Settings").classes("text-h6")
 
@@ -235,6 +244,56 @@ def register_settings(db: Database) -> None:
                             hint = ("Empty: no BW_API_URL environment "
                                     "value set.")
                         controls[key] = field_row(label, k, kind, hint)
+                    # The "Sync vault" action: forces a resync of the
+                    # local bw serve cache (the shared
+                    # setup_check.request_sync worker - skip-if-busy
+                    # across both surfaces), then a setup re-check
+                    # refreshes the module cache; the header pill picks
+                    # up the fresh result on its next trigger.
+                    with ui.row().classes("w-full items-center gap-3"):
+                        sync_btn = ui.button(
+                            "Sync vault", icon="sync") \
+                            .props("flat dense no-caps") \
+                            .mark("set-vault-sync")
+                        with sync_btn:
+                            ui.tooltip(
+                                "Force a resync of the local bw serve "
+                                "cache; a new setup check follows")
+                        sync_status = ui.label("").classes(
+                            "text-xs").mark("set-vault-sync-status")
+
+                    def on_vault_sync(_e=None) -> None:
+                        sync_btn.disable()
+                        sync_status.set_text("Syncing vault…") \
+                            .classes("text-xs text-amber-300")
+
+                        def apply_sync(outcome) -> None:
+                            try:
+                                with client:
+                                    sync_btn.enable()
+                                    if outcome.get("state") == "ok":
+                                        stamp = datetime.now() \
+                                            .strftime("%H:%M:%S")
+                                        sync_status.set_text(
+                                            f"Vault synced {stamp}") \
+                                            .classes(
+                                                "text-xs text-green-400")
+                                    else:
+                                        sync_status.set_text(
+                                            "Vault sync failed: "
+                                            f"{outcome.get('error')}") \
+                                            .classes(
+                                                "text-xs text-red-400")
+                            except Exception:
+                                pass
+
+                        def schedule_sync(outcome) -> None:
+                            loop.call_soon_threadsafe(apply_sync, outcome)
+
+                        request_sync(db, on_sync=schedule_sync,
+                                     on_recheck=None)
+
+                    sync_btn.on("click", on_vault_sync)
 
             # ---- Git -------------------------------------------------------
             with ui.card().classes("w-full"):

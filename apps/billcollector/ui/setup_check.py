@@ -36,6 +36,10 @@ status check so concurrent checks never interleave their
   ``None`` while there is no cache yet.
 - :func:`request_recheck` runs one bounded network pass in a worker
   thread (``deadline = now + CHECK_DEADLINE_SECONDS``).
+- :func:`request_sync` forces a resync of the local ``bw serve`` cache
+  in a worker thread (the "Sync vault" action, bounded by
+  ``SYNC_DEADLINE_SECONDS``) and, on success, requests one setup
+  re-check so the fresh vault state surfaces in the panel.
 
 Network passes happen only for specific reasons (the trigger matrix):
 page load only when the cache is empty, dirty, or older than
@@ -62,6 +66,7 @@ from ..db import Database
 from ..vault import (
     VaultAPIError,
     bitwarden_api_check_status,
+    sync_vault,
     vault_item_check,
 )
 from vault_transport import VaultTransportError
@@ -75,12 +80,18 @@ from vault_transport import VaultTransportError
 # ``in_flight``: one background pass is running.
 STALE_AFTER = 600
 CHECK_DEADLINE_SECONDS = 20
+# Worst-case sync bound: 3 attempts * 10 s timeout under the standard
+# retry policy (vault.py), plus the retry backoffs.
+SYNC_DEADLINE_SECONDS = 35
 
 result: dict | None = None
 checked_at: float | None = None
 checked_at_wall: datetime | None = None
 dirty = False
 in_flight = False
+# One "Sync vault" action is running (skip-if-busy, mirrors the check
+# protocol; shared by the System panel and the Settings Vault card).
+sync_in_flight = False
 lock = threading.Lock()
 # Serializes the BW_API_URL/BW_API_HOST swap in run_setup_check (held
 # around the vault status check, unlike ``lock`` it is held during
@@ -319,7 +330,87 @@ def request_recheck(db: Database, updater=None) -> None:
                 pass
 
     threading.Thread(target=_pass, name="setup-check",
+                      daemon=True).start()
+
+
+def request_sync(db: Database, on_sync=None, on_recheck=None) -> None:
+    """Start one bounded ``bw serve`` resync in a worker thread.
+
+    The "Sync vault" action (System panel / Settings Vault card): one
+    daemon worker per call (``name="vault-sync"``), the event loop is
+    never blocked and the caller never awaits. The worker resolves the
+    effective vault API URL (``config.vault_settings``; an empty result
+    is a bounded no-network error), skips when a sync is already in
+    flight (the ``sync_in_flight`` flag, guarded by ``lock``), and -
+    under ``env_lock``, exporting the effective (url, host) pair around
+    the call (the :func:`run_setup_check` pattern, ``vault_http_request``
+    reads ``BW_API_HOST`` for the Host header) - runs
+    :func:`sync_vault` with ``deadline = now + SYNC_DEADLINE_SECONDS``.
+    Success calls ``on_sync({"state": "ok", "title"})`` and then
+    requests one setup re-check (``on_recheck`` is passed through as
+    the re-check's updater - ``None`` keeps the module cache update
+    without a UI updater, the Settings surface); failure calls
+    ``on_sync({"state": "error", "error"})`` and never re-checks (the
+    last known state stays the best known state). Neither the sync nor
+    the worker raises: an unexpected exception degrades to a bounded
+    error. ``on_sync`` runs in the worker thread and must tolerate the
+    calling page having unloaded (callers marshal their UI work onto
+    the event loop)."""
+
+    def _worker() -> None:
+        global sync_in_flight
+        api_url, api_host = config.vault_settings(db)
+        if not api_url:
+            _call_on_sync(on_sync, {
+                "state": "error",
+                "error": "no vault API URL configured (Settings)"})
+            return
+        with lock:
+            if sync_in_flight:
+                _call_on_sync(on_sync, {
+                    "state": "error",
+                    "error": "sync already in progress"})
+                return
+            sync_in_flight = True
+        outcome = None
+        try:
+            saved_env = {name: os.environ.get(name)
+                         for name in ("BW_API_URL", "BW_API_HOST")}
+            with env_lock:
+                os.environ["BW_API_URL"] = api_url
+                os.environ["BW_API_HOST"] = api_host
+                try:
+                    outcome = sync_vault(
+                        api_url,
+                        deadline=time.monotonic() + SYNC_DEADLINE_SECONDS)
+                finally:
+                    for name, value in saved_env.items():
+                        if value is None:
+                            os.environ.pop(name, None)
+                        else:
+                            os.environ[name] = value
+        except Exception as e:
+            outcome = {"state": "error",
+                       "error": f"sync failed ({type(e).__name__})"}
+        finally:
+            with lock:
+                sync_in_flight = False
+        _call_on_sync(on_sync, outcome)
+        if outcome.get("state") == "ok":
+            request_recheck(db, updater=on_recheck)
+
+    threading.Thread(target=_worker, name="vault-sync",
                      daemon=True).start()
+
+
+def _call_on_sync(on_sync, outcome) -> None:
+    """Call the ``on_sync`` callback without letting it break the
+    worker (the calling page may have unloaded mid-sync)."""
+    if on_sync is not None:
+        try:
+            on_sync(outcome)
+        except Exception:
+            pass
 
 
 def mark_stale() -> None:
@@ -333,14 +424,17 @@ def mark_stale() -> None:
 
 
 def reset_state() -> None:
-    """Test hook: clear the hybrid-model cache and flags entirely."""
+    """Test hook: clear the hybrid-model cache and flags entirely
+    (including the sync flag)."""
     global result, checked_at, checked_at_wall, dirty, in_flight
+    global sync_in_flight
     with lock:
         result = None
         checked_at = None
         checked_at_wall = None
         dirty = False
         in_flight = False
+        sync_in_flight = False
 
 
 def setup_vault_line(vault_state: str) -> tuple[str, str]:

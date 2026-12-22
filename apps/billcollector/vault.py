@@ -159,6 +159,46 @@ def is_string_valid(string):
         return False
 
 
+def sync_vault(api_url, deadline=None):
+    """Force a resync of the local ``bw serve`` cache.
+
+    ``POST {api_url}/sync?force=true`` (the README-documented form)
+    refreshes the ``bw serve`` in-memory sync state, so vault items
+    created or changed in the Vaultwarden web vault become visible to
+    the API without a container restart. Returns
+    ``{"state": "ok", "title"}`` on success (``title`` is the server's
+    informational line, e.g. ``"Syncing complete."``) or
+    ``{"state": "error", "error"}`` with bounded diagnostics only - a
+    status code or a bounded exception message, never a response body
+    (the module's redaction policy). The function never raises.
+
+    ``deadline`` (monotonic seconds, optional) is passed to
+    :func:`vault_request` - the same semantics as the setup-check use."""
+    url = f"{api_url}/sync?force=true"
+    try:
+        if deadline is None:
+            response = vault_request("POST", url, None)
+        else:
+            response = vault_request("POST", url, None, deadline=deadline)
+    except (VaultAPIError, VaultTransportError) as e:
+        status = getattr(e, "status", None)
+        if status is not None:
+            return {"state": "error",
+                    "error": f"sync failed (status {status})"}
+        return {"state": "error",
+                "error": str(e) or type(e).__name__}
+    try:
+        body = response.json()
+    except (TypeError, ValueError):
+        return {"state": "error", "error": "sync failed (invalid response)"}
+    if isinstance(body, dict) and body.get("success") is True:
+        data = body.get("data")
+        title = data.get("title") if isinstance(data, dict) else None
+        return {"state": "ok",
+                "title": title if isinstance(title, str) else ""}
+    return {"state": "error", "error": "sync failed (unexpected response)"}
+
+
 def post_json(url, payload):
     """POST ``payload``; returns the JSON body as a string, or False on error."""
     try:

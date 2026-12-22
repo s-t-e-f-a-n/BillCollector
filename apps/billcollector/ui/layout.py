@@ -55,6 +55,7 @@ import asyncio
 import json
 import time
 from collections.abc import Callable
+from datetime import datetime
 
 from nicegui import app as nicegui_app
 from nicegui import ui
@@ -66,6 +67,7 @@ from .setup_check import (
     local_refresh,
     render_setup_content,
     request_recheck,
+    request_sync,
     system_check_summary,
 )
 from .theme import apply_theme, pill
@@ -216,10 +218,50 @@ def build_layout(active: str = "", daemon_running: bool = True,
             if db is not None:
                 setup_dialog = None
                 setup_content = None
+                sync_btn = None
+                sync_status = None
                 shown_sig = None
                 shown_pill = None
                 panel_open = False
                 placeholder_shown = False
+
+                def _on_sync_click(_e=None) -> None:
+                    """The panel's **Sync vault** button: kick one
+                    bounded ``bw serve`` resync (skip-if-busy), disable
+                    the button while it runs, and report the bounded
+                    outcome beside it (``Syncing vault…`` /
+                    ``Vault synced HH:MM:SS`` /
+                    ``Vault sync failed: <bounded>``). On success
+                    request_sync requests the setup re-check, whose
+                    completion re-renders the panel through the usual
+                    updater - no extra wiring."""
+                    sync_btn.disable()
+                    sync_status.set_text("Syncing vault…") \
+                        .classes("text-xs text-amber-300")
+
+                    def apply_sync(outcome) -> None:
+                        try:
+                            with client:
+                                sync_btn.enable()
+                                if outcome.get("state") == "ok":
+                                    stamp = datetime.now() \
+                                        .strftime("%H:%M:%S")
+                                    sync_status.set_text(
+                                        f"Vault synced {stamp}") \
+                                        .classes("text-xs text-green-400")
+                                else:
+                                    sync_status.set_text(
+                                        "Vault sync failed: "
+                                        f"{outcome.get('error')}") \
+                                        .classes("text-xs text-red-400")
+                        except Exception:
+                            pass
+
+                    def schedule_sync(outcome) -> None:
+                        loop.call_soon_threadsafe(apply_sync, outcome)
+
+                    request_sync(db, on_sync=schedule_sync,
+                                 on_recheck=_schedule_state)
 
                 def _open_panel() -> None:
                     """Open (or lazily create) the persistent result
@@ -229,15 +271,34 @@ def build_layout(active: str = "", daemon_running: bool = True,
                     close/delete/re-open flash). The column sits on an
                     opaque ``ui.card`` surface (round 3) - a bare column
                     inside a dialog has no background, so the page
-                    shows through the text. The dialog's ``value`` is
-                    its open flag - a user-initiated close arrives as a
-                    value change to False - which tracks ``panel_open``
-                    for the completion re-render."""
-                    nonlocal setup_dialog, setup_content, panel_open
+                    shows through the text. The **Sync vault** row is
+                    part of the card, above the swapped content column,
+                    so it survives every in-place re-render (the
+                    content swap clears only the column's children).
+                    The dialog's ``value`` is its open flag - a
+                    user-initiated close arrives as a value change to
+                    False - which tracks ``panel_open`` for the
+                    completion re-render."""
+                    nonlocal setup_dialog, setup_content, sync_btn, \
+                        sync_status, panel_open
                     if setup_dialog is None:
                         with ui.dialog() as setup_dialog:
                             setup_dialog.mark("setup-dialog")
                             with ui.card().classes("w-[640px]"):
+                                with ui.row().classes(
+                                        "w-full items-center gap-3"):
+                                    sync_btn = ui.button(
+                                        "Sync vault", icon="sync") \
+                                        .props("flat dense no-caps") \
+                                        .mark("setup-sync-btn")
+                                    with sync_btn:
+                                        ui.tooltip(
+                                            "Force a resync of the "
+                                            "local bw serve cache; a "
+                                            "new setup check follows")
+                                    sync_status = ui.label("").classes(
+                                        "text-xs") \
+                                        .mark("setup-sync-status")
                                 setup_content = ui.column().classes(
                                     "w-full gap-2")
 
@@ -246,6 +307,7 @@ def build_layout(active: str = "", daemon_running: bool = True,
                             panel_open = bool(e.value)
 
                         setup_dialog.on_value_change(on_panel_value)
+                        sync_btn.on("click", _on_sync_click)
                     setup_dialog.open()
                     panel_open = True
 

@@ -20,6 +20,7 @@ URL, one status call, no navigation).
 import asyncio
 import os
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -30,6 +31,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "apps"))
 from billcollector import catalog  # noqa: E402
 from billcollector.db import Database  # noqa: E402
 from billcollector.ui import auth  # noqa: E402
+from billcollector.ui import settings as ui_settings  # noqa: E402
 from billcollector.ui import setup_check as sc  # noqa: E402
 
 GOOD_PASSWORD = "ui-test-pass-1"
@@ -373,6 +375,68 @@ async def test_save_requests_the_background_setup_recheck(
 
     # No navigation: the settings page is still mounted.
     assert user.find(marker="set-save").elements
+
+
+async def test_settings_vault_card_sync_button(user, testdb, monkeypatch):
+    """The Vault card's **Sync vault** button (vault-sync plan): it
+    kicks the shared ``request_sync`` worker (patched here), disables
+    the button while the sync runs and reports the bounded outcome
+    beside it (``Syncing vault…`` → ``Vault sync failed: …`` in red);
+    the requested re-check is ``None`` (the settings page has no panel
+    of its own; the module cache is still updated inside the worker's
+    re-check)."""
+    monkeypatch.setenv("BW_API_URL", VAULT_URL)
+    monkeypatch.delenv("BW_API_HOST", raising=False)
+    monkeypatch.setattr(
+        sc, "bitwarden_api_check_status",
+        lambda url, deadline=None: (True, "unlocked"))
+    monkeypatch.setattr(sc, "vault_item_check",
+                        lambda *a, **k: {"state": "ok", "match_count": 1})
+    monkeypatch.setattr(
+        catalog, "fetch_index_full",
+        lambda url, timeout=10, deadline=None:
+            ([], None, "2026-12-10T08:00:00+00:00", False))
+
+    sync_calls = []
+
+    def fake_request_sync(d, on_sync=None, on_recheck=None):
+        sync_calls.append({"db": d, "on_recheck": on_recheck})
+
+        def deliver():
+            time.sleep(0.1)
+            on_sync({"state": "error",
+                     "error": "sync failed (status 400)"})
+
+        threading.Thread(target=deliver, daemon=True).start()
+
+    monkeypatch.setattr(ui_settings, "request_sync", fake_request_sync)
+
+    await _login(user, testdb)
+    await user.open("/settings")
+    await _wait(lambda: not sc.in_flight,
+                "the load-time pass did not settle")
+
+    (btn,) = user.find(marker="set-vault-sync").elements
+    (status,) = user.find(marker="set-vault-sync-status").elements
+
+    # The click handler runs inline (a sync handler): the button is
+    # disabled and the status armed before the (fake) worker delivers.
+    user.find(marker="set-vault-sync").click()
+    assert btn.enabled is False
+    assert status.text == "Syncing vault…"
+
+    await _wait(lambda: status.text.startswith("Vault sync failed"),
+                "the sync outcome did not land on the status label")
+    assert "sync failed (status 400)" in status.text
+    assert "text-red-400" in " ".join(status.classes)
+    assert btn.enabled is True
+
+    # The handler passes the page's own connection (same file as the
+    # fixture's connection, a different object) and requests no panel
+    # re-check of its own.
+    assert len(sync_calls) == 1
+    assert sync_calls[0]["db"].path == os.environ["BC_UI_TEST_DB"]
+    assert sync_calls[0]["on_recheck"] is None
 
 
 if __name__ == "__main__":

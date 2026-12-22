@@ -94,6 +94,7 @@ from billcollector.db import Database  # noqa: E402
 from billcollector.orchestrator import Orchestrator  # noqa: E402
 from billcollector.scheduler import TaskScheduler  # noqa: E402
 from billcollector.ui import auth  # noqa: E402
+from billcollector.ui import layout as ui_layout  # noqa: E402
 from billcollector.ui import session as ui_session  # noqa: E402
 from billcollector.ui import setup_check as sc  # noqa: E402
 from billcollector.ui.dashboard import (  # noqa: E402
@@ -1894,6 +1895,68 @@ async def test_setup_panel_sits_on_an_opaque_card_surface(
         (vault,) = user.find(marker="setup-vault").elements
 
 
+async def test_setup_panel_sync_vault_button(user, testdb, monkeypatch):
+    """The System panel's **Sync vault** button (vault-sync plan): it
+    kicks the shared ``request_sync`` worker (patched here), disables
+    the button while the sync runs and reports the bounded outcome
+    beside it (``Syncing vault…`` → ``Vault synced HH:MM:SS``); the
+    requested re-check carries the panel's own updater (the in-place
+    re-render path, not ``None``), and the sync row keeps the same
+    button instance across the panel's content swaps (it lives on the
+    card, above the swapped column)."""
+    monkeypatch.setenv("BW_API_URL", VAULT_URL)
+    monkeypatch.delenv("BW_API_HOST", raising=False)
+    _stub_vault_unlocked(monkeypatch)
+    _stub_catalog(monkeypatch, entries=[{"service": "x"}])
+
+    sync_calls = []
+
+    def fake_request_sync(d, on_sync=None, on_recheck=None):
+        sync_calls.append({"db": d, "on_recheck": on_recheck})
+
+        def deliver():
+            time.sleep(0.1)
+            on_sync({"state": "ok", "title": "Syncing complete."})
+
+        threading.Thread(target=deliver, daemon=True).start()
+
+    monkeypatch.setattr(ui_layout, "request_sync", fake_request_sync)
+
+    testdb.create_task("sp-sync", "u1", enabled=True)
+    await _login(user, testdb)
+    await user.open("/")
+    await _wait(lambda: not sc.in_flight,
+                "the load-time pass did not settle")
+
+    user.find(marker="system-pill").click()
+    await _wait_setup(user)
+
+    (btn,) = user.find(marker="setup-sync-btn").elements
+    (status,) = user.find(marker="setup-sync-status").elements
+
+    # The click handler runs inline (a sync handler): the button is
+    # disabled and the status armed before the (fake) worker delivers.
+    user.find(marker="setup-sync-btn").click()
+    assert btn.enabled is False
+    assert status.text == "Syncing vault…"
+
+    await _wait(lambda: status.text.startswith("Vault synced"),
+                "the sync outcome did not land on the status label")
+    assert btn.enabled is True
+    assert "text-green-400" in " ".join(status.classes)
+
+    # The requested re-check carries the panel's own updater; the
+    # handler passes the page's own connection (same file as the
+    # fixture's connection, a different object).
+    assert len(sync_calls) == 1
+    assert sync_calls[0]["db"].path == os.environ["BC_UI_TEST_DB"]
+    assert sync_calls[0]["on_recheck"] is not None
+
+    # The sync row is part of the card, not the swapped content column:
+    # the same button instance answers the marker.
+    assert user.find(marker="setup-sync-btn").elements == {btn}
+
+
 async def test_system_pill_carries_the_centered_flex_classes(
         user, testdb, monkeypatch):
     """D2a: the System pill keeps ``flex items-center`` both in its
@@ -2246,7 +2309,172 @@ def test_reset_state_clears_the_cached_check(tmp_path, monkeypatch):
         assert sc.checked_at_wall is None
         assert sc.dirty is False
         assert sc.in_flight is False
+        assert sc.sync_in_flight is False
         assert sc.local_refresh(db) is None
+    finally:
+        db.close()
+
+
+def test_request_sync_exports_env_and_requests_the_recheck(tmp_path,
+                                                           monkeypatch):
+    """The sync worker (vault-sync plan): it resolves the effective
+    vault URL, exports the (url, host) pair around the ``sync_vault``
+    call (the ``vault_http_request`` Host-header pattern) and restores
+    the environment afterwards; on success it delivers the outcome via
+    ``on_sync`` and then requests exactly one setup re-check (the
+    ``on_recheck`` token is passed through as the re-check's
+    updater)."""
+    db = Database(path=tmp_path / "bc.db")
+    try:
+        db.create_task("cs-sync", "u1", enabled=True)
+        monkeypatch.setenv("BW_API_URL", VAULT_URL)
+        monkeypatch.delenv("BW_API_HOST", raising=False)
+
+        env_seen = []
+        calls = []
+        rechecks = []
+
+        def fake_sync(api_url, deadline=None):
+            calls.append(api_url)
+            env_seen.append((os.environ.get("BW_API_URL"),
+                             os.environ.get("BW_API_HOST")))
+            return {"state": "ok", "title": "Syncing complete."}
+
+        monkeypatch.setattr(sc, "sync_vault", fake_sync)
+        monkeypatch.setattr(
+            sc, "request_recheck",
+            lambda d, updater=None: rechecks.append((d, updater)))
+
+        outcomes = []
+        sc.request_sync(db, on_sync=outcomes.append,
+                        on_recheck="updater-token")
+        _wait_module(lambda: outcomes and not sc.sync_in_flight,
+                     "the sync worker did not complete")
+
+        assert calls == [VAULT_URL]
+        assert env_seen == [(VAULT_URL, "")]
+        # The environment is restored once the worker finishes.
+        assert os.environ.get("BW_API_URL") == VAULT_URL
+        assert "BW_API_HOST" not in os.environ
+        assert outcomes == [{"state": "ok",
+                             "title": "Syncing complete."}]
+        assert len(rechecks) == 1
+        assert rechecks[0][0] is db
+        assert rechecks[0][1] == "updater-token"
+    finally:
+        db.close()
+
+
+def test_request_sync_without_a_vault_url_is_a_bounded_error(tmp_path,
+                                                             monkeypatch):
+    """The sync worker's no-URL path (vault-sync plan): with no vault
+    API URL in Settings or the environment it reports the bounded
+    error, makes no ``sync_vault`` call (no network) and never
+    re-checks."""
+    db = Database(path=tmp_path / "bc.db")
+    try:
+        monkeypatch.delenv("BW_API_URL", raising=False)
+        monkeypatch.delenv("BW_API_HOST", raising=False)
+        calls = []
+        rechecks = []
+        monkeypatch.setattr(sc, "sync_vault",
+                            lambda *a, **k: calls.append(a))
+        monkeypatch.setattr(
+            sc, "request_recheck",
+            lambda d, updater=None: rechecks.append(d))
+
+        outcomes = []
+        sc.request_sync(db, on_sync=outcomes.append)
+        _wait_module(lambda: outcomes, "the sync worker did not complete")
+
+        assert outcomes == [{"state": "error",
+                             "error":
+                                 "no vault API URL configured "
+                                 "(Settings)"}]
+        assert calls == []
+        assert rechecks == []
+        assert sc.sync_in_flight is False
+    finally:
+        db.close()
+
+
+def test_request_sync_skips_while_a_sync_is_in_flight(tmp_path,
+                                                      monkeypatch):
+    """The sync worker's skip-if-busy (vault-sync plan): a second
+    ``request_sync`` while the first sync is in flight starts no
+    concurrent ``sync_vault`` call and reports the bounded skip; the
+    first sync completes untouched afterwards."""
+    db = Database(path=tmp_path / "bc.db")
+    try:
+        db.create_task("cs-sync-busy", "u1", enabled=True)
+        monkeypatch.setenv("BW_API_URL", VAULT_URL)
+        monkeypatch.delenv("BW_API_HOST", raising=False)
+        started = threading.Event()
+        release = threading.Event()
+        calls = []
+        rechecks = []
+
+        def gated_sync(api_url, deadline=None):
+            calls.append(api_url)
+            started.set()
+            release.wait()
+            return {"state": "ok", "title": "Syncing complete."}
+
+        monkeypatch.setattr(sc, "sync_vault", gated_sync)
+        monkeypatch.setattr(
+            sc, "request_recheck",
+            lambda d, updater=None: rechecks.append(d))
+
+        first = []
+        second = []
+        sc.request_sync(db, on_sync=first.append)
+        _wait_module(started.is_set, "the first sync did not start")
+
+        # Second request while the first is in flight: no concurrent
+        # sync call, only the bounded skip (the flag is set before
+        # the sync_vault call, so this is deterministic).
+        sc.request_sync(db, on_sync=second.append)
+        _wait_module(lambda: second, "the second sync did not complete")
+        assert second == [{"state": "error",
+                           "error": "sync already in progress"}]
+        assert len(calls) == 1
+
+        release.set()
+        _wait_module(lambda: first and not sc.sync_in_flight,
+                     "the first sync did not complete")
+        assert first == [{"state": "ok", "title": "Syncing complete."}]
+        assert sc.sync_in_flight is False
+        assert len(rechecks) == 1
+    finally:
+        db.close()
+
+
+def test_request_sync_failure_reports_and_skips_the_recheck(tmp_path,
+                                                            monkeypatch):
+    """The sync worker's failure path (vault-sync plan): a failed sync
+    delivers the bounded error via ``on_sync`` and never requests the
+    setup re-check (the last known state stays the best known state)."""
+    db = Database(path=tmp_path / "bc.db")
+    try:
+        monkeypatch.setenv("BW_API_URL", VAULT_URL)
+        monkeypatch.delenv("BW_API_HOST", raising=False)
+        rechecks = []
+        monkeypatch.setattr(
+            sc, "sync_vault",
+            lambda *a, **k: {"state": "error",
+                             "error": "sync failed (status 400)"})
+        monkeypatch.setattr(
+            sc, "request_recheck",
+            lambda d, updater=None: rechecks.append(d))
+
+        outcomes = []
+        sc.request_sync(db, on_sync=outcomes.append)
+        _wait_module(lambda: outcomes, "the sync worker did not complete")
+
+        assert outcomes == [{"state": "error",
+                             "error": "sync failed (status 400)"}]
+        assert rechecks == []
+        assert sc.sync_in_flight is False
     finally:
         db.close()
 

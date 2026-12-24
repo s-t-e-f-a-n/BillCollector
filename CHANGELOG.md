@@ -9,6 +9,71 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+
+- v1 UI (Phases 1-2): a consolidated dark-theme UI restyled onto a WCAG-AA
+  token set with a single canonical action-icon set. The dashboard
+  consolidates task rows with a Quick-Detail drawer, an `Included / Omitted
+  / All` filter (omitted tasks hidden by default), and a non-destructive
+  **[Omit from daemon]** / **[Restore to daemon]** toggle backed by a new
+  additive `Task.omitted` flag - the profile, run history, downloads and local
+  YAML are left untouched and the scheduler simply skips omitted tasks -
+  alongside a separate destructive delete behind a confirmation.
+- Live run view: the session page (`/runs/<id>`) now opens directly into
+  full-screen noVNC with a side-by-side Recipe Reference panel (tabs
+  `Steps | YAML`, `YAML` selected by default) that highlights the currently
+  executing step and its sub-entries live as the run advances and shows each
+  step's screenshot inline in the `Steps` tab. **Pause** (at the next step
+  boundary) and **Stop** are available directly on the running view, and
+  **Test** / **Test run** / **Re-record** navigate straight to the new run's
+  session page instead of only enqueuing it.
+- Manual capture: a one-shot **Re-record in Manual Mode** (an auto task gets
+  the full manual view without changing its saved mode) and a **Save & Resume
+  Run** action on the live editor, so an in-pause repair can be saved and
+  resumed without the Save -> navigate back -> Resume round-trip. The managed
+  display uses `x11vnc -shared` so a human noVNC tab and the automation client
+  can attach at once, and both manual and auto Chromium launches suppress the
+  Google Translate and "Save password?" popups.
+- Recipe version transport & compatibility gating: every recipe contribution
+  now carries `BillCollector-Version`, `Recipe-Schema` and `Verified-At`
+  trailers (the meaningless bare local run ID is dropped from upstream-facing
+  text). The catalog honors optional per-entry `min_billcollector` and
+  `schema_version`: when either exceeds the local instance the entry reports
+  as **incompatible** with "Requires BillCollector >= X.Y" and **Install /
+  Update** is disabled; older instances that predate the check still fail
+  safely through the install-time `validate_recipe(..., check_methods=True)`
+  gate. A new `RECIPE_SCHEMA_VERSION` contract constant (bumped only when a
+  recipe needs runner capabilities older instances cannot execute) and a
+  `version_satisfies` comparison underpin the check.
+- Guided recipe repair & quality-gated contribution: the recipe editor now
+  helps a non-expert pick a locator - candidates are ranked and grouped by
+  stability for the failed action (form inputs favor `get_by_label`,
+  buttons/links favor `get_by_role`), the top candidate is badged
+  **Recommended** with a plain-language reason, the top candidates are
+  auto-verified on the live page while the run is paused (green/amber/red
+  match chips), clicking an element on the paused screenshot scrolls to and
+  highlights its best candidate, and a one-click **Use newest match**
+  generalizes date-stamped download links to a stable substring. A
+  plain-English repair guide replaces the raw error dict, **Use** applies a
+  candidate to every step sharing the same broken locator, the Candidate
+  Picker now also targets the nested child step on a `download_failed`, and
+  **Test run** runs the saved recipe (with an on-demand catalog **Update**
+  diff preview). The **Quality Checker** live-refreshes against the editor
+  buffer (a just-fixed schema/semantic/sanitization issue clears immediately)
+  and sits beside the Catalog card so the Validate / Save / Test run /
+  Re-record action bar stays above the fold. The **Contribute / Push** action
+  is enabled only when all five gates pass (schema, semantic, sanitization, a
+  clean automatic run, and differs-from-catalog) and attaches the version
+  trailers above.
+
+### Fixed
+
+- Returning to a manually-paused auto run no longer polls the control socket
+  for an unsupported `"status"` action and no longer mounts manual-session
+  controls: manual-capture sessions and user-paused auto runs are now
+  distinguished, so a paused auto run shows **Resume** / **Cancel** as
+  expected.
+
 ## [v0.9] - 2026-12-21
 
 ### Added

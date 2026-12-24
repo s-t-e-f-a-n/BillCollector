@@ -36,6 +36,7 @@ from .. import config
 from ..control import ControlError
 from ..db import Database
 from ..orchestrator import Orchestrator
+from ..scheduler import TaskScheduler
 from .auth import require_auth
 from .downloads import BODY as DOWNLOAD_BODY
 from .downloads import COLUMNS as DOWNLOAD_COLUMNS
@@ -46,6 +47,7 @@ from .layout import build_layout
 from .logpane import LogPane
 from .runfiles import runfile_url
 from .session import control_sock_alive, send_action
+from .theme import ACTION_ICONS, pause_surface, pause_text
 
 # The badge colors of the task statuses (the dashboard's own mapping,
 # rendered through its body slot).
@@ -151,7 +153,8 @@ STEP_BODY = """
 """
 
 
-def register_task_detail(db: Database, orchestrator: Orchestrator) -> None:
+def register_task_detail(db: Database, orchestrator: Orchestrator,
+                         scheduler: TaskScheduler | None = None) -> None:
     """Register the task detail page (``/tasks/<task_id>``)."""
 
     @ui.page("/tasks/{task_id}")
@@ -159,7 +162,7 @@ def register_task_detail(db: Database, orchestrator: Orchestrator) -> None:
         redirect = require_auth(request)
         if redirect is not None:
             return redirect
-        build_layout(active="Tasks", db=db)
+        build_layout(active="", db=db)
         task = db.get_task(task_id)
         if task is None:
             ui.label(f"Unknown task id: {task_id} (404)").classes("text-rose-400")
@@ -172,6 +175,9 @@ def register_task_detail(db: Database, orchestrator: Orchestrator) -> None:
             status_badge = ui.badge(
                 task["status"],
                 color=STATUS_COLORS.get(task["status"], "grey")).mark("detail-status")
+            omitted_badge = ui.badge("Omitted", color="amber") \
+                .mark("detail-omitted-badge")
+            omitted_badge.set_visibility(bool(task["omitted"]))
             if task["mode"] == "manual":
                 ui.badge("Manual", color="teal").mark("detail-manual")
             ui.label(f"Enabled: {'yes' if task['enabled'] else 'no'} · "
@@ -188,19 +194,36 @@ def register_task_detail(db: Database, orchestrator: Orchestrator) -> None:
         # morphing Run/Pause button (play_arrow idle, pause while running -
         # updated in the ~2 s refresh) starts or pauses the run; Stop and
         # Reset profile and Clear login block are the D3/D3.4 actions.
-        with ui.row().classes("items-center gap-2"):
-            run_btn = ui.button(icon="play_arrow").mark("detail-run").props("color=primary")
+        with ui.row().classes("items-center flex-wrap gap-2"):
+            run_btn = ui.button("Run", icon=ACTION_ICONS["run"]) \
+                .mark("detail-run").props("no-caps dense color=primary")
             with run_btn:
                 run_btn_tooltip = ui.tooltip("Run now")
-            stop_btn = ui.button(icon="stop").mark("detail-stop").props("color=negative")
+            rerecord_btn = ui.button("Re-record", icon="fiber_manual_record") \
+                .mark("detail-rerecord").props("no-caps dense outline")
+            with rerecord_btn:
+                ui.tooltip("Re-record in manual mode (one-shot)")
+            stop_btn = ui.button("Stop", icon=ACTION_ICONS["stop"]) \
+                .mark("detail-stop").props("no-caps dense color=negative")
             with stop_btn:
                 ui.tooltip("Stop run")
-            reset_btn = ui.button(icon="restart_alt").mark("detail-reset")
+            reset_btn = ui.button("Reset profile", icon=ACTION_ICONS["reset"]) \
+                .mark("detail-reset").props("no-caps dense outline")
             with reset_btn:
                 ui.tooltip("Reset profile")
-            clear_login_btn = ui.button(icon="lock_open").mark("detail-login-clear")
+            clear_login_btn = ui.button("Clear login", icon="lock_open") \
+                .mark("detail-login-clear").props("no-caps dense outline")
             with clear_login_btn:
                 ui.tooltip("Clear login block")
+            omit_btn = ui.button("Omit", icon="remove_circle_outline") \
+                .mark("detail-omit").props("no-caps dense outline")
+            with omit_btn:
+                omit_btn_tooltip = ui.tooltip(
+                    "Omit from daemon — keeps profile and history")
+            delete_btn = ui.button("Delete", icon=ACTION_ICONS["delete"]) \
+                .mark("detail-delete").props("no-caps dense color=negative")
+            with delete_btn:
+                ui.tooltip("Delete task")
             with ui.link("Recipe", f"/recipes/{task['service']}").mark("detail-recipe"):
                 ui.icon("description").classes("text-lg")
 
@@ -287,9 +310,74 @@ def register_task_detail(db: Database, orchestrator: Orchestrator) -> None:
 
             ok_btn.on("click", on_confirm)
 
+        async def on_rerecord(_e) -> None:
+            started = await orchestrator.start_run(task_id, manual=True)
+            if started:
+                ui.notify(
+                    "Manual capture started — open the session to record",
+                    type="positive")
+            else:
+                ui.notify("Not started (already running/waiting?)",
+                          type="warning")
+            refresh()
+
         run_btn.on("click", on_run_now)
+        rerecord_btn.on("click", on_rerecord)
         stop_btn.on("click", on_stop)
         reset_btn.on("click", on_reset)
+
+        def on_omit_toggle(_e) -> None:
+            current = db.get_task(task_id)
+            if current is None:
+                return
+            if not current["omitted"] and current["status"] != "idle":
+                ui.notify(
+                    f"task {task_id} is {current['status']}; "
+                    "omit only while idle",
+                    type="warning")
+                refresh()
+                return
+            new_omitted = 0 if current["omitted"] else 1
+            db.update_task(task_id, omitted=new_omitted)
+            if scheduler is not None:
+                scheduler.sync_task(task_id)
+            ui.notify(
+                "Task omitted from daemon (profile and history kept)"
+                if new_omitted else "Task restored to daemon")
+            refresh()
+
+        def on_delete(_e) -> None:
+            with ui.dialog() as confirm, ui.card().classes("w-96"):
+                confirm.open()
+                ui.label("Delete this task?").classes(
+                    "text-h6 text-rose-400")
+                ui.label(
+                    "The task row and its browser profile directory will be "
+                    "deleted. Run history and downloads are kept. Use Omit "
+                    "from daemon if you want a non-destructive alternative.")
+                with ui.row().classes(
+                        "w-full justify-end items-center gap-2"):
+                    ui.button("Cancel", on_click=confirm.close).props("flat")
+                    ok_btn = ui.button("Delete task") \
+                        .mark("detail-delete-confirm") \
+                        .props("color=negative")
+
+            def on_confirm(_e2) -> None:
+                ok, error = db.delete_task(task_id)
+                confirm.close()
+                if ok:
+                    if scheduler is not None:
+                        scheduler.sync_task(task_id)
+                    ui.notify("Task deleted")
+                    ui.navigate.to("/")
+                else:
+                    ui.notify(error, type="warning")
+                    refresh()
+
+            ok_btn.on("click", on_confirm)
+
+        omit_btn.on("click", on_omit_toggle)
+        delete_btn.on("click", on_delete)
 
         def on_clear_login(_e):
             with ui.dialog() as dialog, ui.card():
@@ -336,14 +424,15 @@ def register_task_detail(db: Database, orchestrator: Orchestrator) -> None:
                 if run is not None:
                     with pause_box:
                         with ui.card().classes(
-                                "w-full bg-orange-50").mark("detail-pause"):
+                                f"w-full {pause_surface()}") \
+                                .mark("detail-pause"):
                             with ui.row().classes("items-center gap-2"):
                                 # A manual hold is a live session, not a
                                 # stuck pause (manual task mode).
                                 ui.label("Session"
                                          if run["pause_reason"] == "manual"
                                          else "Paused").classes(
-                                    "text-orange-900 text-h6")
+                                    f"{pause_text()} text-h6")
                                 # The intervention page (M3 decision 2):
                                 # the operator acts from the session view,
                                 # not from this read-only card.
@@ -397,14 +486,12 @@ def register_task_detail(db: Database, orchestrator: Orchestrator) -> None:
                     if run["collection_outcome"]:
                         label += f" · {run['collection_outcome']}"
                     with ui.expansion(label).classes("w-full"):
-                        # Run-review reachability: the session page's live
-                        # view while the run is open, its ended view after
-                        # it finishes (a navigation link, R5).
-                        with ui.row().classes("w-full justify-end"):
-                            with ui.link("View run",
-                                         f"/runs/{run['id']}"
-                                         ).mark(f"detail-view-run-{run['id']}"):
-                                ui.icon("open_in_browser").classes("text-lg")
+                        if run["result"] is None:
+                            with ui.row().classes("w-full justify-end"):
+                                with ui.link("View run",
+                                             f"/runs/{run['id']}"
+                                             ).mark(f"detail-view-run-{run['id']}"):
+                                    ui.icon("open_in_browser").classes("text-lg")
                         if run["notes"]:
                             ui.label(f"Notes: {_tail(run['notes'], NOTES_TAIL)}"
                                      ).classes("text-slate-400").mark("detail-notes")
@@ -547,11 +634,26 @@ def register_task_detail(db: Database, orchestrator: Orchestrator) -> None:
             # resumes the paused run via its control socket); disabled
             # only while login-blocked.
             run_btn.set_enabled(not blocked)
+            rerecord_btn.set_enabled(not blocked and status == "idle")
             clear_login_btn.set_enabled(status == "idle" and bool(task["login_locked"]))
             # Stop reaches the live runner while the run is running or
             # paused (waiting).
             stop_btn.set_enabled(status in ("running", "waiting"))
             reset_btn.set_enabled(status == "idle")
+            is_omitted = bool(task["omitted"])
+            omitted_badge.set_visibility(is_omitted)
+            if is_omitted:
+                omit_btn.icon = "add_circle_outline"
+                omit_btn.props("color=primary")
+                omit_btn_tooltip.set_text("Restore to daemon")
+                omit_btn.set_enabled(True)
+            else:
+                omit_btn.icon = "remove_circle_outline"
+                omit_btn.props("color=warning")
+                omit_btn_tooltip.set_text(
+                    "Omit from daemon — keeps profile and history")
+                omit_btn.set_enabled(status == "idle")
+            delete_btn.set_enabled(status == "idle")
             render_pause(status)
             render_history()
             render_downloads()

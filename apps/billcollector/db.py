@@ -70,6 +70,7 @@ CREATE TABLE IF NOT EXISTS Task (
     login_pending_run_id INTEGER,
     mode TEXT NOT NULL DEFAULT 'auto',
     start_url TEXT,
+    omitted INTEGER NOT NULL DEFAULT 0,
     created_at TEXT,
     updated_at TEXT,
     UNIQUE (service, user)
@@ -174,6 +175,7 @@ class Database:
                 "login_pending_run_id": "INTEGER",
                 "mode": "TEXT NOT NULL DEFAULT 'auto'",
                 "start_url": "TEXT",
+                "omitted": "INTEGER NOT NULL DEFAULT 0",
             }.items():
                 if name not in cols:
                     self.conn.execute(
@@ -294,6 +296,24 @@ class Database:
             except OSError as e:
                 return False, f"could not remove {profile}: {e}"
         self.update_task(task_id, profile_reset_at=now())
+        return True, None
+
+    def delete_task(self, task_id):
+        task = self.get_task(task_id)
+        if task is None:
+            return False, f"task {task_id} does not exist"
+        if task["status"] != "idle":
+            return False, (f"task {task_id} is {task['status']}; "
+                           "delete only while idle")
+        profile = task["profile_dir"]
+        if profile and os.path.isdir(profile):
+            try:
+                shutil.rmtree(profile)
+            except OSError as e:
+                return False, f"could not remove {profile}: {e}"
+        with self._lock:
+            self.conn.execute("DELETE FROM Task WHERE id=?", (task_id,))
+            self.conn.commit()
         return True, None
 
     def claim_task_run(self, task_id):
@@ -523,8 +543,10 @@ class Database:
         """Active runs currently paused, awaiting operator interaction."""
         with self._lock:
             return self.conn.execute(
-                "SELECT * FROM Run WHERE result IS NULL "
-                "AND pause_reason IS NOT NULL ORDER BY id").fetchall()
+                "SELECT r.* FROM Run r "
+                "JOIN Task t ON t.id = r.task_id "
+                "WHERE r.result IS NULL AND r.pause_reason IS NOT NULL "
+                "AND t.status = 'waiting' ORDER BY r.id").fetchall()
 
     def has_live_novnc_port(self, port):
         """True when ``port`` is the ``novnc_port`` of a live Run row

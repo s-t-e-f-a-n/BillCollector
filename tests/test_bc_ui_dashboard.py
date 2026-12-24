@@ -349,7 +349,7 @@ def test_kpi_data_counts_tasks_windowed_downloads_and_next_run():
             sched_mod._run_callback = None
             db.close()
 
-        assert data["tasks"] == ("2/3", "1 running · 1 queued")
+        assert data["tasks"] == ("2/3 enabled", "1 running, 1 waiting")
         assert data["downloads"][0] == "1"
         assert data["downloads"][1] == dl_new_date
         # The next-run value is a bare HH:MM:SS countdown (UI redesign).
@@ -378,8 +378,8 @@ async def test_kpi_strip_renders_the_seed_state(user, testdb, tmp_path):
     (kpi_tasks,) = user.find(marker="kpi-tasks").elements
     (kpi_downloads,) = user.find(marker="kpi-downloads").elements
     (kpi_next,) = user.find(marker="kpi-next").elements
-    assert kpi_tasks.kpi_value.text == "2/3"
-    assert kpi_tasks.kpi_sub.text == "1 running · 1 queued"
+    assert kpi_tasks.kpi_value.text == "2/3 enabled"
+    assert kpi_tasks.kpi_sub.text == "1 running, 1 waiting"
     (dl,) = testdb.list_downloads()
     assert kpi_downloads.kpi_value.text == "1"
     assert kpi_downloads.kpi_sub.text == dl["created_at"][:10]
@@ -532,17 +532,19 @@ async def test_status_filter_narrows_the_rows_and_badge(user, testdb, tmp_path):
     await user.should_see("0 queued")
 
 
-async def test_row_click_navigates_to_the_task_detail(user, testdb, tmp_path):
+async def test_row_click_opens_quick_detail_drawer_and_links_to_history(
+        user, testdb, tmp_path):
     seed = _seed(testdb, tmp_path)
     await _login(user, testdb)
     await user.open("/")
 
     row = next(r for r in _table_rows(user) if r["id"] == seed["running"])
-    # The bare ``detail`` payload (the tr's rowclick CustomEvent contract,
-    # see the page's ROW_BODY note).
     user.find(kind=ui.table).trigger("rowclick", {"id": row["id"]})
-    # The navigation is a background page load: allow a few extra retries.
+    await user.should_see(marker="quicktask-drawer")
+    await user.should_see(f"Task {seed['running']}: svc-b / user1")
+    user.find(marker="quicktask-history").click()
     await user.should_see(f"Task {seed['running']}: svc-b / user1", retries=10)
+    await user.should_see(marker="detail-status", retries=10)
 
 
 async def test_log_pane_shows_the_followed_run_log(user, testdb, tmp_path):
@@ -1344,29 +1346,29 @@ def test_setup_panel_state_words():
     per-task cells carry the same actionable words the wizard's Tasks
     step uses (O1), plus the recipe/login states."""
     assert setup_vault_line("unlocked") == \
-        ("Vault: reachable and unlocked", "text-green-400")
+        ("Vault: reachable and unlocked", "text-emerald-400")
     assert setup_vault_line("locked") == \
         ("Vault: locked — unlock it in Vaultwarden", "text-amber-300")
     assert setup_vault_line("unreachable") == \
-        ("Vault: unreachable — the status check failed", "text-red-400")
+        ("Vault: unreachable — the status check failed", "text-rose-400")
     assert setup_vault_line("not configured") == \
         ("Vault: no API URL configured — set it in Settings",
-         "text-red-400")
+         "text-rose-400")
 
     assert setup_catalog_line(
         {"state": "ok", "count": 3, "error": None}) == \
-        ("Catalog: reachable — 3 recipes", "text-green-400")
+        ("Catalog: reachable — 3 recipes", "text-emerald-400")
     assert setup_catalog_line(
         {"state": "disabled", "count": None, "error": None}) == \
         ("Catalog: disabled in Settings", "text-slate-400")
     assert setup_catalog_line(
         {"state": "unavailable", "count": None,
          "error": "fetch failed: HTTP 500"}) == \
-        ("Catalog: unavailable (fetch failed: HTTP 500)", "text-red-400")
+        ("Catalog: unavailable (fetch failed: HTTP 500)", "text-rose-400")
 
     row = {"service": "svc-x", "user": "u1"}
     assert setup_vault_cell({**row, "vault": "ok", "match_count": 1}) \
-        == ("vault item OK", "text-green-400")
+        == ("vault item OK", "text-emerald-400")
     assert setup_vault_cell(
         {**row, "vault": "missing", "match_count": 0}) == \
         ("no vault item: create one named exactly 'svc-x u1'",
@@ -1380,24 +1382,24 @@ def test_setup_panel_state_words():
         ("vault locked: unlock it in Vaultwarden", "text-amber-300")
     assert setup_vault_cell(
         {**row, "vault": "unreachable", "match_count": None}) == \
-        ("vault unreachable: check the URL in Settings", "text-red-400")
+        ("vault unreachable: check the URL in Settings", "text-rose-400")
     assert setup_vault_cell(
         {**row, "vault": "not configured", "match_count": None}) == \
-        ("vault not configured (Settings)", "text-red-400")
+        ("vault not configured (Settings)", "text-rose-400")
 
     assert setup_recipe_cell({"recipe": "present"}) == \
-        ("recipe present", "text-green-400")
+        ("recipe present", "text-emerald-400")
     assert setup_recipe_cell({"recipe": "missing"}) == \
         ("recipe missing", "text-amber-300")
     assert setup_recipe_cell({"recipe": "manual"}) == \
         ("manual task: no recipe needed", "text-slate-400")
 
     assert setup_login_cell({"login": "blocked"}) == \
-        ("login blocked", "text-red-400")
+        ("login blocked", "text-rose-400")
     assert setup_login_cell({"login": "pending"}) == \
         ("login pending", "text-amber-300")
     assert setup_login_cell({"login": "ok"}) == \
-        ("login ok", "text-green-400")
+        ("login ok", "text-emerald-400")
 
 
 def test_run_setup_check_shapes_the_result(tmp_path, monkeypatch):
@@ -1822,14 +1824,14 @@ async def test_system_pill_transitions_to_the_check_summary(
     # "System OK" before any click.
     await _wait(lambda: pill_label.text == "System OK",
                 "the load-time pass did not settle the pill")
-    assert "text-green-400" in " ".join(pill.classes)
+    assert "text-emerald-400" in " ".join(pill.classes)
 
     # The click opens the panel immediately with the load-pass summary
     # (no placeholder, no network wait) and kicks a second pass.
     user.find(marker="system-pill").click()
     await _wait_setup(user)
     assert pill_label.text == "System OK"
-    assert "text-green-400" in " ".join(pill.classes)
+    assert "text-emerald-400" in " ".join(pill.classes)
 
     # Let that pass settle before the next change: while it is in
     # flight, the second click's re-check would hit skip-if-busy and
@@ -1943,7 +1945,7 @@ async def test_setup_panel_sync_vault_button(user, testdb, monkeypatch):
     await _wait(lambda: status.text.startswith("Vault synced"),
                 "the sync outcome did not land on the status label")
     assert btn.enabled is True
-    assert "text-green-400" in " ".join(status.classes)
+    assert "text-emerald-400" in " ".join(status.classes)
 
     # The requested re-check carries the panel's own updater; the
     # handler passes the page's own connection (same file as the
@@ -2116,7 +2118,7 @@ async def test_fresh_navigation_within_the_ttl_does_not_rehit_the_network(
     # cache makes the re-check not due, so the page load applies only the
     # local refresh. request_recheck would set in_flight synchronously
     # during the page build, so its absence is deterministic.
-    await user.open("/tasks")
+    await user.open("/downloads")
     assert sc.in_flight is False
     assert len(status_calls) == 1
     assert sc.result is not None
@@ -2142,7 +2144,7 @@ async def test_stale_cache_triggers_a_recheck_on_the_next_page_load(
     # Make the cache immediately stale: STALE_AFTER = 0 means the cache is
     # older than the TTL the moment the next navigation reads it.
     monkeypatch.setattr(sc, "STALE_AFTER", 0)
-    await user.open("/tasks")
+    await user.open("/downloads")
 
     # The stale cache triggered a new network pass (one more status check).
     await _wait(lambda: len(status_calls) == 2 and not sc.in_flight,
@@ -2530,6 +2532,82 @@ async def test_dashboard_poll_piggybacks_the_local_pill_refresh(
     assert "text-amber-400" in " ".join(pill.classes)
     assert len(status_calls) == 1
     assert sc.in_flight is False
+
+
+# ---- Phase 2: Active Sessions pill, Omitted filter, Columns, Drawers --------
+
+
+async def test_active_sessions_pill_tracks_running_and_waiting(
+        user, testdb, tmp_path):
+    await _login(user, testdb)
+    await user.open("/")
+    await user.should_not_see(marker="active-sessions-pill")
+
+    t1 = testdb.create_task("svc-live", "u1", enabled=True)
+    r1 = testdb.create_run(t1)
+    testdb.set_task_status(t1, "running")
+    await user.open("/")
+    await user.should_see(marker="active-sessions-pill")
+    (cnt,) = user.find(marker="active-sessions-count").elements
+    assert cnt.text == "1 Running"
+    await user.should_see(marker=f"active-session-item-{r1}")
+
+    testdb.update_run(r1, pause_reason="manual")
+    testdb.set_task_status(t1, "waiting")
+    await user.open("/")
+    (cnt,) = user.find(marker="active-sessions-count").elements
+    assert cnt.text == "1 Waiting"
+
+
+async def test_omitted_filter_and_quick_detail_omit_restore_delete(
+        user, testdb, tmp_path):
+    t_inc = testdb.create_task("svc-inc", "u1", enabled=True, cron="0 4 * * *")
+    t_om = testdb.create_task("svc-om", "u1", enabled=True, cron="0 4 * * *")
+    testdb.update_task(t_om, omitted=1)
+    await _login(user, testdb)
+    await user.open("/")
+
+    assert [r["service"] for r in _table_rows(user)] == ["svc-inc"]
+    (om_sel,) = user.find(marker="omitted-filter").elements
+    om_sel.set_value("Omitted")
+    assert [r["service"] for r in _table_rows(user)] == ["svc-om"]
+    om_sel.set_value("All")
+    assert [r["service"] for r in _table_rows(user)] == ["svc-inc", "svc-om"]
+
+    om_sel.set_value("Included")
+    user.find(kind=ui.table).trigger("rowclick", {"id": t_inc})
+    await user.should_see(marker="quicktask-omit")
+    user.find(marker="quicktask-omit").click()
+    assert testdb.get_task(t_inc)["omitted"] == 1
+    assert _table_rows(user) == []
+
+    om_sel.set_value("Omitted")
+    user.find(kind=ui.table).trigger("rowclick", {"id": t_inc})
+    user.find(marker="quicktask-delete").click()
+    await user.should_see("Delete this task?")
+    user.find(marker="quicktask-delete-confirm").click()
+    assert testdb.get_task(t_inc) is None
+
+
+async def test_column_picker_and_color_legend_and_task_drawer(user, testdb):
+    testdb.create_task("svc-col", "u1", enabled=True)
+    await _login(user, testdb)
+    await user.open("/")
+
+    await user.should_see(marker="col-legend")
+    await user.should_see(marker="col-picker")
+    (table,) = user.find(kind=ui.table).elements
+    assert any(c["name"] == "login" for c in table.columns)
+    (cb,) = user.find(marker="col-toggle-login").elements
+    cb.set_value(False)
+    assert all(c["name"] != "login" for c in table.columns)
+    assert any(c["name"] == "actions" for c in table.columns)
+    cb.set_value(True)
+    assert any(c["name"] == "login" for c in table.columns)
+
+    user.find(marker="add-task").click()
+    await user.should_see(marker="task-drawer")
+    await user.should_see("New task")
 
 
 if __name__ == "__main__":

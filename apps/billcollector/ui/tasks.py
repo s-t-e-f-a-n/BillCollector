@@ -62,10 +62,28 @@ def open_task_dialog(db: Database, scheduler: TaskScheduler, refresh,
     handle's ``request_recheck``)."""
     task = db.get_task(task_id) if task_id is not None else None
 
-    with ui.dialog() as dialog, ui.card().classes("w-96"):
-        dialog.open()
+    with ui.context.client.content:
+        drawer = ui.right_drawer(value=True, fixed=False, elevated=True) \
+            .props("overlay bordered width=420") \
+            .classes("bg-slate-900 border-l border-slate-800 p-4") \
+            .mark("task-drawer")
+    closed = {"done": False}
+
+    def close_drawer() -> None:
+        if closed["done"]:
+            return
+        closed["done"] = True
+        drawer.hide()
+        drawer.delete()
+
+    drawer.on_value_change(lambda e: close_drawer() if not e.value else None)
+
+    with drawer, ui.column().classes("w-full gap-3"):
         if task is None:
-            ui.label("New task").classes("text-h6")
+            with ui.row().classes("w-full items-center justify-between"):
+                ui.label("New task").classes("text-h6")
+                ui.button(icon="close", on_click=close_drawer) \
+                    .props("flat dense round")
             ui.label("The recipe is shared by all tasks of a service "
                      "(per-service recipe file).").classes("text-slate-400")
             service_input = ui.input(label="Service", value=service) \
@@ -83,8 +101,11 @@ def open_task_dialog(db: Database, scheduler: TaskScheduler, refresh,
             recipe_label = ui.label().classes("w-full text-slate-400") \
                 .mark("task-recipe")
         else:
-            ui.label(f"Edit task: {task['service']} / {task['user'] or '—'}"
-                      ).classes("text-h6")
+            with ui.row().classes("w-full items-center justify-between"):
+                ui.label(f"Edit task: {task['service']} / {task['user'] or '—'}"
+                         ).classes("text-h6")
+                ui.button(icon="close", on_click=close_drawer) \
+                    .props("flat dense round")
             service_input = None
             user_input = None
             cron_input = ui.input(label="Cron",
@@ -137,7 +158,7 @@ def open_task_dialog(db: Database, scheduler: TaskScheduler, refresh,
         ).mark("task-date-window")
 
         with ui.row().classes("w-full justify-end items-center gap-2"):
-            ui.button("Cancel", on_click=dialog.close).props("flat")
+            ui.button("Cancel", on_click=close_drawer).props("flat")
             save_btn = ui.button("Save").mark("task-save").props("color=primary")
 
         def on_save() -> None:
@@ -191,6 +212,6 @@ def open_task_dialog(db: Database, scheduler: TaskScheduler, refresh,
             if on_saved is not None:
                 on_saved()
             refresh()
-            dialog.close()
+            close_drawer()
 
         save_btn.on("click", on_save)

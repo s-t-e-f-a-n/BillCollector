@@ -74,7 +74,6 @@ from .theme import apply_theme, pill
 
 MENU_ITEMS = (
     ("Dashboard", "/", "dashboard"),
-    ("Tasks", "/tasks", "list"),
     ("Recipes", "/recipes", "code"),
     ("Downloads", "/downloads", "download"),
     ("Settings", "/settings", "settings"),
@@ -193,6 +192,74 @@ def build_layout(active: str = "", daemon_running: bool = True,
                 ui.label("Daemon active"
                          if daemon_running else "Daemon stopped")
 
+            if db is not None:
+                active_pill = ui.element("div").classes(
+                    f"flex items-center cursor-pointer select-none gap-2 "
+                    f"{pill('sky')}") \
+                    .mark("active-sessions-pill") \
+                    .tooltip("Active runs — click to open session")
+                with active_pill:
+                    active_dot = ui.html(
+                        '<span class="inline-block h-2 w-2 rounded-full '
+                        'bg-sky-400"></span>')
+                    active_count = ui.label("").mark("active-sessions-count")
+                    active_menu = ui.menu().mark("active-sessions-menu")
+                active_pill.on("click", active_menu.open)
+                active_pill.set_visibility(False)
+                active_sig = {"sig": None}
+
+                def _refresh_active_sessions() -> None:
+                    active_runs = db.list_active_runs()
+                    waiting_runs = db.list_waiting_runs()
+                    n_waiting = len(waiting_runs)
+                    n_active = len(active_runs)
+                    waiting_ids = {r["id"] for r in waiting_runs}
+                    sig = tuple(
+                        (r["id"], r["task_id"], r["id"] in waiting_ids)
+                        for r in active_runs)
+                    if sig == active_sig["sig"]:
+                        return
+                    active_sig["sig"] = sig
+                    if n_active == 0:
+                        active_pill.set_visibility(False)
+                        active_menu.clear()
+                        return
+                    if n_waiting > 0:
+                        hue = "amber"
+                        dot_cls = "bg-amber-400 animate-pulse"
+                        label = f"{n_waiting} Waiting"
+                    else:
+                        hue = "sky"
+                        dot_cls = "bg-sky-400 animate-pulse"
+                        label = f"{n_active} Running"
+                    active_pill.classes(
+                        replace=f"flex items-center cursor-pointer "
+                                f"select-none gap-2 {pill(hue)}")
+                    active_dot.set_content(
+                        f'<span class="inline-block h-2 w-2 rounded-full '
+                        f'{dot_cls}"></span>')
+                    active_count.set_text(label)
+                    active_pill.set_visibility(True)
+                    active_menu.clear()
+                    with active_menu:
+                        for r in active_runs:
+                            t = (db.get_task(r["task_id"])
+                                 if r["task_id"] is not None else None)
+                            if t is not None:
+                                t_label = (f"{t['service']} / "
+                                           f"{t['user'] or '—'}")
+                            else:
+                                t_label = "(deleted)"
+                            rid = r["id"]
+                            ui.menu_item(
+                                f"Run {rid} · {t_label}",
+                                on_click=lambda _e=None, rid=rid:
+                                    ui.navigate.to(f"/runs/{rid}"),
+                            ).mark(f"active-session-item-{rid}")
+
+                _refresh_active_sessions()
+                ui.timer(2.0, _refresh_active_sessions)
+
             # The System pill: the system-wide setup check (all tasks),
             # operator-initiated (round 2, D2b). It starts neutral; a
             # click opens (or reopens) the panel immediately with the
@@ -248,12 +315,12 @@ def build_layout(active: str = "", daemon_running: bool = True,
                                         .strftime("%H:%M:%S")
                                     sync_status.set_text(
                                         f"Vault synced {stamp}") \
-                                        .classes("text-xs text-green-400")
+                                        .classes("text-xs text-emerald-400")
                                 else:
                                     sync_status.set_text(
                                         "Vault sync failed: "
                                         f"{outcome.get('error')}") \
-                                        .classes("text-xs text-red-400")
+                                        .classes("text-xs text-rose-400")
                         except Exception:
                             pass
 

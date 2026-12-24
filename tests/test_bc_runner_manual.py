@@ -301,6 +301,10 @@ class ManualSessionTests(unittest.TestCase):
         self.assertIn("--no-default-browser-check", args)
         self.assertIn("--lang=de-DE", args)
         self.assertIn("--time-zone-for-testing=Europe/Berlin", args)
+        # The browser fills the run's Xvfb screen exactly (no X desktop
+        # margin): the noVNC view shows the browser edge-to-edge.
+        self.assertIn("--window-size=1280,1024", args)
+        self.assertIn("--window-position=0,0", args)
         # Chrome 158 ignores --download-path: the profile's
         # download.default_directory preference points at the same staging
         # dir and is the mechanism that actually redirects the download.

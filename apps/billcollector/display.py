@@ -64,6 +64,16 @@ def cdp_port_for(display, display_start):
     return CDP_BASE_PORT + (display - display_start)
 
 
+def xvfb_default_size() -> tuple[int, int]:
+    """``(width, height)`` in pixels of :data:`XVFB_DEFAULT_SCREEN` (the
+    ``xNN`` colour-depth suffix dropped). The in-display browser windows
+    (``--window-size``) and the noVNC iframe (``aspect-ratio``) size
+    themselves to it so the browser fills the virtual screen
+    edge-to-edge and the noVNC view shows exactly the browser window."""
+    parts = XVFB_DEFAULT_SCREEN.split("x")
+    return int(parts[0]), int(parts[1])
+
+
 def lock_path_for(display, display_dir=None):
     """Lockfile of one display in the claim registry (data/displays/:N.lock)."""
     base = Path(display_dir) if display_dir else config.DISPLAY_DIR
@@ -318,7 +328,8 @@ def start_display_stack(display, rfb_auth_file=None, websockify_port=None,
         display_ref = x_display_ref(display, transport)
 
         vnc_args = ["-display", display_ref, "-rfbport",
-                    VNC_BASE_PORT + display, "-localhost", "-forever"]
+                    VNC_BASE_PORT + display, "-localhost", "-forever",
+                    "-shared"]
         if transport == "tcp":
             # Over a TCP X connection the MIT-SHM (shared memory) extension
             # cannot attach (BadAccess on X_ShmAttach) and x11vnc exits;

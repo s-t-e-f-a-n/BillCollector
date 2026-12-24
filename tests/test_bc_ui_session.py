@@ -447,6 +447,8 @@ async def test_waiting_run_shows_the_pause_banner(user, testdb, tmp_path):
 
     (badge,) = user.find(marker="session-state").elements
     assert badge.text == "waiting"
+    (banner,) = user.find(marker="session-pause").elements
+    assert "bg-amber-950/40" in banner.classes
     await user.should_see("Paused")
     await user.should_see("Reason: captcha expected")
     await user.should_see("Prompt: Solve the captcha")
@@ -527,8 +529,11 @@ async def test_waiting_view_renders_the_overlay_and_novnc(user, testdb,
     (html,) = user.find(marker="session-novnc").elements
     # C6: the iframe src is a same-origin URL on the UI port (the daemon
     # serves the client and tunnels the WebSocket under the UI session).
+    # resize=scale: noVNC Local Scaling - the full screen fits the default
+    # view, no fullscreen needed.
     assert ("src='/vnc/6081/vnc.html?autoconnect=true"
-            "&path=vnc/6081/websockify'") in html.content
+            "&path=vnc/6081/websockify&resize=scale"
+            "&reconnect=true&reconnect_delay=1000'") in html.content
     # The initial fetch hit the stub (screenshot + elements).
     assert ("screenshot", {}) in client.calls
     assert ("elements", {}) in client.calls
@@ -863,13 +868,17 @@ async def test_manual_waiting_shows_the_session_view(user, testdb, tmp_path,
 
     (badge,) = user.find(marker="session-state").elements
     assert badge.text == "waiting"
+    (banner,) = user.find(marker="session-pause").elements
+    assert "bg-amber-950/40" in banner.classes
     (title,) = user.find(marker="session-manual-title").elements
+    assert "text-amber-200" in title.classes
     assert title.text == "Session"
     await user.should_not_see("Paused")
     # noVNC-first: the noVNC panel is active and carries the run's port.
     (html,) = user.find(marker="session-novnc").elements
     assert ("src='/vnc/6081/vnc.html?autoconnect=true"
-            "&path=vnc/6081/websockify'") in html.content
+            "&path=vnc/6081/websockify&resize=scale"
+            "&reconnect=true&reconnect_delay=1000'") in html.content
     # The Copilot tab is disabled until capture starts.
     (tab,) = user.find(marker="session-copilot-tab").elements
     assert not tab.enabled
@@ -959,6 +968,11 @@ async def test_manual_capture_start_enables_the_copilot(user, testdb,
     (capture,) = user.find(marker="session-capture-start").elements
     assert not capture.enabled
     assert capture.text == "Capturing"
+    assert capture._props.get("color") == "negative"
+    # A box-shadow ring (not Tailwind's opacity animate-pulse, which the
+    # Quasar disabled-button opacity!important rule would suppress).
+    assert "bc-pulse-rose" in capture.classes
+    assert "animate-pulse" not in capture.classes
     (tab,) = user.find(marker="session-copilot-tab").elements
     assert tab.enabled
     await user.should_see(marker="session-elem-select")
@@ -1055,11 +1069,28 @@ async def test_manual_status_control_error_degrades_to_a_notify(user, testdb,
 # ---- the running view (M3 decision 3, the PageStatus DB pattern) ---------
 
 async def test_running_view_shows_step_screenshots_and_no_action_bar(
-        user, testdb, tmp_path):
-    """The running view is read-only: the step strip renders the run's
-    PageStatus screenshots from the real runfiles tree (the dashboard
-    step-strip pattern) and the noVNC tab is available while the run is
-    alive - there is no action bar."""
+        user, testdb, tmp_path, monkeypatch):
+    """The running view opens directly into noVNC + Pause/Stop controls and
+    the side-by-side Recipe Reference (Steps with vertical PageStatus
+    screenshots | YAML default) — no Copilot action bar."""
+    recipe_dir = tmp_path / "recipes"
+    recipe_dir.mkdir(parents=True, exist_ok=True)
+    (recipe_dir / "recipe-pw__svc-r.yaml").write_text(
+        "$schema: recipe-pw-schema.yaml\n"
+        "services:\n"
+        "- serviceName: svc-r\n"
+        "  steps:\n"
+        "  - step: 1\n"
+        "    methods:\n"
+        "    - method: goto\n"
+        "      arguments:\n"
+        "      - url: https://example.test\n"
+        "  - step: 2\n"
+        "    methods:\n"
+        "    - method: close\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(config, "RECIPE_DIR", recipe_dir)
     task, run = _seed_running(testdb, novnc_port=6082)
     run_dir = config.RUN_DIR / str(run)
     run_dir.mkdir(parents=True, exist_ok=True)
@@ -1072,6 +1103,9 @@ async def test_running_view_shows_step_screenshots_and_no_action_bar(
 
     (badge,) = user.find(marker="session-state").elements
     assert badge.text == "running"
+    assert len(user.find(marker="session-running-pause").elements) == 1
+    assert len(user.find(marker="session-running-stop").elements) == 1
+    assert len(user.find(marker="session-recipe-yaml").elements) == 1
     thumbs = user.find(marker="session-step-thumb").elements
     assert sorted(img.source for img in thumbs) == sorted(
         [f"/runfiles/{run}/step_1.png", f"/runfiles/{run}/step_2.png"])
@@ -1079,7 +1113,8 @@ async def test_running_view_shows_step_screenshots_and_no_action_bar(
     await user.should_not_see(marker="session-elem-select")
     (html,) = user.find(marker="session-novnc").elements
     assert ("src='/vnc/6082/vnc.html?autoconnect=true"
-            "&path=vnc/6082/websockify'") in html.content
+            "&path=vnc/6082/websockify&resize=scale"
+            "&reconnect=true&reconnect_delay=1000'") in html.content
 
 
 # ---- the ended view (M3 decision 3, the last pause context) ---------------
@@ -1191,6 +1226,80 @@ async def test_ended_non_manual_run_has_no_review_link(user, testdb,
     await user.should_not_see(marker="session-proposal")
     (link,) = user.find(marker="session-repair").elements
     assert link._props["href"] == f"/recipes/svc-p?run={run}"
+
+
+async def test_session_bar_and_collapsible_footer_on_manual_waiting(
+        user, testdb, tmp_path, monkeypatch):
+    _stub_control(
+        monkeypatch, ELEMENTS, SHOT_B64,
+        status_payload={"downloads": 0, "capture": False,
+                        "credentials": True})
+    task, run, _sock = _seed_manual_waiting(testdb, tmp_path, novnc_port=6081)
+    await _login(user, testdb)
+    await user.open(f"/runs/{run}")
+
+    await user.should_see(marker="session-bar")
+    await user.should_see(marker="session-bar-actions")
+    (back,) = user.find(marker="session-bar-back").elements
+    assert back._props["href"] == f"/tasks/{task}"
+    (title,) = user.find(marker="session-title").elements
+    assert title.text == f"Run {run} · svc-m"
+    (status,) = user.find(marker="session-bar-status").elements
+    assert status.text == "waiting"
+    (bar_dl,) = user.find(marker="session-bar-deadline").elements
+    assert "remaining" in bar_dl.text
+    await user.should_see(marker="session-bar-tab-novnc")
+    await user.should_see(marker="session-bar-tab-copilot")
+    (tip,) = user.find(marker="session-copilot-tooltip").elements
+    assert tip.text == "Start capture to enable Copilot"
+    (menu_cancel,) = user.find(marker="session-bar-menu-cancel").elements
+    assert menu_cancel.visible
+
+    (summary,) = user.find(marker="session-details-summary").elements
+    assert "Reason: manual" in summary.text
+    assert "Deadline:" in summary.text
+    (body,) = user.find(marker="session-details-body").elements
+    assert "hidden" in body.classes
+    (toggle,) = user.find(marker="session-details-toggle").elements
+    assert toggle._props.get("icon") == "chevron_right"
+
+    user.find(marker="session-details-toggle").click()
+    assert "hidden" not in body.classes
+    assert toggle._props.get("icon") == "expand_more"
+
+    user.find(marker="session-details-toggle").click()
+    assert "hidden" in body.classes
+    assert toggle._props.get("icon") == "chevron_right"
+
+
+async def test_session_bar_hides_deadline_and_cancel_when_ended(
+        user, testdb, tmp_path):
+    task, run = _seed_ended_with_pause(testdb, tmp_path)
+    await _login(user, testdb)
+    await user.open(f"/runs/{run}")
+
+    (title,) = user.find(marker="session-title").elements
+    assert title.text == f"Run {run} · svc-p"
+    (status,) = user.find(marker="session-bar-status").elements
+    assert status.text == "ended"
+    await user.should_not_see(marker="session-bar-deadline")
+    await user.should_not_see(marker="session-bar-menu-cancel")
+
+
+async def test_user_paused_run_opens_auto_waiting_view_and_never_sends_status(
+        user, testdb, tmp_path, monkeypatch):
+    """D3: a user-paused auto run (pause_reason='user_paused') mounts the
+    auto-pause view (Resume/Cancel) and never polls the manual-only 'status'
+    action on the control socket."""
+    client = _stub_control(monkeypatch, ELEMENTS, SHOT_B64)
+    task, run, _sock = _seed_waiting(
+        testdb, tmp_path, pause_reason="user_paused")
+    await _login(user, testdb)
+    await user.open(f"/runs/{run}")
+
+    await user.should_see(marker="session-resume")
+    await user.should_not_see(marker="session-manual-finish")
+    assert all(action != "status" for action, _ in client.calls)
 
 
 if __name__ == "__main__":

@@ -440,25 +440,25 @@ def reset_state() -> None:
 def setup_vault_line(vault_state: str) -> tuple[str, str]:
     """The panel's vault line: (text, css color class)."""
     if vault_state == "unlocked":
-        return "Vault: reachable and unlocked", "text-green-400"
+        return "Vault: reachable and unlocked", "text-emerald-400"
     if vault_state == "locked":
         return "Vault: locked — unlock it in Vaultwarden", "text-amber-300"
     if vault_state == "unreachable":
         return ("Vault: unreachable — the status check failed",
-                "text-red-400")
+                "text-rose-400")
     return "Vault: no API URL configured — set it in Settings", \
-        "text-red-400"
+        "text-rose-400"
 
 
 def setup_catalog_line(catalog_state: dict) -> tuple[str, str]:
     """The panel's catalog line: (text, css color class)."""
     if catalog_state["state"] == "ok":
         return (f"Catalog: reachable — {catalog_state['count']} recipes",
-                "text-green-400")
+                "text-emerald-400")
     if catalog_state["state"] == "disabled":
         return "Catalog: disabled in Settings", "text-slate-400"
     return (f"Catalog: unavailable ({catalog_state['error']})",
-            "text-red-400")
+            "text-rose-400")
 
 
 def setup_vault_cell(row: dict) -> tuple[str, str]:
@@ -468,7 +468,7 @@ def setup_vault_cell(row: dict) -> tuple[str, str]:
     match state only, never credential values."""
     state = row["vault"]
     if state == "ok":
-        return "vault item OK", "text-green-400"
+        return "vault item OK", "text-emerald-400"
     if state in ("missing", "multiple"):
         item_name = f"{row['service']} {row['user'] or ''}".strip()
         if state == "missing":
@@ -480,8 +480,8 @@ def setup_vault_cell(row: dict) -> tuple[str, str]:
         return "vault locked: unlock it in Vaultwarden", "text-amber-300"
     if state == "unreachable":
         return ("vault unreachable: check the URL in Settings",
-                "text-red-400")
-    return "vault not configured (Settings)", "text-red-400"
+                "text-rose-400")
+    return "vault not configured (Settings)", "text-rose-400"
 
 
 def setup_recipe_cell(row: dict) -> tuple[str, str]:
@@ -489,7 +489,7 @@ def setup_recipe_cell(row: dict) -> tuple[str, str]:
     manual task runs without a recipe (the same rule as the
     missing-recipe warning)."""
     if row["recipe"] == "present":
-        return "recipe present", "text-green-400"
+        return "recipe present", "text-emerald-400"
     if row["recipe"] == "manual":
         return "manual task: no recipe needed", "text-slate-400"
     return "recipe missing", "text-amber-300"
@@ -498,18 +498,18 @@ def setup_recipe_cell(row: dict) -> tuple[str, str]:
 def setup_login_cell(row: dict) -> tuple[str, str]:
     """One task's login-block cell: (text, css color class)."""
     if row["login"] == "blocked":
-        return "login blocked", "text-red-400"
+        return "login blocked", "text-rose-400"
     if row["login"] == "pending":
         return "login pending", "text-amber-300"
-    return "login ok", "text-green-400"
+    return "login ok", "text-emerald-400"
 
 
 def system_check_summary(result: dict) -> tuple[str, str]:
     """The header pill's summary for a check result: (label, hue).
 
-    ``(label, hue)`` with ``hue`` one of ``"green"`` / ``"amber"`` (the
-    :func:`theme.pill` hue names). Zero issues -> ``("System OK",
-    "green")``; otherwise ``("N issue(s)", "amber")``. The issue count
+    ``(label, hue)`` with ``hue`` one of ``"emerald"`` / ``"amber"``
+    (the :func:`theme.pill` hue names). Zero issues -> ``("System OK",
+    "emerald")``; otherwise ``("N issue(s)", "amber")``. The issue count
     is: one for an unhealthy vault (anything but ``unlocked`` - that
     already explains every per-task vault row), one for an
     ``unavailable`` catalog (a disabled catalog is not an issue), and
@@ -531,7 +531,7 @@ def system_check_summary(result: dict) -> tuple[str, str]:
                 and result["vault"] == "unlocked"):
             issues += 1
     if issues == 0:
-        return "System OK", "green"
+        return "System OK", "emerald"
     return (f"{issues} issue" if issues == 1 else f"{issues} issues",
             "amber")
 

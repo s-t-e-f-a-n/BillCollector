@@ -522,8 +522,13 @@ class DatabaseTests(unittest.TestCase):
         self.assertEqual({r["id"] for r in self.db.list_active_runs()}, {rid1, rid2})
         self.assertEqual(self.db.list_waiting_runs(), [])
         self.db.update_run(rid1, pause_reason="step_failed", pause_prompt="please")
+        self.db.set_task_status(tid, "waiting")
         waiting = self.db.list_waiting_runs()
         self.assertEqual([r["id"] for r in waiting], [rid1])
+        # Resumed: task status flips back to running while pause_reason stays.
+        self.db.set_task_status(tid, "running")
+        self.assertEqual(self.db.list_waiting_runs(), [])
+        self.db.set_task_status(tid, "waiting")
         self.db.update_run(rid1, result="success", ended_at="now")
         # Finalized: no longer active nor waiting, even though pause_reason is set.
         self.assertEqual(self.db.list_waiting_runs(), [])
@@ -641,6 +646,92 @@ class ConcurrentAccessTests(unittest.TestCase):
         self.assertTrue(any(t["service"] == "svc-runs" for t in tasks))
         for run in self.db.list_active_runs():
             self.fail(f"a run stayed active after the hammer: {run['id']}")
+
+
+class TaskOmissionAndDeleteTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.db = bcd.Database(path=self.root / "bc.db")
+
+    def tearDown(self):
+        self.db.close()
+        self.tmp.cleanup()
+
+    def test_migrate_adds_omitted_column_with_default_zero(self):
+        legacy_path = self.root / "legacy.db"
+        conn = sqlite3.connect(legacy_path)
+        conn.execute(
+            """CREATE TABLE Task (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                service TEXT NOT NULL,
+                user TEXT NOT NULL,
+                enabled INTEGER NOT NULL DEFAULT 0,
+                status TEXT NOT NULL DEFAULT 'idle'
+            )"""
+        )
+        conn.execute(
+            "INSERT INTO Task (service, user, enabled) VALUES ('svc-old', 'u1', 1)"
+        )
+        conn.commit()
+        conn.close()
+
+        migrated = bcd.Database(path=legacy_path)
+        try:
+            task = migrated.get_task_by_service_user("svc-old", "u1")
+            self.assertEqual(task["omitted"], 0)
+        finally:
+            migrated.close()
+
+    def test_omit_and_restore_roundtrip_via_update_task(self):
+        tid = self.db.create_task("svc-o", "u1", enabled=True, cron="0 4 * * *")
+        self.assertEqual(self.db.get_task(tid)["omitted"], 0)
+        self.db.update_task(tid, omitted=1)
+        row = self.db.get_task(tid)
+        self.assertEqual(row["omitted"], 1)
+        self.assertEqual(row["enabled"], 1)
+        self.assertEqual(row["cron"], "0 4 * * *")
+        self.db.update_task(tid, omitted=0)
+        self.assertEqual(self.db.get_task(tid)["omitted"], 0)
+
+    def test_delete_task_idle_removes_row_and_profile_keeps_history(self):
+        profile = self.root / "profile-1"
+        profile.mkdir(parents=True, exist_ok=True)
+        (profile / "cookie").write_text("data", encoding="utf-8")
+        tid = self.db.create_task("svc-d", "u1", profile_dir=str(profile))
+        rid = self.db.create_run(tid)
+        self.db.insert_page_status(rid, 1, locator_action="click")
+        dl_id = self.db.insert_download(
+            rid, tid, "http://example/a.pdf", "a.pdf", 10, "sha1", "/tmp/a.pdf")
+
+        ok, err = self.db.delete_task(tid)
+        self.assertTrue(ok)
+        self.assertIsNone(err)
+        self.assertIsNone(self.db.get_task(tid))
+        self.assertFalse(profile.exists())
+        self.assertIsNotNone(self.db.get_run(rid))
+        self.assertEqual(len(self.db.list_page_status(rid)), 1)
+        self.assertEqual([d["id"] for d in self.db.list_downloads()], [dl_id])
+
+    def test_delete_task_rejects_non_idle(self):
+        profile = self.root / "profile-2"
+        profile.mkdir(parents=True, exist_ok=True)
+        tid = self.db.create_task("svc-r", "u1", profile_dir=str(profile))
+        for status in ("running", "waiting"):
+            self.db.set_task_status(tid, status)
+            ok, err = self.db.delete_task(tid)
+            self.assertFalse(ok)
+            self.assertIn(status, err)
+            self.assertIsNotNone(self.db.get_task(tid))
+            self.assertTrue(profile.is_dir())
+
+    def test_delete_task_tolerates_missing_profile_dir(self):
+        missing = self.root / "does-not-exist"
+        tid = self.db.create_task("svc-m", "u1", profile_dir=str(missing))
+        ok, err = self.db.delete_task(tid)
+        self.assertTrue(ok)
+        self.assertIsNone(err)
+        self.assertIsNone(self.db.get_task(tid))
 
 
 if __name__ == "__main__":

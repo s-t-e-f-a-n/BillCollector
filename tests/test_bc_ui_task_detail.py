@@ -359,16 +359,17 @@ async def test_resume_clears_the_pause_section(user, testdb, tmp_path,
 
 async def test_run_history_renders_a_view_run_link_per_run(user, testdb,
                                                            tmp_path):
-    """Every history run expansion carries its View run link to the
-    session page (``/runs/<run_id>``, the run-review target, N5); a task
-    without runs has no such link (the Recipe link stays)."""
+    """View run links are offered only for live runs (result is None),
+    not for ended runs in history."""
     seed = _seed_detail(testdb, tmp_path)
+    live_run = testdb.create_run(seed["task"])
     bare = testdb.create_task("svc-vr", "user1", enabled=True)
     await _login(user, testdb)
     await user.open(f"/tasks/{seed['task']}")
 
-    (link,) = user.find(marker=f"detail-view-run-{seed['run']}").elements
-    assert link.props["href"] == f"/runs/{seed['run']}"
+    await user.should_not_see(marker=f"detail-view-run-{seed['run']}")
+    (link,) = user.find(marker=f"detail-view-run-{live_run}").elements
+    assert link.props["href"] == f"/runs/{live_run}"
     assert "View run" in link.text
 
     await user.open(f"/tasks/{bare}")
@@ -476,6 +477,8 @@ async def test_pause_section_shows_prompt_deadline_and_screenshot(
     await _login(user, testdb)
     await user.open(f"/tasks/{task}")
 
+    (banner,) = user.find(marker="detail-pause").elements
+    assert "bg-amber-950/40" in banner.classes
     await user.should_see("Paused")
     await user.should_see("Reason: captcha expected")
     await user.should_see("Prompt: Solve the captcha")
@@ -696,3 +699,73 @@ async def test_detail_pause_card_reads_paused_for_a_non_manual_pause(
     await user.should_see(marker="detail-pause")
     await user.should_see("Paused")
     await user.should_not_see("Session")
+
+
+async def test_downloads_row_renders_deleted_for_dangling_task_id(
+        user, testdb, tmp_path):
+    task = testdb.create_task("svc-gone", "user1")
+    run = testdb.create_run(task)
+    dl_file = tmp_path / "gone.pdf"
+    dl_file.write_bytes(b"pdf-bytes")
+    dl_deleted = testdb.insert_download(
+        run, task, "http://dl.example/gone.pdf", "gone.pdf", 9,
+        "sha-gone", str(dl_file))
+    dl_null = testdb.insert_download(
+        None, None, "http://dl.example/orphan.pdf", "orphan.pdf", 9,
+        "sha-null", str(dl_file))
+    ok, err = testdb.delete_task(task)
+    assert ok and err is None
+
+    rows = {r["id"]: r for r in build_download_rows(testdb)}
+    assert rows[dl_deleted]["task"] == "(deleted)"
+    assert rows[dl_null]["task"] == "—"
+    assert dl_file.is_file()
+
+
+async def test_detail_omit_restore_toggle_and_non_idle_guard(
+        user, testdb, tmp_path):
+    task = testdb.create_task("svc-om", "user1", enabled=True, cron="0 4 * * *")
+    await _login(user, testdb)
+    await user.open(f"/tasks/{task}")
+
+    (omit_btn,) = user.find(marker="detail-omit").elements
+    assert omit_btn.enabled
+    user.find(marker="detail-omit").click()
+    assert testdb.get_task(task)["omitted"] == 1
+    await user.should_see(marker="detail-omitted-badge")
+
+    user.find(marker="detail-omit").click()
+    assert testdb.get_task(task)["omitted"] == 0
+    await user.should_not_see(marker="detail-omitted-badge")
+
+    testdb.set_task_status(task, "running")
+    await user.open(f"/tasks/{task}")
+    (omit_btn,) = user.find(marker="detail-omit").elements
+    assert not omit_btn.enabled
+
+
+async def test_detail_delete_idle_deletes_and_navigates_non_idle_disabled(
+        user, testdb, tmp_path):
+    profile = tmp_path / "prof-del"
+    profile.mkdir()
+    (profile / "cookie").write_text("x", encoding="utf-8")
+    task = testdb.create_task("svc-del", "user1", profile_dir=str(profile))
+    run = testdb.create_run(task)
+    testdb.set_task_status(task, "running")
+
+    await _login(user, testdb)
+    await user.open(f"/tasks/{task}")
+    (del_btn,) = user.find(marker="detail-delete").elements
+    assert not del_btn.enabled
+
+    testdb.set_task_status(task, "idle")
+    await user.open(f"/tasks/{task}")
+    (del_btn,) = user.find(marker="detail-delete").elements
+    assert del_btn.enabled
+    user.find(marker="detail-delete").click()
+    await user.should_see("Delete this task?")
+    user.find(marker="detail-delete-confirm").click()
+    await user.should_see("Dashboard", retries=10)
+    assert testdb.get_task(task) is None
+    assert not profile.exists()
+    assert testdb.get_run(run) is not None

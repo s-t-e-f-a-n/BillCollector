@@ -50,14 +50,22 @@ the primary repair path.
 
 The noVNC tab (M3 decision 6, C6) is a full-size iframe whose ``src``
 is a same-origin URL on the UI port -
-``/vnc/<port>/vnc.html?autoconnect=true&path=vnc/<port>/websockify``
+``/vnc/<port>/vnc.html?autoconnect=true&path=vnc/<port>/websockify&resize=scale``
 (C6: the daemon serves the noVNC client and tunnels the RFB WebSocket
 under the UI session; no noVNC ports are published). The query string
 is what the noVNC client needs to connect its WebSocket to the same
 origin - the session cookie rides the upgrade automatically, so one
-URL works for localhost, LAN, and phone operators alike. The RFB
-password (the ``vnc_password`` setting, the optional second layer) is
-entered in noVNC's own prompt, never in the URL.
+URL works for localhost, LAN, and phone operators alike.
+``resize=scale`` is noVNC's "Local Scaling": the whole remote screen
+is scaled to fit the iframe (aspect preserved), so the full width is
+visible in the default view without fullscreen; the operator can still
+change the mode in noVNC's settings panel. The iframe is full-width
+with the virtual screen's aspect ratio, and the in-display browser
+window (manual session and auto run) is launched to fill the screen
+edge-to-edge - so the noVNC window shows exactly the browser window,
+in height and width, without letterbox bars or X desktop margin. The
+RFB password (the ``vnc_password`` setting, the optional second layer)
+is entered in noVNC's own prompt, never in the URL.
 
 The Run row's pause columns are not cleared when a pause resolves (a
 resume keeps ``pause_reason`` / ``pause_context`` so the ended view can
@@ -72,20 +80,25 @@ the UI event loop; all element updates happen back on the loop.
 
 import asyncio
 import base64
+import html as html_mod
 import json
 import os
+import re
+import time
 
 from fastapi import Request
 from nicegui import ui
 
-from .. import config
+from .. import config, display
 from ..control import ControlClient, ControlError
 from ..db import Database
+from ..recipes import load_recipe, parse_steps
 from ..runner import MANUAL_PROPOSAL_FILENAME
 from .auth import require_auth
 from .format import deadline_text
 from .layout import build_layout
 from .runfiles import runfile_url
+from .theme import ACTION_ICONS, pause_surface, pause_text
 
 # The ~2 s DB poll regime (the other pages' interval).
 REFRESH_INTERVAL = 2.0
@@ -187,13 +200,25 @@ def novnc_iframe_html(port: int) -> str:
     (the UI session gate - no noVNC ports are published). The query
     string is what the client needs to connect its WebSocket to the
     same origin (``autoconnect``, and the tunnel's ``path`` - no
-    leading slash, the client prefixes it). The RFB password (the
+    leading slash, the client prefixes it). ``resize=scale`` selects
+    noVNC's "Local Scaling": the whole remote screen is scaled to fit
+    the iframe (aspect preserved), so the full width is visible in
+    the default view without fullscreen; the operator can still
+    switch the mode in noVNC's settings panel. The RFB password (the
     ``vnc_password`` setting, the optional second layer) is entered in
-    noVNC's own prompt - never in the URL."""
+    noVNC's own prompt - never in the URL.
+
+    The iframe is full-width with the remote screen's aspect ratio
+    (``display.xvfb_default_size()``): since the in-display browser
+    window fills the virtual screen edge-to-edge, Local Scaling fills
+    the iframe exactly - the noVNC window is the browser window in
+    height and width, with no letterbox bars or desktop margin."""
+    w, h = display.xvfb_default_size()
     return (f"<iframe src='/vnc/{port}/vnc.html?autoconnect=true"
-            f"&path=vnc/{port}/websockify' class='w-full rounded' "
-            "style='height: 70vh; border: 1px solid #cbd5e1; "
-            "background: #0f172a;'></iframe>")
+            f"&path=vnc/{port}/websockify&resize=scale"
+            f"&reconnect=true&reconnect_delay=1000' class='w-full rounded' "
+            f"style='aspect-ratio: {w} / {h}; border: 1px solid #cbd5e1; "
+            f"background: #0f172a;'></iframe>")
 
 
 def _locator_candidate_text(locator) -> str:
@@ -322,22 +347,131 @@ def fetch_copilot(sock_path: str) -> tuple[str, list]:
     return shot, elements
 
 
+def _details_summary_text(run, deadline: str = "") -> str:
+    parts = []
+    if run["pause_reason"]:
+        parts.append(f"Reason: {run['pause_reason']}")
+    if deadline:
+        parts.append(deadline)
+    elif run["started_at"]:
+        parts.append(f"Started: {run['started_at']}")
+    return " · ".join(parts)
+
+
 def _render_state(box, run, state, refs, renderers) -> None:
     """The state's content (M3 decision 3): ``renderers`` maps each
     state to the page's view renderer (waiting S1.2, running / ended
     S1.3); ``refs`` carries the per-poll update targets across
     re-renders (the deadline label, the Copilot timer, the step strip)."""
     refs["deadline"] = None
+    refs["details_summary"] = None
     refs["copilot_timer"] = None
     refs["manual_timer"] = None
     refs["copilot_enabled"] = False
+    refs["copilot_tooltip"] = None
     refs["steps_box"] = None
     refs["steps_sig"] = None
     with box:
         renderers[state](box, run, refs)
 
 
-def register_session(db: Database) -> None:
+_STEP_HEADER_RE = re.compile(r"^(\s*)-\s+step:\s*(\d+)\s*$")
+
+
+def _yaml_step_blocks(raw_yaml: str) -> list[tuple[int | None, str]]:
+    """Split raw recipe YAML into ``(step_number_or_None, block_text)``
+    chunks so the UI can highlight the entire YAML block (including all
+    indented child lines) belonging to the active step."""
+    lines = raw_yaml.splitlines()
+    blocks: list[tuple[int | None, list[str]]] = []
+    cur_step: int | None = None
+    cur_indent: int | None = None
+    cur_lines: list[str] = []
+
+    for line in lines:
+        m = _STEP_HEADER_RE.match(line)
+        if m:
+            indent = len(m.group(1))
+            step_no = int(m.group(2))
+            if cur_indent is None or indent <= cur_indent:
+                if cur_lines:
+                    blocks.append((cur_step, cur_lines))
+                cur_step = step_no
+                cur_indent = indent
+                cur_lines = [line]
+                continue
+        elif cur_step is not None and line.strip():
+            leading = len(line) - len(line.lstrip(" "))
+            if cur_indent is not None and leading < cur_indent:
+                if cur_lines:
+                    blocks.append((cur_step, cur_lines))
+                cur_step = None
+                cur_indent = None
+                cur_lines = [line]
+                continue
+        cur_lines.append(line)
+
+    if cur_lines:
+        blocks.append((cur_step, cur_lines))
+    return [(st, "\n".join(ls)) for st, ls in blocks]
+
+
+def _current_step_number(
+    run_row,
+    steps: list[dict],
+    page_rows: list,
+    *,
+    is_waiting: bool = False,
+) -> int | None:
+    """Resolve the step currently being executed (or paused on):
+    1. ``pause_context.step_number`` when the run is waiting (paused);
+    2. Otherwise, the next step after the highest ``PageStatus.step_number``
+       recorded so far (or the first step when none recorded yet)."""
+    if is_waiting and run_row is not None and run_row["pause_context"]:
+        try:
+            pc = json.loads(run_row["pause_context"])
+            if isinstance(pc, dict) and pc.get("step_number") is not None:
+                return int(pc["step_number"])
+        except (TypeError, ValueError):
+            pass
+    step_nos = [
+        s.get("number") if s.get("number") is not None else s.get("step")
+        for s in steps
+        if isinstance(s.get("number") if s.get("number") is not None else s.get("step"), int)
+    ]
+    if not step_nos:
+        return None
+    done = [
+        r["step_number"] for r in page_rows
+        if r["step_number"] is not None
+    ]
+    if not done:
+        return step_nos[0]
+    max_done = max(done)
+    for n in step_nos:
+        if n > max_done:
+            return n
+    return step_nos[-1]
+
+
+def _yaml_scroll_anchor(
+    yaml_blocks: list[tuple[int | None, str]],
+    curr: int | None,
+) -> int | None:
+    """Return the step number that should sit at the top of the YAML scroll
+    container: the active step itself for the first step, and the preceding
+    step from the second step onward so the step before and the step(s)
+    below the highlighted step remain visible."""
+    if curr is None:
+        return None
+    step_nos = [st_no for st_no, _ in yaml_blocks if st_no is not None]
+    if curr not in step_nos:
+        return None
+    idx = step_nos.index(curr)
+    return step_nos[0] if idx == 0 else step_nos[idx - 1]
+
+
+def register_session(db: Database, orchestrator=None) -> None:
     """Register the session page (``/runs/<run_id>``; M3 decision 2 - the
     ntfy deep link target, replacing the M2 task-detail redirect)."""
 
@@ -352,14 +486,10 @@ def register_session(db: Database) -> None:
             ui.label(f"Unknown run id: {run_id} (404)").classes("text-rose-400")
             return
 
-        # ---- Header -----------------------------------------------------
-        ui.label(f"Run {run_id}").classes("text-h4 font-bold") \
-            .mark("session-title")
         task = db.get_task(run["task_id"])
-        if task is not None:
-            ui.link(f"Task {task['id']}: {task['service']} / "
-                    f"{task['user'] or '—'}",
-                    f"/tasks/{task['id']}").mark("session-task-link")
+        state = run_state(run, control_sock_alive(run))
+        title_text = (f"Run {run_id} · {task['service']}"
+                      if task is not None else f"Run {run_id}")
 
         # ---- State views (waiting S1.2, running / ended S1.3) ------------
         refs: dict = {}
@@ -543,10 +673,14 @@ def register_session(db: Database) -> None:
             if capture_on:
                 refs["capture_btn"].disable()
                 refs["capture_btn"].set_text("Capturing")
+                refs["capture_btn"].props("color=negative")
+                refs["capture_btn"].classes("bc-pulse-rose")
                 if not refs.get("copilot_enabled"):
                     refs["copilot_enabled"] = True
                     just_enabled = True
                     refs["copilot_hint"].set_visibility(False)
+                    if refs.get("copilot_tooltip") is not None:
+                        refs["copilot_tooltip"].set_visibility(False)
                     refs["copilot_tab"].enable()
                     with refs["copilot_panel"]:
                         render_copilot_view(run, refs)
@@ -588,6 +722,7 @@ def register_session(db: Database) -> None:
             new_state = run_state(run_row, control_sock_alive(run_row))
             state_badge.set_text(new_state)
             state_badge.props(f"color={STATE_COLORS.get(new_state, 'grey')}")
+            menu_cancel.set_visibility(new_state == "waiting")
             if new_state != state_sig["sig"]:
                 state_sig["sig"] = new_state
                 if refs.get("copilot_timer") is not None:
@@ -596,14 +731,28 @@ def register_session(db: Database) -> None:
                 if refs.get("manual_timer") is not None:
                     refs["manual_timer"].cancel()
                 refs["manual_timer"] = None
+                if new_state == "ended":
+                    ui.navigate.to("/")
+                    return
+                bar_tabs_box.clear()
+                bar_row2_box.clear()
                 content_box.clear()
                 _render_state(content_box, run_row, new_state, refs,
                               renderers)
-            if new_state == "waiting" and refs.get("deadline") is not None:
-                refs["deadline"].set_text(
-                    deadline_text(run_row["pause_deadline_at"]))
-            if new_state == "running" and refs.get("steps_box") is not None:
-                render_running_steps(refs)
+            if new_state == "waiting":
+                dl = deadline_text(run_row["pause_deadline_at"])
+                bar_deadline.set_text(dl)
+                bar_deadline.set_visibility(bool(dl))
+                if refs.get("deadline") is not None:
+                    refs["deadline"].set_text(dl)
+                if refs.get("details_summary") is not None:
+                    refs["details_summary"].set_text(
+                        _details_summary_text(run_row, dl))
+            else:
+                bar_deadline.set_text("")
+                bar_deadline.set_visibility(False)
+            if new_state in ("running", "waiting") and refs.get("ref_state") is not None:
+                _refresh_recipe_reference(refs, run_row)
 
         # The cancel confirmation dialog is shared by the pause Copilot
         # view's **Cancel run** and the manual session assist's **Cancel**
@@ -641,18 +790,249 @@ def register_session(db: Database) -> None:
             ensure_cancel_dialog()
             cancel["dialog"].open()
 
-        def render_novnc(run) -> None:
-            """The noVNC tab (M3 decision 6, C6): the same-origin
-            iframe while the run is alive (rendered only in the
-            running and waiting states). No port on the row (no display
-            was allocated) -> a hint instead of a dead iframe."""
+        def _refresh_recipe_reference(refs_dict: dict, run_row) -> None:
+            """Re-render the side-by-side Recipe Reference Steps + YAML
+            panels when the active step or PageStatus screenshots change."""
+            rstate = refs_dict.get("ref_state")
+            if rstate is None:
+                return
+            page_rows = db.list_page_status(run_id)
+            cur_state = run_state(run_row, control_sock_alive(run_row))
+            is_running = cur_state == "running"
+            curr = _current_step_number(
+                run_row, rstate["steps"], page_rows,
+                is_waiting=(cur_state == "waiting"),
+            )
+            sig = (curr, tuple(r["id"] for r in page_rows), is_running)
+            if sig == rstate.get("sig"):
+                return
+            rstate["sig"] = sig
+            if curr != rstate.get("step_no"):
+                rstate["step_no"] = curr
+                rstate["step_started_at"] = time.monotonic()
+
+            shots_by_step: dict[int, list[str]] = {}
+            for r in page_rows:
+                url = runfile_url(r["screenshot_path"])
+                if url and r["step_number"] is not None:
+                    shots_by_step.setdefault(r["step_number"], []).append(url)
+
+            steps_box = rstate["steps_box"]
+            steps_box.clear()
+            with steps_box:
+                for st in rstate["steps"]:
+                    st_no = st.get("number") if st.get("number") is not None else st.get("step")
+                    is_curr = curr is not None and st_no == curr
+                    box_cls = (
+                        "w-full rounded px-2 py-1.5 border "
+                        + (
+                            "bg-amber-500/15 border-amber-400/60"
+                            if is_curr
+                            else "bg-slate-950/60 border-slate-800/80"
+                        )
+                    )
+                    with ui.column().classes(box_cls):
+                        with ui.row().classes(
+                                "w-full items-center justify-between gap-1"):
+                            title = f"#{st_no}"
+                            if st.get("description"):
+                                title += f" — {st['description']}"
+                            ui.label(title).classes(
+                                "text-xs font-semibold "
+                                + ("text-amber-300" if is_curr else "text-slate-200")
+                            )
+                            if is_curr:
+                                ui.badge("Current step", color="amber") \
+                                    .props("outline") \
+                                    .mark("session-recipe-current-step")
+                        for line in st.get("methods") or st.get("lines") or []:
+                            ui.label(line).classes(
+                                "text-[11px] font-mono text-slate-400 "
+                                "break-all whitespace-pre-wrap"
+                            )
+                        for url in shots_by_step.get(st_no, []):
+                            ui.image(url).classes(
+                                "w-full max-h-36 object-contain cursor-pointer "
+                                "rounded mt-1 border border-slate-700"
+                            ).mark("session-step-thumb") \
+                                .on("click", lambda _e, u=url: open_shot(u))
+
+            yaml_box = rstate["yaml_box"]
+            yaml_box.clear()
+            with yaml_box:
+                parts = []
+                for st_no, text in rstate["yaml_blocks"]:
+                    escaped = html_mod.escape(text)
+                    step_attr = f' data-yaml-step="{st_no}"' if st_no is not None else ""
+                    if curr is not None and st_no == curr:
+                        countdown_html = ""
+                        if is_running:
+                            max_att = 1 if "graceful: true" in text.lower() else 3
+                            total_s = max_att * 30
+                            elapsed = time.monotonic() - rstate.get(
+                                "step_started_at", time.monotonic())
+                            rem_total = max(0, int(round(total_s - elapsed)))
+                            if rem_total <= 0:
+                                cd_text = "pausing…"
+                            else:
+                                att = min(max_att, ((total_s - rem_total) // 30) + 1)
+                                rem_att = ((rem_total - 1) % 30) + 1
+                                cd_text = (
+                                    f"attempt {att}/{max_att} · {rem_att}s"
+                                    if max_att > 1
+                                    else f"timeout {rem_att}s"
+                                )
+                            countdown_html = (
+                                '<span data-yaml-countdown="1" '
+                                f'data-rem-total="{rem_total}" '
+                                f'data-max-att="{max_att}" '
+                                'class="float-right text-[10px] font-semibold '
+                                'text-amber-200 bg-amber-950/90 border '
+                                'border-amber-400/60 rounded px-1.5 py-0.5">'
+                                f"{cd_text}</span>"
+                            )
+                        parts.append(
+                            f'<div{step_attr} class="bg-amber-500/20 border-l-2 '
+                            'border-amber-400 px-2 py-1 rounded-r '
+                            'text-amber-100">'
+                            f"{countdown_html}{escaped}</div>"
+                        )
+                    else:
+                        parts.append(
+                            f'<div{step_attr} class="px-2 py-0.5 text-slate-300">'
+                            f"{escaped}</div>"
+                        )
+                ui.html(
+                    '<pre class="m-0 font-mono text-[11px] leading-relaxed '
+                    'whitespace-pre overflow-x-auto">'
+                    + "".join(parts)
+                    + "</pre>",
+                    sanitize=False,
+                ).classes("w-full").mark("session-recipe-yaml")
+                if is_running and curr is not None:
+                    ui.run_javascript(
+                        "(() => {"
+                        "if (window.__bcYamlCountdown) clearInterval(window.__bcYamlCountdown);"
+                        "window.__bcYamlCountdown = setInterval(() => {"
+                        "const el = document.querySelector('[data-yaml-countdown]');"
+                        "if (!el || !el.isConnected) {"
+                        "clearInterval(window.__bcYamlCountdown); return; }"
+                        "const maxAtt = parseInt(el.dataset.maxAtt || '3', 10) || 3;"
+                        "const total = maxAtt * 30;"
+                        "const next = Math.max(0, (parseInt(el.dataset.remTotal || '0', 10) || 0) - 1);"
+                        "el.dataset.remTotal = String(next);"
+                        "if (next <= 0) { el.textContent = 'pausing…'; return; }"
+                        "const att = Math.min(maxAtt, Math.floor((total - next) / 30) + 1);"
+                        "const remAtt = ((next - 1) % 30) + 1;"
+                        "el.textContent = maxAtt > 1 "
+                        "? ('attempt ' + att + '/' + maxAtt + ' · ' + remAtt + 's') "
+                        ": ('timeout ' + remAtt + 's');"
+                        "}, 1000);"
+                        "})();"
+                    )
+                anchor = _yaml_scroll_anchor(rstate["yaml_blocks"], curr)
+                if anchor is not None:
+                    ui.run_javascript(
+                        "(() => {"
+                        f"const el = document.querySelector('[data-yaml-step=\"{anchor}\"]');"
+                        "if (!el) return;"
+                        "const scroller = el.closest('.overflow-y-auto');"
+                        "if (scroller) {"
+                        "const top = scroller.scrollTop + ("
+                        "el.getBoundingClientRect().top - scroller.getBoundingClientRect().top);"
+                        "scroller.scrollTo({top: Math.max(0, top), behavior: 'smooth'});"
+                        "} else {"
+                        "el.scrollIntoView({block: 'start', behavior: 'smooth'});"
+                        "}"
+                        "})();"
+                    )
+
+        def _render_recipe_reference(run_row, refs_dict: dict | None = None) -> None:
+            """Compact side-by-side recipe reference next to noVNC: shows
+            Steps (with inline vertical step screenshots) and YAML (default,
+            with the active step's entire YAML block highlighted in color)."""
+            if task is None:
+                return
+            recipe_path = config.recipe_path_for(task["service"])
+            if not recipe_path.exists():
+                return
+            try:
+                raw_yaml = recipe_path.read_text(encoding="utf-8")
+                _ok, _err, _txt, recipe_doc = load_recipe(
+                    recipe_path, check_methods=False)
+                steps = parse_steps(recipe_doc) if isinstance(recipe_doc, dict) else []
+            except Exception:
+                return
+
+            with ui.card().classes(
+                    "w-full xl:w-[26rem] shrink-0 border border-slate-800 "
+                    "bg-slate-900/90 p-3 gap-2") \
+                    .mark("session-recipe-ref"):
+                with ui.row().classes("w-full items-center justify-between"):
+                    ui.label(f"Recipe: {task['service']}") \
+                        .classes("text-sm font-semibold text-slate-100")
+                    ui.link("Open editor",
+                            f"/recipes/{task['service']}?run={run_row['id']}") \
+                        .classes("text-xs text-sky-400 hover:text-sky-300")
+                with ui.tabs().props("dense no-caps align=left") \
+                        .classes("w-full text-xs") as ref_tabs:
+                    ui.tab("Steps").mark("session-ref-steps-tab")
+                    ui.tab("YAML").mark("session-ref-yaml-tab")
+                with ui.tab_panels(ref_tabs, value="YAML") \
+                        .classes("w-full bg-transparent p-0"):
+                    with ui.tab_panel("Steps").classes(
+                            "p-0 pt-2 max-h-[68vh] overflow-y-auto"):
+                        steps_box = ui.column().classes("w-full gap-1.5")
+                    with ui.tab_panel("YAML").classes(
+                            "p-0 pt-2 max-h-[68vh] overflow-y-auto"):
+                        yaml_box = ui.column().classes("w-full gap-0")
+
+            target_refs = refs_dict if refs_dict is not None else {}
+            target_refs["ref_state"] = {
+                "steps": steps,
+                "yaml_blocks": _yaml_step_blocks(raw_yaml),
+                "steps_box": steps_box,
+                "yaml_box": yaml_box,
+                "sig": None,
+            }
+            _refresh_recipe_reference(target_refs, run_row)
+
+        def render_novnc(run, refs_dict: dict | None = None) -> None:
+            """The noVNC view (M3 decision 6, C6): the same-origin
+            iframe while the run is alive, paired side-by-side with the
+            Recipe Reference panel (Steps | YAML, YAML default) when a
+            recipe exists. No port on the row -> a hint instead of a
+            dead iframe."""
             port = run["novnc_port"]
             if port is None:
                 ui.label("noVNC is not available for this run.") \
                     .classes("text-slate-400").mark("session-novnc-unavailable")
             else:
-                ui.html(novnc_iframe_html(port), sanitize=False) \
-                    .mark("session-novnc")
+                with ui.row().classes(
+                        "w-full flex-col xl:flex-row items-start gap-3"):
+                    with ui.column().classes("flex-1 min-w-0 w-full"):
+                        ui.html(novnc_iframe_html(port), sanitize=False) \
+                            .classes("w-full").mark("session-novnc")
+                        ui.run_javascript(
+                            "(() => {"
+                            f"const iframe = document.querySelector('iframe[src^=\"/vnc/{port}/\"]');"
+                            "if (!iframe) return;"
+                            "let attempts = 0;"
+                            "const timer = setInterval(() => {"
+                            "attempts += 1;"
+                            "if (!iframe.isConnected || attempts > 20) { clearInterval(timer); return; }"
+                            "let doc;"
+                            "try { doc = iframe.contentDocument; } catch (_) { return; }"
+                            "if (!doc || !doc.documentElement) return;"
+                            "const cls = doc.documentElement.classList;"
+                            "if (cls.contains('noVNC_connected')) { clearInterval(timer); return; }"
+                            "if (cls.contains('noVNC_connecting')) return;"
+                            "const btn = doc.getElementById('noVNC_connect_button');"
+                            "if (btn) btn.click();"
+                            "}, 1000);"
+                            "})();"
+                        )
+                    _render_recipe_reference(run, refs_dict)
 
         def open_shot(url: str) -> None:
             """Step thumbnail click -> the full image in a dialog (the
@@ -661,7 +1041,40 @@ def register_session(db: Database) -> None:
                 dlg.open()
                 ui.image(url).classes("max-h-[80vh]")
 
-        def render_copilot_view(run, refs) -> None:
+        def render_details_footer(run, refs, summary_text: str,
+                                  build_body) -> None:
+            with ui.column().classes(
+                    "w-full rounded-lg border border-slate-800 "
+                    "bg-slate-900/70 px-3 py-2 gap-2") \
+                    .mark("session-details-footer"):
+                with ui.row().classes(
+                        "w-full items-center gap-2 cursor-pointer") \
+                        .mark("session-details-bar"):
+                    toggle_btn = ui.button(icon="chevron_right") \
+                        .props("flat dense") \
+                        .mark("session-details-toggle")
+                    ui.label("Session details & log").classes(
+                        "text-sm font-medium text-slate-200")
+                    refs["details_summary"] = ui.label(summary_text).classes(
+                        "text-xs text-slate-400 font-mono truncate") \
+                        .mark("session-details-summary")
+                details_body = ui.column().classes(
+                    "w-full gap-2 hidden").mark("session-details-body")
+                with details_body:
+                    build_body()
+
+                def on_toggle(_e) -> None:
+                    if "hidden" in details_body.classes:
+                        details_body.classes(remove="hidden")
+                        toggle_btn.props("icon=expand_more")
+                    else:
+                        details_body.classes("hidden")
+                        toggle_btn.props("icon=chevron_right")
+
+                toggle_btn.on("click", on_toggle)
+
+        def render_copilot_view(run, refs, controls_box=None,
+                                repair_url: str | None = None) -> None:
             """The Copilot tab of the waiting view (S1.2, M3 decisions
             1/4/5): the live screenshot + overlay are rebuilt on every
             refresh; the element select and the action bar are stable
@@ -672,71 +1085,107 @@ def register_session(db: Database) -> None:
             here and stops in ``refresh`` when the run leaves the
             waiting state."""
             refs["elements"] = []
-            refs["shot_box"] = ui.column().classes("w-full") \
-                .mark("session-shot-box")
-            refs["hint"] = ui.label(EMPTY_ELEMENTS_HINT) \
-                .classes("text-slate-400").mark("session-novnc-hint")
-            refs["hint"].set_visibility(False)
-            refs["elem_select"] = ui.select(
-                options={}, value=None, label="Element") \
-                .props("clearable").mark("session-elem-select")
-            refs["elem_select"].set_visibility(False)
-            refs["elem_select"].on_value_change(
-                lambda _e: update_actionbar())
-            refs["locator_row"] = ui.row().classes(
-                "w-full items-center gap-2").mark("session-locator-row")
-            with refs["locator_row"]:
-                refs["locator_label"] = ui.label("").classes(
-                    "font-mono text-sm text-slate-300") \
-                    .mark("session-locator-label")
-                refs["copy_locator_btn"] = ui.button(icon="content_copy") \
-                    .props("no-caps dense flat") \
-                    .mark("session-copy-locator")
-                with refs["copy_locator_btn"]:
-                    ui.tooltip("Copy the selected element's locator")
-            refs["locator_row"].set_visibility(False)
-            # Icon actions (hover tooltips carry the action text, R1).
+
+            def build_controls() -> None:
+                refs["elem_select"] = ui.select(
+                    options={}, value=None, label="Element") \
+                    .props("clearable dense outlined") \
+                    .classes("w-64").mark("session-elem-select")
+                refs["elem_select"].set_visibility(False)
+                refs["elem_select"].on_value_change(
+                    lambda _e: update_actionbar())
+                refs["locator_row"] = ui.row().classes(
+                    "items-center gap-1.5").mark("session-locator-row")
+                with refs["locator_row"]:
+                    refs["locator_label"] = ui.label("").classes(
+                        "font-mono text-xs text-slate-300") \
+                        .mark("session-locator-label")
+                    refs["copy_locator_btn"] = ui.button(icon="content_copy") \
+                        .props("no-caps dense flat") \
+                        .mark("session-copy-locator")
+                    with refs["copy_locator_btn"]:
+                        ui.tooltip("Copy the selected element's locator")
+                refs["locator_row"].set_visibility(False)
+                if controls_box is not None:
+                    ui.space()
+                if repair_url:
+                    with ui.link("Repair recipe", repair_url) \
+                            .props("no-caps").classes(
+                                "inline-flex items-center gap-1 text-sm "
+                                "text-sky-400 hover:text-sky-300") \
+                            .mark("session-repair"):
+                        ui.icon("arrow_forward").classes("text-base")
+                if controls_box is not None:
+                    with ui.row().classes("items-center gap-2") \
+                            .mark("session-controls"):
+                        refs["resume_btn"] = ui.button(
+                            "Resume", icon=ACTION_ICONS["resume"]) \
+                            .props("no-caps dense color=primary") \
+                            .mark("session-resume")
+                        refs["cancel_btn"] = ui.button(
+                            "Cancel run", icon="cancel") \
+                            .props("no-caps dense color=negative") \
+                            .mark("session-cancel")
+
+            if controls_box is not None:
+                with controls_box:
+                    build_controls()
+            else:
+                with ui.row().classes(
+                        "w-full items-center flex-wrap gap-2 mb-2"):
+                    build_controls()
+
             with ui.row().classes(
-                    "w-full flex-wrap items-center gap-2") \
-                    .mark("session-actionbar"):
-                refs["click_btn"] = ui.button(icon="left_click") \
-                    .props("no-caps").mark("session-click")
-                with refs["click_btn"]:
-                    ui.tooltip("Click element")
-                refs["fill_input"] = ui.input("") \
-                    .props("dense outlined").classes("w-40") \
-                    .mark("session-fill-input")
-                refs["fill_btn"] = ui.button(icon="text_fields") \
-                    .props("no-caps").mark("session-fill")
-                with refs["fill_btn"]:
-                    ui.tooltip("Fill element")
-                refs["press_input"] = ui.input("") \
-                    .props("dense outlined").classes("w-28") \
-                    .mark("session-press-input")
-                refs["press_btn"] = ui.button(icon="keyboard") \
-                    .props("no-caps").mark("session-press")
-                with refs["press_btn"]:
-                    ui.tooltip("Press key")
-                refs["drag_dx"] = ui.number("dx", value=0,
-                                            format="%.0f") \
-                    .props("dense outlined").classes("w-20") \
-                    .mark("session-drag-dx")
-                refs["drag_dy"] = ui.number("dy", value=0,
-                                            format="%.0f") \
-                    .props("dense outlined").classes("w-20") \
-                    .mark("session-drag-dy")
-                refs["drag_btn"] = ui.button(icon="open_with") \
-                    .props("no-caps").mark("session-drag")
-                with refs["drag_btn"]:
-                    ui.tooltip("Drag element")
-            with ui.row().classes("w-full items-center gap-2") \
-                    .mark("session-controls"):
-                refs["resume_btn"] = ui.button("Resume", icon="play_arrow") \
-                    .props("no-caps color=primary") \
-                    .mark("session-resume")
-                refs["cancel_btn"] = ui.button("Cancel run", icon="cancel") \
-                    .props("no-caps color=negative") \
-                    .mark("session-cancel")
+                    "w-full flex-col lg:flex-row items-start gap-4"):
+                refs["shot_box"] = ui.column().classes(
+                    "flex-1 min-w-0 w-full").mark("session-shot-box")
+                with refs["shot_box"]:
+                    ui.label("Waiting for live screenshot…").classes(
+                        "text-sm text-slate-500 p-4") \
+                        .mark("session-shot-loading")
+                with ui.column().classes(
+                        "w-full lg:w-80 shrink-0 rounded-lg border "
+                        "border-slate-800 bg-slate-900 p-3 gap-2"):
+                    ui.label("Action on selected element").classes(
+                        "text-xs font-semibold uppercase tracking-wider "
+                        "text-slate-400")
+                    refs["hint"] = ui.label(EMPTY_ELEMENTS_HINT) \
+                        .classes("text-slate-400 text-sm") \
+                        .mark("session-novnc-hint")
+                    refs["hint"].set_visibility(False)
+                    with ui.row().classes(
+                            "w-full flex-wrap items-center gap-2") \
+                            .mark("session-actionbar"):
+                        refs["click_btn"] = ui.button(icon="touch_app") \
+                            .props("no-caps").mark("session-click")
+                        with refs["click_btn"]:
+                            ui.tooltip("Click element")
+                        refs["fill_input"] = ui.input("") \
+                            .props("dense outlined").classes("w-40") \
+                            .mark("session-fill-input")
+                        refs["fill_btn"] = ui.button(icon="text_fields") \
+                            .props("no-caps").mark("session-fill")
+                        with refs["fill_btn"]:
+                            ui.tooltip("Fill element")
+                        refs["press_input"] = ui.input("") \
+                            .props("dense outlined").classes("w-28") \
+                            .mark("session-press-input")
+                        refs["press_btn"] = ui.button(icon="keyboard") \
+                            .props("no-caps").mark("session-press")
+                        with refs["press_btn"]:
+                            ui.tooltip("Press key")
+                        refs["drag_dx"] = ui.number("dx", value=0,
+                                                    format="%.0f") \
+                            .props("dense outlined").classes("w-20") \
+                            .mark("session-drag-dx")
+                        refs["drag_dy"] = ui.number("dy", value=0,
+                                                    format="%.0f") \
+                            .props("dense outlined").classes("w-20") \
+                            .mark("session-drag-dy")
+                        refs["drag_btn"] = ui.button(icon="open_with") \
+                            .props("no-caps").mark("session-drag")
+                        with refs["drag_btn"]:
+                            ui.tooltip("Drag element")
 
             async def on_click(_e) -> None:
                 el = selected_element()
@@ -810,154 +1259,175 @@ def register_session(db: Database) -> None:
             refs["press_btn"].on("click", on_press)
             refs["drag_btn"].on("click", on_drag)
             refs["copy_locator_btn"].on("click", on_copy_locator)
-            refs["resume_btn"].on("click", on_resume)
-            refs["cancel_btn"].on("click", open_cancel_dialog)
+            if controls_box is not None:
+                refs["resume_btn"].on("click", on_resume)
+                refs["cancel_btn"].on("click", open_cancel_dialog)
 
             refs["copilot_timer"] = ui.timer(
                 COPILOT_REFRESH_INTERVAL, copilot_poll)
             update_actionbar()
 
         def render_waiting(box, run, refs) -> None:
-            """The waiting view (M3 decision 3, S1.2/S1.3): the pause
-            banner (reason, prompt, deadline countdown) and the tabs -
-            the Copilot view (active by default) and the noVNC tab
-            (decision 6). The Copilot poll starts in the Copilot view
-            and stops in ``refresh`` when the run leaves the waiting
-            state."""
+            """The waiting view (M3 decision 3, S1.2/S1.3): sticky top-bar
+            tabs (Copilot active by default, noVNC tab), Row 2 element
+            select / locator / Resume / Cancel, full-width viewport, and
+            the pause details in the collapsible footer."""
+            repair_url = repair_recipe_url(
+                run, db.get_task(run["task_id"]))
+            with bar_tabs_box:
+                with ui.tabs().props("dense inline-label no-caps") as tabs:
+                    ui.tab("Copilot").mark(
+                        "session-copilot-tab session-bar-tab-copilot")
+                    ui.tab("noVNC").mark(
+                        "session-novnc-tab session-bar-tab-novnc")
             with box:
-                with ui.card().classes("w-full bg-orange-50") \
-                        .mark("session-pause"):
-                    ui.label("Paused").classes("text-orange-900 text-h6")
-                    if run["pause_reason"]:
-                        ui.label(f"Reason: {run['pause_reason']}") \
-                            .mark("session-pause-reason")
-                    if run["pause_prompt"]:
-                        ui.label(f"Prompt: {run['pause_prompt']}") \
-                            .mark("session-pause-prompt")
-                    refs["deadline"] = ui.label("") \
-                        .mark("session-pause-deadline")
-                    # The Repair recipe link (M3 S2.3): a step_failed
-                    # pause offers the candidate picker directly.
-                    repair_url = repair_recipe_url(
-                        run, db.get_task(run["task_id"]))
-                    if repair_url:
-                        with ui.link("Repair recipe", repair_url) \
-                                .props("no-caps").classes("text-sky-400") \
-                                .mark("session-repair"):
-                            ui.icon("build").classes("text-lg")
-                with ui.tabs().classes("w-full") as tabs:
-                    ui.tab("Copilot").mark("session-copilot-tab")
-                    ui.tab("noVNC").mark("session-novnc-tab")
                 with ui.tab_panels(tabs, value="Copilot") \
                         .classes("w-full"):
                     with ui.tab_panel("Copilot") \
                             .mark("session-copilot-panel"):
-                        render_copilot_view(run, refs)
+                        render_copilot_view(
+                            run, refs, controls_box=bar_row2_box,
+                            repair_url=repair_url)
                     with ui.tab_panel("noVNC") \
                             .mark("session-novnc-tab-panel"):
                         render_novnc(run)
 
+                def build_pause_details() -> None:
+                    with ui.card().classes(f"w-full {pause_surface()}") \
+                            .mark("session-pause"):
+                        ui.label("Paused").classes(f"{pause_text()} text-h6")
+                        if run["pause_reason"]:
+                            ui.label(f"Reason: {run['pause_reason']}") \
+                                .mark("session-pause-reason")
+                        if run["pause_prompt"]:
+                            ui.label(f"Prompt: {run['pause_prompt']}") \
+                                .mark("session-pause-prompt")
+                        refs["deadline"] = ui.label("") \
+                            .mark("session-pause-deadline")
+
+                render_details_footer(
+                    run, refs,
+                    _details_summary_text(
+                        run, deadline_text(run["pause_deadline_at"])),
+                    build_pause_details)
+
         def render_manual_waiting(box, run, refs) -> None:
-            """The manual session waiting view (manual task mode 3f):
-            the session banner, the noVNC-first tabs (the operator works
-            in noVNC; the Copilot tab is disabled until capture starts),
-            and the session assist card - the live status line (the
-            ``status`` payload), the clipboard assist (the vault
-            credentials, disabled for the whole session when the
-            preflight found none), **Start capture** (the one-shot CDP
-            attach that also enables the Copilot view), **Finish
-            session** (the protocol ``resume``), and **Cancel** (the
-            shared confirmation dialog). The ~2 s status poll starts
-            here and stops in ``refresh`` when the run leaves the
-            waiting state."""
+            """The manual session waiting view (manual task mode 3f, v1
+            Option A): sticky top-bar tabs (noVNC-first, Copilot disabled
+            with tooltip until capture attaches), Row 2 assist strip
+            (clipboard copy, status, Start capture, Finish, Cancel),
+            full-width noVNC viewport, and collapsible details footer."""
+            with bar_tabs_box:
+                with ui.tabs().props("dense inline-label no-caps") as tabs:
+                    ui.tab("noVNC").mark(
+                        "session-novnc-tab session-bar-tab-novnc")
+                    with ui.tab("Copilot").mark(
+                            "session-copilot-tab session-bar-tab-copilot") \
+                            as copilot_tab:
+                        refs["copilot_tooltip"] = ui.tooltip(
+                            "Start capture to enable Copilot") \
+                            .mark("session-copilot-tooltip")
+                    copilot_tab.disable()
+                    refs["copilot_tab"] = copilot_tab
+
+            with bar_row2_box:
+                with ui.row().classes(
+                        "w-full items-center flex-wrap gap-2") \
+                        .mark("session-assist"):
+                    with ui.row().classes("items-center gap-1.5") \
+                            .mark("session-clipboard"):
+                        refs["clipboard_username"] = ui.button(
+                            "Username", icon="content_paste") \
+                            .props("no-caps dense outline") \
+                            .mark("session-clipboard-username")
+                        refs["clipboard_password"] = ui.button(
+                            "Password", icon="content_paste") \
+                            .props("no-caps dense outline") \
+                            .mark("session-clipboard-password")
+                        refs["clipboard_otp"] = ui.button(
+                            "TOTP", icon="content_paste") \
+                            .props("no-caps dense outline") \
+                            .mark("session-clipboard-otp")
+                        ui.label("Click field, then Ctrl+V") \
+                            .classes("text-xs text-slate-400") \
+                            .mark("session-clipboard-hint")
+                    refs["assist_status"] = ui.label("") \
+                        .classes("text-xs font-mono text-slate-300") \
+                        .mark("session-assist-status")
+                    refs["cred_hint"] = ui.label(
+                        "No vault credentials for this session; "
+                        "the clipboard assist is unavailable.") \
+                        .classes("text-slate-400 text-xs") \
+                        .mark("session-assist-cred-hint")
+                    refs["cred_hint"].set_visibility(False)
+                    ui.space()
+                    refs["capture_btn"] = ui.button(
+                        "Start capture", icon="fiber_manual_record") \
+                        .props("no-caps dense color=primary") \
+                        .mark("session-capture-start")
+                    with ui.row().classes("items-center gap-1.5") \
+                            .mark("session-manual-controls"):
+                        refs["finish_btn"] = ui.button(
+                            "Finish session", icon="check") \
+                            .props("no-caps dense color=primary") \
+                            .mark("session-finish")
+                        refs["cancel_btn"] = ui.button(
+                            icon="cancel") \
+                            .props("no-caps dense color=negative") \
+                            .mark("session-manual-cancel")
+                        with refs["cancel_btn"]:
+                            ui.tooltip("Cancel run")
+
             with box:
-                with ui.card().classes("w-full bg-orange-50") \
-                        .mark("session-pause"):
-                    ui.label("Session").classes(
-                        "text-orange-900 text-h6") \
-                        .mark("session-manual-title")
-                    if run["pause_reason"]:
-                        ui.label(f"Reason: {run['pause_reason']}") \
-                            .mark("session-pause-reason")
-                    if run["pause_prompt"]:
-                        ui.label(f"Prompt: {run['pause_prompt']}") \
-                            .mark("session-pause-prompt")
-                    refs["deadline"] = ui.label("") \
-                        .mark("session-pause-deadline")
-                with ui.row().classes("w-full gap-4 items-start") \
+                with ui.column().classes("w-full gap-2") \
                         .mark("session-manual"):
-                    with ui.column().classes("flex-grow items-start gap-2"):
-                        refs["copilot_hint"] = ui.label(
-                            "Start capture to enable the Copilot view.") \
-                            .classes("text-slate-400") \
-                            .mark("session-copilot-hint")
-                        with ui.tabs().classes("w-full") as tabs:
-                            refs["copilot_tab"] = ui.tab("Copilot") \
-                                .mark("session-copilot-tab")
-                            refs["copilot_tab"].disable()
-                            ui.tab("noVNC").mark("session-novnc-tab")
-                        with ui.tab_panels(tabs, value="noVNC") \
-                                .classes("w-full") \
-                                .mark("session-manual-tabs"):
-                            with ui.tab_panel("Copilot") \
-                                    .mark("session-copilot-panel") \
-                                    as copilot_panel:
-                                # Filled by apply_manual_status when
-                                # capture starts (render_copilot_view).
-                                pass
-                            refs["copilot_panel"] = copilot_panel
-                            with ui.tab_panel("noVNC") \
-                                    .mark("session-novnc-tab-panel"):
-                                render_novnc(run)
-                    with ui.card().classes("w-72 shrink-0") \
-                            .mark("session-assist"):
-                        refs["assist_status"] = ui.label("") \
-                            .mark("session-assist-status")
-                        refs["cred_hint"] = ui.label(
-                            "No vault credentials for this session; "
-                            "the clipboard assist is unavailable.") \
-                            .classes("text-slate-400 text-sm") \
-                            .mark("session-assist-cred-hint")
-                        refs["cred_hint"].set_visibility(False)
-                        with ui.row().classes(
-                                "w-full items-center gap-2") \
-                                .mark("session-clipboard"):
-                            refs["clipboard_username"] = ui.button(
-                                "Username", icon="content_paste") \
-                                .props("no-caps dense") \
-                                .mark("session-clipboard-username")
-                            refs["clipboard_password"] = ui.button(
-                                "Password", icon="content_paste") \
-                                .props("no-caps dense") \
-                                .mark("session-clipboard-password")
-                            refs["clipboard_otp"] = ui.button(
-                                "TOTP", icon="content_paste") \
-                                .props("no-caps dense") \
-                                .mark("session-clipboard-otp")
-                        refs["capture_btn"] = ui.button(
-                            "Start capture", icon="fiber_manual_record") \
-                            .props("no-caps color=primary") \
-                            .mark("session-capture-start")
-                        with ui.row().classes(
-                                "w-full items-center gap-2") \
-                                .mark("session-manual-controls"):
-                            refs["finish_btn"] = ui.button(
-                                "Finish session", icon="check") \
-                                .props("no-caps color=primary") \
-                                .mark("session-finish")
-                            refs["cancel_btn"] = ui.button(
-                                "Cancel", icon="cancel") \
-                                .props("no-caps color=negative") \
-                                .mark("session-manual-cancel")
+                    refs["copilot_hint"] = ui.label(
+                        "Start capture to enable the Copilot view.") \
+                        .classes("text-xs text-slate-400") \
+                        .mark("session-copilot-hint")
+                    with ui.tab_panels(tabs, value="noVNC") \
+                            .classes("w-full") \
+                            .mark("session-manual-tabs"):
+                        with ui.tab_panel("noVNC") \
+                                .mark("session-novnc-tab-panel"):
+                            render_novnc(run)
+                        with ui.tab_panel("Copilot") \
+                                .mark("session-copilot-panel") \
+                                as copilot_panel:
+                            # Filled by apply_manual_status when
+                            # capture starts (render_copilot_view).
+                            pass
+                        refs["copilot_panel"] = copilot_panel
+
+                def build_manual_details() -> None:
+                    with ui.card().classes(f"w-full {pause_surface()}") \
+                            .mark("session-pause"):
+                        ui.label("Session").classes(
+                            f"{pause_text()} text-h6") \
+                            .mark("session-manual-title")
+                        if run["pause_reason"]:
+                            ui.label(f"Reason: {run['pause_reason']}") \
+                                .mark("session-pause-reason")
+                        if run["pause_prompt"]:
+                            ui.label(f"Prompt: {run['pause_prompt']}") \
+                                .mark("session-pause-prompt")
+                        refs["deadline"] = ui.label("") \
+                            .mark("session-pause-deadline")
+
+                render_details_footer(
+                    run, refs,
+                    _details_summary_text(
+                        run, deadline_text(run["pause_deadline_at"])),
+                    build_manual_details)
 
             async def on_clipboard(_e, field: str) -> None:
                 """One clipboard assist (the vault value lands on the
                 daemon display's X11 CLIPBOARD, the operator pastes
                 with Ctrl+V in noVNC)."""
                 notes = {
-                    "username": "Username copied to the clipboard",
-                    "password": "Password copied to the clipboard",
-                    "otp": "TOTP copied to the clipboard",
+                    "username": "Username copied — click the target field and press Ctrl+V",
+                    "password": "Password copied — click the target field and press Ctrl+V",
+                    "otp": "TOTP copied — click the target field and press Ctrl+V",
                 }
                 if await do_action("clipboard", notes[field],
                                    field=field):
@@ -988,106 +1458,99 @@ def register_session(db: Database) -> None:
             refs["manual_timer"] = ui.timer(
                 REFRESH_INTERVAL, refresh_manual_status)
 
-        def render_running_steps(refs) -> None:
-            """The running view's step strip (M3 decision 3, the
-            dashboard step-strip DB pattern): the run's PageStatus
-            screenshots as a compact row (full image on click),
-            rebuilt only when new rows land - the strip fills in live
-            as the run progresses (``refresh`` calls this every poll)."""
-            rows = db.list_page_status(run_id)
-            sig = tuple(r["id"] for r in rows)
-            if sig == refs.get("steps_sig"):
-                return
-            refs["steps_sig"] = sig
-            box = refs["steps_box"]
-            box.clear()
-            shots = []
-            for r in rows:
-                url = runfile_url(r["screenshot_path"])
-                if url:
-                    shots.append((r["step_number"], url))
-            with box:
-                if not shots:
-                    ui.label("No step screenshots yet.").classes(
-                        "text-slate-400").mark("session-no-steps")
-                    return
-                ui.label("Steps").classes("text-h6") \
-                    .mark("session-steps-label")
-                with ui.row().classes("flex-wrap items-end gap-2") \
-                        .mark("session-step-thumbs"):
-                    for step_no, url in shots:
-                        with ui.column().classes("items-center gap-1"):
-                            ui.image(url).classes(
-                                "h-20 cursor-pointer rounded") \
-                                .mark("session-step-thumb") \
-                                .on("click", lambda _e, u=url: open_shot(u))
-                            ui.label(
-                                str(step_no if step_no is not None
-                                    else "—")
-                            ).classes("text-xs text-slate-400")
-
         def render_running(box, run, refs) -> None:
-            """The running view (M3 decision 3, S1.3): read-only
-            observation - the step strip (the ``PageStatus`` DB
-            pattern) and the noVNC tab (decision 6), the step strip
-            active by default. The strip is updated on every poll."""
-            with box:
-                ui.label("Running").classes("text-h6") \
+            """The running view: direct noVNC + side-by-side Recipe
+            Reference (Steps with inline vertical screenshots | YAML
+            default with active step highlighted), plus Pause and Stop
+            controls in Row 2."""
+            with bar_row2_box:
+                ui.label("Running").classes(
+                    "text-sm font-medium text-sky-400") \
                     .mark("session-running")
-                with ui.tabs().classes("w-full") as tabs:
-                    ui.tab("Steps").mark("session-steps-tab")
-                    ui.tab("noVNC").mark("session-novnc-tab")
-                with ui.tab_panels(tabs, value="Steps").classes("w-full"):
-                    with ui.tab_panel("Steps") \
-                            .mark("session-steps-panel"):
-                        refs["steps_box"] = ui.column().classes("w-full")
-                        render_running_steps(refs)
-                    with ui.tab_panel("noVNC") \
-                            .mark("session-novnc-tab-panel"):
-                        render_novnc(run)
+                if orchestrator is not None and task is not None:
+                    tid = task["id"]
+
+                    def _on_pause(_e=None) -> None:
+                        if orchestrator.pause_run(tid):
+                            ui.notify(
+                                "Pause requested (at next step boundary)",
+                                type="info")
+                        else:
+                            ui.notify("Could not pause run", type="warning")
+                        refresh()
+
+                    async def _on_stop(_e=None) -> None:
+                        if await orchestrator.stop_run(tid):
+                            ui.notify("Stop requested", type="info")
+                        else:
+                            ui.notify("No live runner to stop", type="warning")
+                        refresh()
+
+                    ui.button("Pause", icon=ACTION_ICONS["pause"],
+                              on_click=_on_pause) \
+                        .props("no-caps dense outline") \
+                        .mark("session-running-pause")
+                    ui.button("Stop", icon=ACTION_ICONS["stop"],
+                              on_click=_on_stop) \
+                        .props("no-caps dense color=negative") \
+                        .mark("session-running-stop")
+            with box:
+                render_novnc(run, refs)
+
+                def build_running_details() -> None:
+                    ui.label(f"Started: {run['started_at'] or '—'}").classes(
+                        "text-xs text-slate-400 font-mono")
+                    if run["notes"]:
+                        ui.label(f"Notes: {run['notes']}").classes(
+                            "text-xs text-slate-400")
+
+                render_details_footer(
+                    run, refs, _details_summary_text(run),
+                    build_running_details)
 
         def render_ended(box, run, refs) -> None:
-            """The ended view (M3 decision 3, S1.3): the result summary
-            (result + timestamps + notes) and, when ``pause_context``
-            is set, the last pause context read-only (reason, prompt,
-            screenshot, elements). No noVNC - the display stack is
-            reaped with the run."""
-            with box:
-                with ui.card().classes("w-full").mark("session-result"):
+            """The ended view (M3 decision 3, S1.3): Row 2 result line +
+            Review/Repair CTAs, and when ``pause_context`` is set, the
+            last pause context read-only (reason, prompt, screenshot,
+            elements). No noVNC - the display stack is reaped with the
+            run."""
+            repair_url = repair_recipe_url(
+                run, db.get_task(run["task_id"]))
+            proposal_link = proposal_url(
+                run, db.get_task(run["task_id"]))
+            with bar_row2_box:
+                with ui.row().classes(
+                        "w-full items-center flex-wrap gap-3") \
+                        .mark("session-result"):
                     ui.label(f"Finished: {run['result']}") \
-                        .classes("text-h6").mark("session-ended")
-                    with ui.row().classes("items-center gap-4") \
-                            .mark("session-result-times"):
+                        .classes("text-sm font-semibold text-slate-100") \
+                        .mark("session-ended")
+                    with ui.row().classes(
+                            "items-center gap-3 text-xs text-slate-400 "
+                            "font-mono").mark("session-result-times"):
                         ui.label(f"Started: {run['started_at'] or '—'}") \
                             .mark("session-result-started")
                         ui.label(f"Ended: {run['ended_at'] or '—'}") \
                             .mark("session-result-ended")
-                # The Repair recipe link (M3 S2.3): the pause columns
-                # survive the resume, so a step_failed run that ended
-                # (cancelled / needs_attention / ...) still offers the
-                # candidate picker on its last failure.
-                repair_url = repair_recipe_url(
-                    run, db.get_task(run["task_id"]))
-                if repair_url:
-                    with ui.link("Repair recipe", repair_url) \
-                            .props("no-caps").classes("text-sky-400") \
-                            .mark("session-repair"):
-                        ui.icon("build").classes("text-lg")
-                # The Review generated recipe link (manual task mode 3f):
-                # a manual run whose capture trace held a download event
-                # trained the proposal at session end - review it in the
-                # recipe editor (the pause columns survive the finish).
-                proposal_link = proposal_url(
-                    run, db.get_task(run["task_id"]))
-                if proposal_link:
-                    with ui.link("Review generated recipe",
-                                 proposal_link) \
-                            .props("no-caps").classes("text-sky-400") \
-                            .mark("session-proposal"):
-                        ui.icon("auto_fix_high").classes("text-lg")
-                if run["notes"]:
-                    ui.label(f"Notes: {run['notes']}") \
-                        .classes("text-slate-400").mark("session-notes")
+                    ui.space()
+                    if proposal_link:
+                        with ui.link("Review generated recipe",
+                                     proposal_link) \
+                                .props("no-caps").classes(
+                                    "inline-flex items-center gap-1 text-sm "
+                                    "font-medium text-emerald-400 "
+                                    "hover:text-emerald-300") \
+                                .mark("session-proposal"):
+                            ui.icon("arrow_forward").classes("text-base")
+                    if repair_url:
+                        with ui.link("Repair recipe", repair_url) \
+                                .props("no-caps").classes(
+                                    "inline-flex items-center gap-1 text-sm "
+                                    "font-medium bg-sky-600 hover:bg-sky-500 "
+                                    "text-white px-3 py-1 rounded no-underline") \
+                                .mark("session-repair"):
+                            ui.icon("arrow_forward").classes("text-base")
+            with box:
                 summary = pause_context_summary(run)
                 if summary is not None:
                     with ui.card().classes(
@@ -1095,29 +1558,97 @@ def register_session(db: Database) -> None:
                             .mark("session-last-pause"):
                         ui.label("Last pause (read-only)").classes("text-h6") \
                             .mark("session-last-pause-title")
-                        if summary["reason"]:
-                            ui.label(f"Reason: {summary['reason']}") \
-                                .mark("session-last-pause-reason")
-                        if summary["prompt"]:
-                            ui.label(f"Prompt: {summary['prompt']}") \
-                                .mark("session-last-pause-prompt")
-                        if summary["shot_url"]:
-                            ui.image(summary["shot_url"]) \
-                                .classes("max-h-[24rem]") \
-                                .mark("session-last-pause-shot")
-                        if summary["elements"]:
-                            ui.label("Elements at pause time:") \
-                                .classes("text-slate-400 mt-2") \
-                                .mark("session-last-pause-elements-label")
-                            for line in summary["elements"]:
-                                ui.label(line).classes("text-sm text-slate-400") \
-                                    .mark("session-last-pause-element")
+                        with ui.row().classes(
+                                "w-full flex-col lg:flex-row items-start "
+                                "gap-4"):
+                            if summary["shot_url"]:
+                                ui.image(summary["shot_url"]) \
+                                    .classes("max-h-[24rem] flex-1 min-w-0") \
+                                    .mark("session-last-pause-shot")
+                            with ui.column().classes(
+                                    "w-full lg:w-80 shrink-0 gap-1"):
+                                if summary["reason"]:
+                                    ui.label(f"Reason: {summary['reason']}") \
+                                        .mark("session-last-pause-reason")
+                                if summary["prompt"]:
+                                    ui.label(f"Prompt: {summary['prompt']}") \
+                                        .mark("session-last-pause-prompt")
+                                if summary["elements"]:
+                                    seen: set[str] = set()
+                                    deduped: list[str] = []
+                                    for line in summary["elements"]:
+                                        parts = line.split(" · ", 1)
+                                        key = parts[1].lower() if len(parts) > 1 else line.lower()
+                                        if key not in seen:
+                                            seen.add(key)
+                                            deduped.append(line)
+                                    ui.label(
+                                        f"Elements at pause time ({len(deduped)} unique):"
+                                    ).classes("text-slate-400 mt-2") \
+                                        .mark("session-last-pause-elements-label")
+                                    for line in deduped[:20]:
+                                        ui.label(line).classes(
+                                            "text-sm text-slate-400") \
+                                            .mark("session-last-pause-element")
+                if run["notes"]:
+                    with ui.expansion(
+                        "Technical log", icon="terminal", value=False
+                    ).classes(
+                        "w-full border border-slate-800 rounded-lg bg-slate-900/60"
+                    ).mark("session-technical-log"):
+                        ui.label(f"Notes: {run['notes']}") \
+                            .classes("text-xs font-mono text-slate-400 whitespace-pre-wrap") \
+                            .mark("session-notes")
+
+        # ---- Sticky two-row top bar (v1 Option A) ------------------------
+        with ui.column().classes(
+                "sticky top-[52px] z-20 w-full bg-slate-950/95 backdrop-blur "
+                "border border-slate-800 rounded-lg px-3 py-2 gap-2") \
+                .mark("session-bar"):
+            with ui.row().classes("w-full items-center gap-3 flex-nowrap"):
+                if task is not None:
+                    with ui.link("←", f"/tasks/{task['id']}") \
+                            .classes("text-slate-300 hover:text-emerald-400 "
+                                     "no-underline font-bold text-base px-1") \
+                            .mark("session-task-link session-bar-back"):
+                        ui.tooltip(
+                            f"Task {task['id']}: {task['service']} / "
+                            f"{task['user'] or '—'}")
+                ui.label(title_text).classes(
+                    "text-base font-semibold text-slate-100") \
+                    .mark("session-title")
+                state_badge = ui.badge(
+                    state, color=STATE_COLORS.get(state, "grey")) \
+                    .mark("session-state session-bar-status")
+                bar_deadline = ui.label("").classes(
+                    "text-xs font-mono text-amber-300") \
+                    .mark("session-bar-deadline")
+                bar_deadline.set_visibility(False)
+                ui.space()
+                bar_tabs_box = ui.row().classes("items-center") \
+                    .mark("session-bar-tabs")
+                with ui.button(icon="more_horiz") \
+                        .props("flat dense round") \
+                        .classes("text-slate-300").mark("session-bar-menu"):
+                    with ui.menu():
+                        if task is not None:
+                            ui.menu_item(
+                                "Task detail",
+                                on_click=lambda: ui.navigate.to(
+                                    f"/tasks/{task['id']}"),
+                            ).mark("session-bar-menu-task")
+                        menu_cancel = ui.menu_item(
+                            "Cancel run",
+                            on_click=open_cancel_dialog,
+                        ).mark("session-bar-menu-cancel")
+                menu_cancel.set_visibility(state == "waiting")
+            bar_row2_box = ui.row().classes(
+                "w-full items-center flex-wrap gap-2 pt-2 "
+                "border-t border-slate-800/80").mark("session-bar-actions")
 
         # ---- State machine (M3 decision 3, the ~2 s poll) ---------------
-        state = run_state(run, control_sock_alive(run))
-        state_badge = ui.badge(
-            state, color=STATE_COLORS.get(state, "grey")).mark("session-state")
-        content_box = ui.column().classes("w-full").mark("session-content")
+        content_box = ui.column().classes("w-full gap-3") \
+            .mark("session-content")
         state_sig = {"sig": state}
 
         def render_waiting_dispatch(box, run, refs) -> None:
@@ -1136,8 +1667,15 @@ def register_session(db: Database) -> None:
             "ended": render_ended,
         }
         _render_state(content_box, run, state, refs, renderers)
-        if state == "waiting" and refs.get("deadline") is not None:
-            refs["deadline"].set_text(deadline_text(run["pause_deadline_at"]))
+        if state == "waiting":
+            dl = deadline_text(run["pause_deadline_at"])
+            bar_deadline.set_text(dl)
+            bar_deadline.set_visibility(bool(dl))
+            if refs.get("deadline") is not None:
+                refs["deadline"].set_text(dl)
+            if refs.get("details_summary") is not None:
+                refs["details_summary"].set_text(
+                    _details_summary_text(run, dl))
             if run["pause_reason"] == "manual":
                 # The manual session starts CDP-free (no Copilot yet):
                 # the first status poll fills the assist line and

@@ -76,6 +76,7 @@ from . import setup_check
 from .auth import is_onboarding_active, require_auth
 from .layout import build_layout
 from .tasks import DEFAULT_CRON, _valid_cron
+from .theme import ACTION_ICONS
 
 # O3 (First run step): the runner creates the Run row itself, after the
 # display claim, so the session-page link waits for the row with a
@@ -147,7 +148,7 @@ def register_onboarding(db: Database, orchestrator: Orchestrator,
                     "environment): task runs will fail at the vault "
                     "preflight until you set one. You can continue and "
                     "fix it later in Settings."
-                ).classes("text-orange-8 text-sm").mark("onb-vault-warning")
+                ).classes("text-amber-200 text-sm").mark("onb-vault-warning")
 
                 def refresh_warning() -> None:
                     vault_warning.visible = \
@@ -261,7 +262,7 @@ def register_onboarding(db: Database, orchestrator: Orchestrator,
                         f"{task['service']} {task['user'] or ''}".strip())
                     state = check["state"]
                     if state == "ok":
-                        return "vault item OK", "text-green-400"
+                        return "vault item OK", "text-emerald-400"
                     if state == "missing":
                         return (f"no vault item: create one named exactly "
                                 f"'{item_name}'", "text-amber-300")
@@ -273,7 +274,7 @@ def register_onboarding(db: Database, orchestrator: Orchestrator,
                         return ("vault locked: unlock it in Vaultwarden",
                                 "text-amber-300")
                     return ("vault unreachable: fix the URL in the Vault "
-                            "step", "text-red-400")
+                            "step", "text-rose-400")
 
                 def render_tasks() -> None:
                     tasks_box.clear()
@@ -713,7 +714,7 @@ def register_onboarding(db: Database, orchestrator: Orchestrator,
                         with ui.row().classes("items-center gap-3") \
                                 as run_row:
                             run_btn = ui.button("Run now",
-                                                icon="play_arrow") \
+                                                icon=ACTION_ICONS["run"]) \
                                 .mark("onb-run-now")
                             if not enabled:
                                 run_btn.disable()

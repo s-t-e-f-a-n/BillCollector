@@ -277,13 +277,13 @@ def register_settings(db: Database) -> None:
                                         sync_status.set_text(
                                             f"Vault synced {stamp}") \
                                             .classes(
-                                                "text-xs text-green-400")
+                                                "text-xs text-emerald-400")
                                     else:
                                         sync_status.set_text(
                                             "Vault sync failed: "
                                             f"{outcome.get('error')}") \
                                             .classes(
-                                                "text-xs text-red-400")
+                                                "text-xs text-rose-400")
                             except Exception:
                                 pass
 

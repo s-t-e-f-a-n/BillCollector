@@ -184,6 +184,24 @@ class PersistenceTests(SchedulerTestBase):
 
         asyncio.run(cycle())
 
+    def test_omitted_and_deleted_tasks_are_unscheduled(self):
+        tid = self.db.create_task("svc-omit", "u1", enabled=True, cron="0 4 * * *")
+        self.sched.resync()
+        self.assertIsNotNone(self.sched.scheduler.get_job(job_id_for(tid)))
+
+        self.db.update_task(tid, omitted=1)
+        self.sched.sync_task(tid)
+        self.assertIsNone(self.sched.scheduler.get_job(job_id_for(tid)))
+
+        self.db.update_task(tid, omitted=0)
+        self.sched.sync_task(tid)
+        self.assertIsNotNone(self.sched.scheduler.get_job(job_id_for(tid)))
+
+        ok, err = self.db.delete_task(tid)
+        self.assertTrue(ok, err)
+        self.sched.sync_task(tid)
+        self.assertIsNone(self.sched.scheduler.get_job(job_id_for(tid)))
+
 
 if __name__ == "__main__":
     unittest.main()

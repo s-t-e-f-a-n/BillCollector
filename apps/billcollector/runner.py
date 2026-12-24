@@ -1359,6 +1359,7 @@ def _run_manual_session(task, db, run_id, display_number, debug, api_url):
     # at launch (phase B may attach mid-session), never connected during
     # the phase A hold.
     cdp_port = display.cdp_port_for(display_number, display_start)
+    screen_w, screen_h = display.xvfb_default_size()
     binary = _manual_browser_binary()
     # The shared persistent per-task profile: a manual login persists for
     # later auto runs (and vice versa). Stale singletons from a dead
@@ -1374,6 +1375,13 @@ def _run_manual_session(task, db, run_id, display_number, debug, api_url):
         # Chrome that honors it targets the same staging dir.
         f"--download-path={staging_dir}",
         f"--remote-debugging-port={cdp_port}",
+        # Fill the run's Xvfb screen exactly (no X desktop margin around
+        # or below the window): the noVNC view then shows the browser
+        # edge-to-edge instead of the black desktop behind it.
+        f"--window-size={screen_w},{screen_h}",
+        "--window-position=0,0",
+        "--disable-features=Translate",
+        "--disable-save-password-bubble",
         "--no-first-run",
         "--no-default-browser-check",
         # de-DE / Europe/Berlin like the auto launch: the (German) service
@@ -1532,6 +1540,7 @@ def _launch_browser(ctx, p):
     _ensure_pdf_preference(profile_dir)
     _clear_stale_history(profile_dir)
     _clear_stale_singleton(profile_dir)
+    screen_w, screen_h = display.xvfb_default_size()
     ctx.context = p.chromium.launch_persistent_context(
         user_data_dir=str(profile_dir),
         headless=False,
@@ -1539,6 +1548,12 @@ def _launch_browser(ctx, p):
         channel=config.browser_channel(),
         locale="de-DE",
         timezone_id="Europe/Berlin",
+        # Without this, Playwright imposes its default 1280x720 viewport and
+        # resizes the OS window to fit it (~1288x851), leaving a black
+        # desktop band below the browser in the noVNC view. no_viewport lets
+        # the --window-size window define the viewport, matching the manual
+        # session's full-screen window.
+        no_viewport=True,
         # --lang keeps the HTTP Accept-Language header consistent with the
         # de-DE context locale (Playwright sets the locale via CDP only).
         # --disable-blink-features=AutomationControlled flips
@@ -1552,6 +1567,13 @@ def _launch_browser(ctx, p):
         args=[
             "--lang=de-DE",
             "--disable-blink-features=AutomationControlled",
+            # Fill the run's Xvfb screen exactly (no X desktop margin):
+            # the noVNC view of the auto run shows the browser
+            # edge-to-edge, like the manual session.
+            f"--window-size={screen_w},{screen_h}",
+            "--window-position=0,0",
+        "--disable-features=Translate",
+        "--disable-save-password-bubble",
             *config.chromium_args(),
         ],
     )
@@ -2100,6 +2122,26 @@ def _reload_step(ctx, service_name, step_number):
     return None
 
 
+def _reload_service_steps(ctx, service_name):
+    """Re-read the recipe file and return the freshly parsed sorted steps
+    list for ``service_name``, or ``None`` on failure."""
+    task = getattr(ctx, "task", None)
+    if not task:
+        return None
+    path = config.resolve_recipe_path(task["recipe_file"], task["service"])
+    ok, error, _text, recipe = load_recipe(path)
+    if not ok:
+        logger.warning(
+            "Recipe reload for service %s failed (%s); "
+            "keeping in-memory steps",
+            service_name, error)
+        return None
+    for service in recipe.get("services") or []:
+        if service.get("serviceName") == service_name:
+            return sorted(service.get("steps", []), key=lambda x: x.get("step", 0))
+    return None
+
+
 def _execute_step_with_pause(ctx, step, service_name):
     """Execute one top-level step under the C5 pause loop.
 
@@ -2130,6 +2172,7 @@ def _execute_step_with_pause(ctx, step, service_name):
             outcome = pause_loop(ctx, "step_failed", prompt, step_action_json, error,
                                   step.get("step", 0), locator_probe=locator_probe)
             if outcome == "resume":
+                ctx._pause_reloaded = True
                 fresh = _reload_step(ctx, service_name, step.get("step", 0))
                 if fresh is not None:
                     step = fresh
@@ -2246,6 +2289,7 @@ def _handle_download_with_pause(ctx, step, service_name):
                                   transform_step_to_json(step), error,
                                   step.get("step", 0))
             if outcome == "resume":
+                ctx._pause_reloaded = True
                 fresh = _reload_step(ctx, service_name, step.get("step", 0))
                 if fresh is not None:
                     step = fresh
@@ -2315,7 +2359,11 @@ def _run_recipe(ctx, recipe):
             for service in services:
                 service_name = service.get("serviceName")
                 logger.info(f"Processing Service: {service_name} for {ctx.bcs.usr}.")
-                for step in sorted(service.get("steps", []), key=lambda x: x.get("step", 0)):
+                steps = sorted(service.get("steps", []), key=lambda x: x.get("step", 0))
+                idx = 0
+                while idx < len(steps):
+                    step = steps[idx]
+                    step_no = step.get("step", 0)
                     if MANUAL_PAUSE_REQUESTED:
                         # Manual pause request (SIGUSR1, the UI Pause
                         # button): pause at this step boundary, where the
@@ -2324,24 +2372,46 @@ def _run_recipe(ctx, recipe):
                         # the run with its terminal outcome.
                         MANUAL_PAUSE_REQUESTED = False
                         outcome = pause_loop(
-                            ctx, "manual",
+                            ctx, "user_paused",
                             "Paused manually. Resume to continue at the "
-                            "next step.", None, None)
+                            "next step.", None, None, step.get("step"))
                         if outcome != "resume":
                             raise PauseOutcomeAbort(outcome)
+                        fresh_steps = _reload_service_steps(ctx, service_name)
+                        if fresh_steps is not None:
+                            steps[idx:] = [
+                                s for s in fresh_steps
+                                if s.get("step", 0) >= step_no
+                            ]
+                            if idx >= len(steps):
+                                break
+                            step = steps[idx]
+                            step_no = step.get("step", 0)
                     if is_login(step):
                         _execute_login(ctx, step)
+                        idx += 1
                         continue
                     wait_method = _wait_user_method(step)
                     if wait_method is not None:
                         # C5.5: a wait_user step pauses before execution and
                         # completes on resume (consumed, not re-executed).
                         _execute_wait_user_step(ctx, step, wait_method)
+                        idx += 1
                         continue
+                    ctx._pause_reloaded = False
                     step_state = _execute_step_with_pause(ctx, step, service_name)
                     # Check if the step expects a download
                     if check_parameter_in_json(step_state.locator_action, {"action": "expect_download"}):
                         _handle_download_with_pause(ctx, step, service_name)
+                    if getattr(ctx, "_pause_reloaded", False):
+                        ctx._pause_reloaded = False
+                        fresh_steps = _reload_service_steps(ctx, service_name)
+                        if fresh_steps is not None:
+                            steps[idx + 1:] = [
+                                s for s in fresh_steps
+                                if s.get("step", 0) > step_no
+                            ]
+                    idx += 1
         except PauseOutcomeAbort as e:
             aborted = True
             pause_outcome = e.outcome
@@ -2366,7 +2436,8 @@ def _run_recipe(ctx, recipe):
     return files_downloaded, aborted, pause_outcome
 
 
-def run_task(task_id: int, debug: bool = False, *, date_from=None) -> int:
+def run_task(task_id: int, debug: bool = False, *, date_from=None,
+             manual: bool = False) -> int:
     """Serialize all runner entries, including direct CLI invocations.
 
     A process-held lock survives neither crash nor SIGKILL, and must never be
@@ -2382,12 +2453,16 @@ def run_task(task_id: int, debug: bool = False, *, date_from=None) -> int:
         except BlockingIOError:
             print("runner: task already has an active runner", file=sys.stderr)
             return 1
-        if date_from is None:
-            return _run_task(task_id, debug)
-        return _run_task(task_id, debug, date_from=date_from)
+        run_kwargs = {}
+        if date_from is not None:
+            run_kwargs["date_from"] = date_from
+        if manual:
+            run_kwargs["manual"] = True
+        return _run_task(task_id, debug, **run_kwargs)
 
 
-def _run_task(task_id: int, debug: bool = False, *, date_from=None) -> int:
+def _run_task(task_id: int, debug: bool = False, *, date_from=None,
+              manual: bool = False) -> int:
     """Execute one task run (sync Playwright step loop).
 
     Returns the process exit code: 0 on success, 1 on a run failure
@@ -2420,8 +2495,9 @@ def _run_task(task_id: int, debug: bool = False, *, date_from=None) -> int:
         # Manual task mode skips recipe resolution entirely: no recipe is
         # required (the operator drives the browser), so the recipe gate is
         # auto-only.
+        is_manual = manual or task["mode"] == "manual"
         recipe = None
-        if task["mode"] != "manual":
+        if not is_manual:
             recipe_file = config.resolve_recipe_path(
                 task["recipe_file"], task["service"])
             ok, error, _text, recipe = load_recipe(recipe_file)
@@ -2439,7 +2515,7 @@ def _run_task(task_id: int, debug: bool = False, *, date_from=None) -> int:
         except ValueError as e:
             print(f"runner: invalid variable contract: {e}", file=sys.stderr)
             return 1
-        if task["mode"] != "manual":
+        if not is_manual:
             try:
                 validate_variable_recipe(recipe, dates)
             except ValueError as e:
@@ -2498,7 +2574,7 @@ def _run_task(task_id: int, debug: bool = False, *, date_from=None) -> int:
                 # host, the loopback TCP listener on WSL2/WSLg where the X
                 # socket dir is not writable (display.x_display_ref_for).
                 os.environ["DISPLAY"] = display.x_display_ref_for(display_number)
-                if task["mode"] == "manual":
+                if is_manual:
                     # Manual task mode: the user drives a plain browser on
                     # the display stack (session hold); the recipe path
                     # above never runs and no recipe is required.

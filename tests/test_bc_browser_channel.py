@@ -53,3 +53,19 @@ def test_launch_disables_automation_controlled(monkeypatch, tmp_path):
     monkeypatch.delenv("BC_CHROMIUM_ARGS", raising=False)
     kwargs = _launch_kwargs(monkeypatch, tmp_path)
     assert "--disable-blink-features=AutomationControlled" in kwargs["args"]
+
+
+def test_launch_fills_the_run_display(monkeypatch, tmp_path):
+    # The headful browser fills the run's Xvfb screen exactly (no X
+    # desktop margin): the noVNC view of the auto run shows the browser
+    # edge-to-edge, like the manual session.
+    from billcollector import display
+    monkeypatch.delenv("BC_CHROMIUM_ARGS", raising=False)
+    kwargs = _launch_kwargs(monkeypatch, tmp_path)
+    w, h = display.xvfb_default_size()
+    assert f"--window-size={w},{h}" in kwargs["args"]
+    assert "--window-position=0,0" in kwargs["args"]
+    # Playwright's default 1280x720 viewport would resize the OS window to
+    # ~1288x851, leaving a black desktop band in the noVNC view; no_viewport
+    # keeps the --window-size window and matches the manual session.
+    assert kwargs["no_viewport"] is True

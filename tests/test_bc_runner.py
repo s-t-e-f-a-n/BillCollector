@@ -1293,5 +1293,144 @@ class WaitUserTests(unittest.TestCase):
         record.assert_not_called()
 
 
+class TestUserPause(unittest.TestCase):
+    def test_sigusr1_pauses_at_step_boundary_with_user_paused_and_resumes(self):
+        import types
+        from billcollector import pause as bc_pause
+
+        class _FakePage:
+            url = "https://portal.example/home"
+            def title(self):
+                return "Portal"
+            def inner_text(self, _sel):
+                return "body"
+            def evaluate(self, _script):
+                return []
+            def screenshot(self, path=None):
+                return b"PNG"
+            def close(self):
+                pass
+
+        class _FakeContext:
+            def close(self):
+                pass
+
+        class _FakePlaywrightCM:
+            def __enter__(self):
+                return object()
+            def __exit__(self, *_a):
+                return False
+
+        ctx = types.SimpleNamespace(
+            bcs=types.SimpleNamespace(usr="alice"),
+            page=_FakePage(),
+            context=_FakeContext(),
+            files_downloaded=[],
+        )
+        recipe = {
+            "services": [{
+                "serviceName": "svc",
+                "steps": [
+                    {"step": 1, "description": "Step 1", "methods": []},
+                    {"step": 2, "description": "Step 2", "methods": []},
+                ],
+            }]
+        }
+        executed = []
+        captured = {}
+
+        def fake_exec(_ctx, step, _svc):
+            executed.append(step["step"])
+            if step["step"] == 1:
+                runner.MANUAL_PAUSE_REQUESTED = True
+            return types.SimpleNamespace(locator_action="{}")
+
+        def fake_pause_loop(p_ctx, reason, prompt, step_action_json, error, step_number=None, **_kw):
+            captured["reason"] = reason
+            captured["step_action_json"] = step_action_json
+            captured["error"] = error
+            captured["step_number"] = step_number
+            captured["context"] = bc_pause.build_pause_context(
+                p_ctx, reason, prompt, step_action_json, error,
+                "2026-12-23T22:00:00", step_number=step_number,
+            )
+            return "resume"
+
+        runner.MANUAL_PAUSE_REQUESTED = False
+        try:
+            with mock.patch.object(runner, "sync_playwright", return_value=_FakePlaywrightCM()), \
+                    mock.patch.object(runner, "_launch_browser"), \
+                    mock.patch.object(runner, "_execute_step_with_pause", side_effect=fake_exec), \
+                    mock.patch.object(runner, "pause_loop", side_effect=fake_pause_loop):
+                _files, aborted, outcome = runner._run_recipe(ctx, recipe)
+        finally:
+            runner.MANUAL_PAUSE_REQUESTED = False
+
+        self.assertFalse(aborted)
+        self.assertIsNone(outcome)
+        self.assertEqual(executed, [1, 2])
+        self.assertEqual(captured["reason"], "user_paused")
+        self.assertIsNone(captured["step_action_json"])
+        self.assertIsNone(captured["error"])
+        self.assertEqual(captured["step_number"], 2)
+        self.assertEqual(captured["context"]["step_number"], 2)
+        self.assertEqual(captured["context"]["reason"], "user_paused")
+
+    def test_resume_reloads_subsequent_steps_from_disk(self):
+        import types
+
+        class _FakePage:
+            def close(self):
+                pass
+
+        class _FakeContext:
+            def close(self):
+                pass
+
+        class _FakePlaywrightCM:
+            def __enter__(self):
+                return object()
+            def __exit__(self, *_a):
+                return False
+
+        ctx = types.SimpleNamespace(
+            bcs=types.SimpleNamespace(usr="alice"),
+            task={"recipe_file": "recipe-pw__svc.yaml", "service": "svc"},
+            page=_FakePage(),
+            context=_FakeContext(),
+            files_downloaded=[],
+        )
+        recipe = {
+            "services": [{
+                "serviceName": "svc",
+                "steps": [
+                    {"step": 1, "description": "Old 1", "methods": []},
+                    {"step": 2, "description": "Old 2", "methods": []},
+                ],
+            }]
+        }
+        seen_descriptions = []
+
+        def fake_exec(e_ctx, step, _svc):
+            seen_descriptions.append(step["description"])
+            if step["step"] == 1:
+                e_ctx._pause_reloaded = True
+            return types.SimpleNamespace(locator_action="{}")
+
+        fresh_steps = [
+            {"step": 1, "description": "New 1", "methods": []},
+            {"step": 2, "description": "New 2", "methods": []},
+        ]
+        with mock.patch.object(runner, "sync_playwright", return_value=_FakePlaywrightCM()), \
+                mock.patch.object(runner, "_launch_browser"), \
+                mock.patch.object(runner, "_execute_step_with_pause", side_effect=fake_exec), \
+                mock.patch.object(runner, "_reload_service_steps", return_value=fresh_steps):
+            _files, aborted, outcome = runner._run_recipe(ctx, recipe)
+
+        self.assertFalse(aborted)
+        self.assertIsNone(outcome)
+        self.assertEqual(seen_descriptions, ["Old 1", "New 2"])
+
+
 if __name__ == "__main__":
     unittest.main()

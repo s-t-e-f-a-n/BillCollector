@@ -64,6 +64,56 @@ _HEAD_HTML = f"""
   ::-webkit-scrollbar-thumb:hover {{
     background: #334155;
   }}
+  /* Rose "recording" pulse on an active-but-disabled button (the
+     manual-capture "Capturing" state). Three parts:
+     1. Quasar forces ``[disabled]{{opacity:.6!important}}`` and
+        ``.disabled{{opacity:.75!important}}``, which (a) defeats any
+        opacity animation and (b) dims the whole element INCLUDING its
+        box-shadow, so a ring on the disabled button is nearly
+        invisible. An !important rule restores full opacity for this
+        state (it is an active state, not an unavailable one).
+     2. An expanding box-shadow ring plus a soft constant glow.
+     3. A blinking record dot (icon opacity - a child, so the parent
+        rule above does not affect it).
+     NiceGUI loads Quasar's ``!important`` rules into the CSS layer
+     ``quasar_importants``, declared LAST; for ``!important`` the
+     cascade reverses layer order, so an unlayered rule (any
+     specificity) loses to it. The rule must live in the earlier
+     ``overrides`` layer (declared in nicegui's index.html). */
+  @keyframes bc-pulse-rose {{
+    0%   {{ box-shadow: 0 0 0 0 rgba(244, 63, 94, 0.95),
+                        0 0 10px 1px rgba(244, 63, 94, 0.55); }}
+    70%  {{ box-shadow: 0 0 0 14px rgba(244, 63, 94, 0),
+                        0 0 10px 1px rgba(244, 63, 94, 0.55); }}
+    100% {{ box-shadow: 0 0 0 0 rgba(244, 63, 94, 0),
+                        0 0 10px 1px rgba(244, 63, 94, 0.55); }}
+  }}
+  @keyframes bc-blink-dot {{
+    0%, 100% {{ opacity: 1; }}
+    50%      {{ opacity: 0.25; }}
+  }}
+  @layer overrides {{
+    .q-btn.bc-pulse-rose, .q-btn.bc-pulse-rose.disabled,
+    .q-btn.bc-pulse-rose[disabled] {{
+      opacity: 1 !important;
+      animation: bc-pulse-rose 1.4s ease-out infinite;
+    }}
+    .bc-pulse-rose .q-icon {{
+      animation: bc-blink-dot 1.4s ease-in-out infinite;
+    }}
+  }}
+  @media (prefers-reduced-motion: reduce) {{
+    @layer overrides {{
+      .q-btn.bc-pulse-rose, .q-btn.bc-pulse-rose.disabled,
+      .q-btn.bc-pulse-rose[disabled] {{
+        animation: none;
+        box-shadow: 0 0 0 3px rgba(244, 63, 94, 0.6);
+      }}
+      .bc-pulse-rose .q-icon {{
+        animation: none;
+      }}
+    }}
+  }}
 </style>
 """
 
@@ -102,6 +152,48 @@ def pill(hue: str, label: str = "") -> str:
 def card() -> str:
     """Tailwind classes for a surface card (1px border, no shadow)."""
     return "bg-slate-900 border border-slate-800 rounded-lg p-4"
+
+
+def pause_surface() -> str:
+    """Tailwind classes for a pause/waiting alert card on the dark
+    background (WCAG AA: the standing ``bg-orange-50`` pale card with
+    dark text was unreadable). An amber-tinted dark surface with a 1px
+    amber border."""
+    return "bg-amber-950/40 border border-amber-700/40"
+
+
+def pause_text() -> str:
+    """Heading text class for a :func:`pause_surface` card (text-vs-
+    surface contrast >= 4.5:1)."""
+    return "text-amber-200"
+
+
+def danger_surface() -> str:
+    """Tailwind classes for a danger/error alert card on the dark
+    background (the rose variant of :func:`pause_surface`)."""
+    return "bg-rose-950/40 border border-rose-700/40"
+
+
+def danger_text() -> str:
+    """Heading text class for a :func:`danger_surface` card (text-vs-
+    surface contrast >= 4.5:1)."""
+    return "text-rose-200"
+
+
+# Canonical Material icon names for the run/task actions shared by the
+# dashboard, the task detail page, the Quick-Detail drawer, and the
+# session page - one definition so the icon choice never drifts
+# between surfaces.
+ACTION_ICONS = {
+    "run": "play_arrow",
+    "pause": "pause",
+    "stop": "stop",
+    "resume": "play_arrow",
+    "edit": "edit",
+    "delete": "delete_outline",
+    "reset": "restart_alt",
+    "view_run": "open_in_browser",
+}
 
 
 def kpi_card(title: str, value: str, sub: str = "",

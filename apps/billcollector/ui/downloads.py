@@ -105,11 +105,16 @@ def build_download_rows(db: Database, task_id: int | None = None) -> list[dict]:
     rows = []
     for d in reversed(db.list_downloads(task_id=task_id)):
         task = db.get_task(d["task_id"]) if d["task_id"] is not None else None
+        if task is not None:
+            task_label = f"{task['service']} / {task['user'] or '—'}"
+        elif d["task_id"] is not None:
+            task_label = "(deleted)"
+        else:
+            task_label = "—"
         rows.append({
             "id": d["id"],
             "task_id": d["task_id"],
-            "task": (f"{task['service']} / {task['user'] or '—'}"
-                     if task is not None else "—"),
+            "task": task_label,
             "run": d["run_id"] if d["run_id"] is not None else "—",
             "filename": _truncate(d["filename"]),
             "size": _size(d["size"]),

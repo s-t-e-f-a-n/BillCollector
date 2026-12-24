@@ -428,7 +428,7 @@ async def test_settings_vault_card_sync_button(user, testdb, monkeypatch):
     await _wait(lambda: status.text.startswith("Vault sync failed"),
                 "the sync outcome did not land on the status label")
     assert "sync failed (status 400)" in status.text
-    assert "text-red-400" in " ".join(status.classes)
+    assert "text-rose-400" in " ".join(status.classes)
     assert btn.enabled is True
 
     # The handler passes the page's own connection (same file as the

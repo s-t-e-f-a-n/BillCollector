@@ -148,7 +148,7 @@ class TaskScheduler:
             self._add_job_for(task)
 
     def _add_job_for(self, task) -> None:
-        if not task["enabled"] or not task["cron"]:
+        if not task["enabled"] or task["omitted"] or not task["cron"]:
             return
         try:
             trigger = cron_trigger(task["cron"], timezone=self._timezone)

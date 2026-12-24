@@ -386,7 +386,7 @@ class Orchestrator:
         except ProcessLookupError:
             pass
 
-    async def start_run(self, task_id: int, *, date_from=None):
+    async def start_run(self, task_id: int, *, date_from=None, manual: bool = False):
         """Claim and start one run; the monitoring runs as its own task.
 
         Returns True when the run was started - the monitoring task (in
@@ -419,8 +419,12 @@ class Orchestrator:
             self._db.release_task_run(task_id)
             raise
         try:
-            proc = (await self._spawn(task_id) if date_from is None
-                    else await self._spawn(task_id, date_from=date_from))
+            spawn_kwargs = {}
+            if date_from is not None:
+                spawn_kwargs["date_from"] = date_from
+            if manual:
+                spawn_kwargs["manual"] = True
+            proc = await self._spawn(task_id, **spawn_kwargs)
         except asyncio.CancelledError:
             # Cancelled between the claim and the spawn: release slot +
             # claim (the runner never started).
@@ -443,7 +447,7 @@ class Orchestrator:
         self._monitors[task_id] = asyncio.create_task(self._monitor(task_id, proc))
         return True
 
-    async def _spawn(self, task_id: int, *, date_from=None):
+    async def _spawn(self, task_id: int, *, date_from=None, manual: bool = False):
         """Spawn the runner subprocess in its own session (stderr merged
         into stdout, piped).
 
@@ -460,7 +464,9 @@ class Orchestrator:
         extra = []
         if date_from is not None:
             options["stdin"] = asyncio.subprocess.PIPE
-            extra = ["--date-from-stdin"]
+            extra.append("--date-from-stdin")
+        if manual:
+            extra.append("--manual")
         proc = await asyncio.create_subprocess_exec(
             *self._runner_cmd, "run", str(task_id), *extra,
             cwd=str(config.APP_DIR),

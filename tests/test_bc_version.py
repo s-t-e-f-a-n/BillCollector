@@ -87,3 +87,27 @@ class TestReleaseShape:
     )
     def test_not_release(self, version):
         assert not RELEASE_RE.match(version)
+
+
+class TestSemverComparison:
+    def test_parse_semver(self):
+        from billcollector.version import parse_semver
+
+        assert parse_semver("v0.9") == (0, 9, 0)
+        assert parse_semver("v0.9.1") == (0, 9, 1)
+        assert parse_semver("0.10.2") == (0, 10, 2)
+        assert parse_semver("v0.9-6-g7d1f848") == (0, 9, 0)
+        assert parse_semver("dev") is None
+        assert parse_semver("g7d1f848") is None
+        assert parse_semver("") is None
+
+    def test_version_satisfies(self):
+        from billcollector.version import version_satisfies
+
+        assert version_satisfies("v0.9", "0.9.0") is True
+        assert version_satisfies("v0.9-6-g7d1f848", "0.9.0") is True
+        assert version_satisfies("v0.10", "0.9.1") is True
+        assert version_satisfies("v0.8", "0.9.0") is False
+        assert version_satisfies("dev", "0.9.0") is False
+        assert version_satisfies("dev", "") is True
+        assert version_satisfies("v0.8", "") is True

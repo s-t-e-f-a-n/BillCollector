@@ -45,6 +45,10 @@ _DESCRIPTIVE_RE = re.compile(r"^(.+)-(\d+)-g([0-9a-f]{1,40})$")
 #: hash, e.g. a hand-set env var).
 _HASH_RE = re.compile(r"^g?([0-9a-f]{7,40})$")
 
+#: Semver prefix for release tags (``v0.9``, ``0.9.1``) and git-describe
+#: strings (``v0.9-6-g7d1f848``).
+_SEMVER_RE = re.compile(r"^[vV]?(\d+)\.(\d+)(?:\.(\d+))?(?:[-+].*)?$")
+
 ENV_VAR = "BILLCOLLECTOR_VERSION"
 FALLBACK = "dev"
 
@@ -98,3 +102,34 @@ def version_note(version: str) -> str:
     if version == FALLBACK:
         return "Development build without git version info"
     return "Not a release build"
+
+
+def parse_semver(version: str) -> tuple[int, int, int] | None:
+    """Parse a release tag or git-describe string into ``(major, minor, patch)``.
+
+    Strips a leading ``v``/``V`` and ignores git-describe / pre-release /
+    build suffixes (e.g. ``v0.9-6-g7d1f848`` -> ``(0, 9, 0)``). Returns
+    ``None`` for unparseable strings such as ``"dev"`` or bare commit hashes.
+    """
+    text = (version or "").strip()
+    match = _SEMVER_RE.match(text)
+    if not match:
+        return None
+    major, minor, patch = match.group(1), match.group(2), match.group(3)
+    return (int(major), int(minor), int(patch) if patch is not None else 0)
+
+
+def version_satisfies(current: str, minimum: str) -> bool:
+    """Return ``True`` when ``current`` is at least ``minimum``.
+
+    Fails open to ``True`` only when ``minimum`` is empty; fails closed to
+    ``False`` when ``minimum`` is set and either version string cannot be
+    parsed.
+    """
+    if not (minimum or "").strip():
+        return True
+    cur = parse_semver(current)
+    req = parse_semver(minimum)
+    if cur is None or req is None:
+        return False
+    return cur >= req

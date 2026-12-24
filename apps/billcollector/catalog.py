@@ -43,7 +43,7 @@ from pathlib import Path
 
 import requests
 
-from . import config, gitcommit, recipes
+from . import config, gitcommit, recipes, version
 
 logger = logging.getLogger(__name__)
 
@@ -217,6 +217,45 @@ def fetch_index(url, timeout=INDEX_TIMEOUT):
     return entries, error
 
 
+def index_min_contributing_version(url) -> str | None:
+    """Return the optional top-level ``min_contributing_version`` from the
+    cached catalog index for ``url``, or ``None`` when absent."""
+    if not url:
+        return None
+    payload, _fetched_at = _read_cache(url)
+    if not isinstance(payload, dict):
+        return None
+    val = str(payload.get("min_contributing_version") or "").strip()
+    return val or None
+
+
+def is_entry_compatible(
+    entry: dict,
+    *,
+    current_version: str | None = None,
+    current_schema: int = recipes.RECIPE_SCHEMA_VERSION,
+) -> tuple[bool, str | None]:
+    """Return ``(True, None)`` if ``entry`` can run on this BillCollector
+    instance, or ``(False, reason)`` when ``min_billcollector`` or
+    ``schema_version`` exceeds the local instance."""
+    if not isinstance(entry, dict):
+        return True, None
+    min_bc = str(entry.get("min_billcollector") or "").strip()
+    if min_bc:
+        cur = current_version if current_version is not None else version.resolve_version()
+        if not version.version_satisfies(cur, min_bc):
+            return False, f"Requires BillCollector >= {min_bc}"
+    raw_schema = entry.get("schema_version")
+    if raw_schema is not None:
+        try:
+            req_schema = int(raw_schema)
+        except (TypeError, ValueError):
+            req_schema = current_schema
+        if req_schema > current_schema:
+            return False, f"Requires recipe schema v{req_schema}"
+    return True, None
+
+
 def raw_url(catalog_url, service) -> str:
     """The recipe file URL of ``service`` under the catalog source:
     the catalog URL's base (a trailing ``index.json`` is stripped) +
@@ -278,6 +317,9 @@ def install(db, entry):
     service = str(entry.get("service") or "").strip()
     if not service:
         return False, "entry has no service"
+    compat, reason = is_entry_compatible(entry)
+    if not compat:
+        return False, reason
     text, error = fetch_recipe_file(url, entry)
     if error is not None:
         return False, error
@@ -351,11 +393,15 @@ def seed_missing(db) -> int:
 
 def row_state(entry) -> str:
     """The install state of ``entry`` against the local recipe file:
+    ``incompatible`` (exceeds local BillCollector or recipe schema version),
     ``install`` (the local ``config.recipe_path_for`` file is
     missing), ``installed`` (the file's sha256 equals the pin), or
     ``update_available`` (the file exists but differs - the app cannot
     tell an upstream update from a local edit; the update
     confirmation carries the warning)."""
+    compat, _reason = is_entry_compatible(entry)
+    if not compat:
+        return "incompatible"
     path = config.recipe_path_for(str(entry["service"]))
     if not path.exists():
         return "install"

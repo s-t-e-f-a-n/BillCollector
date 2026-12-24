@@ -550,3 +550,44 @@ def test_seed_missing_per_entry_failure_skips_and_continues(
     assert catalog.seed_missing(db) == 1
     assert (dirs / config.recipe_filename_for("svc-a")).exists()
     assert not (dirs / config.recipe_filename_for("svc-b")).exists()
+
+
+# ---- compatibility gating ------------------------------------------------
+
+def test_is_entry_compatible_and_row_state_incompatible(dirs, monkeypatch):
+    entry = _entry("svc-a")
+    entry["min_billcollector"] = "9.9.0"
+    ok, reason = catalog.is_entry_compatible(entry, current_version="v0.9")
+    assert ok is False
+    assert "9.9.0" in (reason or "")
+
+    monkeypatch.setattr(catalog.version, "resolve_version", lambda: "v0.9")
+    assert catalog.row_state(entry) == "incompatible"
+
+    schema_entry = _entry("svc-b")
+    schema_entry["schema_version"] = 99
+    ok2, reason2 = catalog.is_entry_compatible(schema_entry, current_version="v0.9")
+    assert ok2 is False
+    assert "v99" in (reason2 or "")
+    assert catalog.row_state(schema_entry) == "incompatible"
+
+
+def test_install_refuses_incompatible_entry(db, dirs, monkeypatch):
+    entry = _entry("svc-a")
+    entry["min_billcollector"] = "9.9.0"
+    monkeypatch.setattr(catalog.version, "resolve_version", lambda: "v0.9")
+    ok, err = catalog.install(db, entry)
+    assert ok is False
+    assert "9.9.0" in (err or "")
+    assert not (dirs / config.recipe_filename_for("svc-a")).exists()
+
+
+def test_index_min_contributing_version(dirs, monkeypatch):
+    body = json.dumps({
+        "min_contributing_version": "0.9.0",
+        "recipes": [_entry("svc-a")],
+    }).encode("utf-8")
+    _stub_get(monkeypatch, lambda u: _Resp(200, body))
+    entries, err, _ts, _stale = catalog.fetch_index_full(catalog.DEFAULT_CATALOG_URL)
+    assert err is None and len(entries) == 1
+    assert catalog.index_min_contributing_version(catalog.DEFAULT_CATALOG_URL) == "0.9.0"

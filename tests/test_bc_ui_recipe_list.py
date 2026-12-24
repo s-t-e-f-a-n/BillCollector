@@ -103,14 +103,19 @@ async def _login(user, testdb) -> None:
 def _seed_files(tmp_path, monkeypatch, broken=()) -> Path:
     """The temp RECIPE_DIR with one recipe file per seeded service
     (the keys in ``broken`` carry the broken YAML document instead)."""
+    import os
+    from datetime import datetime
+
     recipe_dir = tmp_path / "recipes"
     recipe_dir.mkdir(parents=True, exist_ok=True)
     monkeypatch.setattr(config, "RECIPE_DIR", recipe_dir)
     monkeypatch.setattr(config, "RECIPE_EXTRA_DIR", None)
+    older_ts = datetime(2026, 10, 1, 8, 0, 0).timestamp()
     for key in ("svc-a", "svc-b", "svc-c", "svc-d"):
         text = BROKEN if key in broken else _recipe(key)
-        (recipe_dir / config.recipe_filename_for(key)).write_text(
-            text, encoding="utf-8")
+        p = recipe_dir / config.recipe_filename_for(key)
+        p.write_text(text, encoding="utf-8")
+        os.utime(p, (older_ts, older_ts))
     return recipe_dir
 
 
@@ -294,12 +299,17 @@ async def test_overlay_file_shadows_the_builtin(user, testdb, tmp_path,
     the same key: one row for the key (not two), the overlay flag, and
     the validation of the overlay file (the built-in is broken here, so
     a row validating the built-in would be invalid)."""
+    import os
+    from datetime import datetime
+
     _seed_files(tmp_path, monkeypatch, broken={"svc-a"})
     _seed_tasks(testdb)
     extra = tmp_path / "recipes-extra"
     extra.mkdir()
-    (extra / config.recipe_filename_for("svc-a")).write_text(
-        _recipe("svc-a"), encoding="utf-8")
+    overlay_file = extra / config.recipe_filename_for("svc-a")
+    overlay_file.write_text(_recipe("svc-a"), encoding="utf-8")
+    older_ts = datetime(2026, 10, 1, 8, 0, 0).timestamp()
+    os.utime(overlay_file, (older_ts, older_ts))
     monkeypatch.setattr(config, "RECIPE_EXTRA_DIR", extra)
 
     await _login(user, testdb)
@@ -557,6 +567,23 @@ def test_row_links_use_native_anchors():
     assert ROW_BODY.count("<a v-if=") == 2
     assert "'/recipes/' + props.row.link" in ROW_BODY
     assert "'/runs/' + props.row.evidence_run_id" in ROW_BODY
+
+
+async def test_modified_recipe_clears_verified_badge(user, testdb, tmp_path,
+                                                     monkeypatch):
+    """Updating a recipe file after its last conclusive run invalidates
+    the stale verified badge and shows unverified until it is run again."""
+    recipe_dir = _seed_files(tmp_path, monkeypatch)
+    _seed_tasks(testdb)
+    (recipe_dir / config.recipe_filename_for("svc-a")).write_text(
+        _recipe("svc-a") + "\n", encoding="utf-8")
+    await _login(user, testdb)
+    await user.open("/recipes")
+
+    rows = _table_rows(user)
+    (row_a,) = (r for r in rows if r["key"] == "svc-a")
+    assert row_a["evidence"] == "unverified"
+    assert row_a["evidence_date"] == ""
 
 
 if __name__ == "__main__":

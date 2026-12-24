@@ -381,8 +381,8 @@ async def _open_repair(user, testdb, service: str, run: int) -> None:
 
 async def test_editor_loads_the_current_yaml(user, testdb, tmp_path,
                                              monkeypatch):
-    """The editor shows the file content, the service's task list, and
-    the step tree (D5.3)."""
+    """The editor shows the file content and the service's task list; the
+    redundant Step tree sidebar is removed."""
     service = "svc-reca"
     _seed_recipe(tmp_path, monkeypatch, testdb, service)
     await _login(user, testdb)
@@ -391,10 +391,7 @@ async def test_editor_loads_the_current_yaml(user, testdb, tmp_path,
     (editor,) = user.find(marker="recipe-editor").elements
     assert editor.value == _recipe(service)
     await user.should_see(content=f"Tasks: {service} / user1")
-    await user.should_see(content="#1 Open the mock site landing page.")
-    await user.should_see(content="Dismiss the cookie banner. (graceful)")
-    await user.should_see(content="goto(url=http://127.0.0.1:8787/happy/)")
-    await user.should_see(content="get_by_role(role=button, name=Reject)")
+    await user.should_not_see(content="Step tree")
 
 
 async def test_invalid_edit_shows_the_error_and_keeps_the_file(
@@ -408,7 +405,6 @@ async def test_invalid_edit_shows_the_error_and_keeps_the_file(
 
     (editor,) = user.find(marker="recipe-editor").elements
     editor.value = "services: [broken"
-    await user.should_see(content="(YAML parse error")
 
     user.find(marker="recipe-validate").click()
     (result,) = user.find(marker="recipe-result").elements
@@ -633,15 +629,15 @@ async def test_liveness_notice_states_the_scan_time_when_the_run_ended(
 
 
 @pytest.mark.parametrize(("payload", "text", "tag"), [
-    ({"matches": 1, "visible": True}, "1 match, visible", "v"),
-    ({"matches": 1, "visible": False}, "1 match, hidden", "h"),
-    ({"matches": 0, "visible": False}, "0 matches", "z"),
-    ({"matches": 3, "visible": True}, "3 matches (ambiguous)", "a"),
+    ({"matches": 1, "visible": True}, "Matches 1 element", "v"),
+    ({"matches": 1, "visible": False}, "Matches 1 element (hidden)", "h"),
+    ({"matches": 0, "visible": False}, "No match on current page", "z"),
+    ({"matches": 3, "visible": True}, "Matches 3 elements (uses first)", "a"),
     ({"matches": None, "visible": None}, "test failed: no result", "n"),
 ])
 async def test_test_button_resolves_the_candidate_on_the_live_page(
         user, testdb, tmp_path, monkeypatch, payload, text, tag):
-    """The row's **Test** sends one ``locator_test`` with the
+    """The row's **Test** sends ``locator_test`` with the
     candidate's locator dict and renders the result inline (D1)."""
     service = f"svc-rept{tag}"
     client = _stub_repair_control(monkeypatch, result=payload)
@@ -654,10 +650,10 @@ async def test_test_button_resolves_the_candidate_on_the_live_page(
     await _wait(lambda: label.text == text,
                 f"test result {text!r} not shown, got {label.text!r}")
 
-    assert client.calls == [("locator_test", {"locator": {
+    assert ("locator_test", {"locator": {
         "locatorType": "get_by_role",
         "arguments": {"role": "button", "name": "Sign in",
-                      "exact": True}}})]
+                      "exact": True}}}) in client.calls
 
 
 async def test_test_button_control_error_renders_an_inline_failure(
@@ -710,11 +706,7 @@ async def test_use_rewrites_the_step_chain_in_the_editor(user, testdb,
                                                     "http://127.0.0.1:"
                                                     "8787/happy/"}]}]}
     (result,) = user.find(marker="recipe-result").elements
-    assert result.text == ("Step 2 locator replaced with get_by_role; "
-                           "review, then Validate and Save.")
-    # The step tree re-rendered with the new chain.
-    await user.should_see(
-        content="get_by_role(role=button, name=Sign in, exact=True)")
+    assert result.text == "Updated Step 2 — click Save."
 
 
 async def test_use_then_save_writes_the_file_and_commits(user, testdb,
@@ -1634,6 +1626,127 @@ async def test_card_absent_on_a_failed_index_fetch(user, testdb, tmp_path,
     await user.should_not_see(marker="recipe-catalog-card")
     (editor,) = user.find(marker="recipe-editor").elements
     assert editor.value == _recipe(service)
+
+
+async def test_contribute_button_gates_on_clean_automatic_run(
+        user, testdb, tmp_path, monkeypatch):
+    """Contribute / Push is disabled until all 5 quality gates pass,
+    including a clean automatic success run after file mtime."""
+    import os
+    from datetime import datetime
+
+    service = "svc-contrib"
+    seed = _seed_recipe(tmp_path, monkeypatch, testdb, service)
+    await _login(user, testdb)
+    await user.open(f"/recipes/{service}")
+
+    (btn,) = user.find(marker="recipe-contribute-btn").elements
+    assert btn.enabled is False
+
+    past = datetime.now().timestamp() - 10
+    os.utime(seed["path"], (past, past))
+    rid = testdb.create_run(seed["task"])
+    testdb.update_run(rid, result="success")
+
+    await user.open(f"/recipes/{service}")
+    (btn2,) = user.find(marker="recipe-contribute-btn").elements
+    assert btn2.enabled is True
+
+
+async def test_mark_login_graceful_immediately_refreshes_quality_checker(
+        user, testdb, tmp_path, monkeypatch):
+    """Clicking 'Mark login steps graceful' immediately clears the semantic
+    warning in the Quality Checker without requiring a page reload."""
+    service = "svc-livechk"
+    legacy_yaml = (
+        '$schema: "recipe-pw-schema.yaml"\n'
+        "services:\n"
+        f"  - serviceName: {service}\n"
+        "    steps:\n"
+        "      - step: 1\n"
+        "        description: Open\n"
+        "        methods:\n"
+        "          - method: goto\n"
+        "            arguments:\n"
+        '              - url: "https://portal.example/"\n'
+        "      - step: 2\n"
+        "        description: Fill password\n"
+        "        methods:\n"
+        "          - method: locator\n"
+        "            arguments:\n"
+        '              - selector: "#pw"\n'
+        "          - method: fill\n"
+        "            arguments:\n"
+        '              - value: "{{PASSWORD}}"\n'
+    )
+    seed = _seed_recipe(tmp_path, monkeypatch, testdb, service)
+    seed["path"].write_text(legacy_yaml, encoding="utf-8")
+    await _login(user, testdb)
+    await user.open(f"/recipes/{service}")
+
+    await user.should_see(content="Login steps may fail")
+    user.find(marker="recipe-validate").click()
+    user.find(marker="recipe-mark-login-graceful").click()
+    await user.should_see(content="Semantic checks clean: No semantic warnings")
+    await user.should_see(content="Unsaved edits")
+    assert seed["path"].exists()
+
+
+async def test_catalog_card_renders_incompatible_state_with_disabled_update(
+        user, testdb, tmp_path, monkeypatch):
+    """When a catalog entry requires a newer BillCollector version, the
+    catalog card shows the requirement and disables the Update button."""
+    from billcollector import catalog
+
+    service = "svc-incompat"
+    testdb.set_setting("recipe_catalog_enabled", "true")
+    _seed_recipe(tmp_path, monkeypatch, testdb, service)
+    entry = {
+        "service": service,
+        "origin": "community",
+        "version": "2.0",
+        "sha256": "f" * 64,
+        "min_billcollector": "9.9.0",
+    }
+    monkeypatch.setattr(catalog, "fetch_index", lambda url, timeout=10: ([entry], None))
+    monkeypatch.setattr(
+        catalog, "fetch_index_full",
+        lambda url, timeout=10, deadline=None: ([entry], None, "2026-12-24T00:00:00Z", False),
+    )
+    monkeypatch.setattr(catalog.version, "resolve_version", lambda: "v0.9")
+
+    await _login(user, testdb)
+    await user.open(f"/recipes/{service}")
+
+    await user.should_see(content="Requires BillCollector >= 9.9.0")
+    (btn,) = user.find(marker="recipe-catalog-update").elements
+    assert "disable" in btn._props
+
+
+async def test_contribute_dialog_includes_version_and_verified_at_trailers(
+        user, testdb, tmp_path, monkeypatch):
+    """The Contribute dialog PR summary includes BillCollector-Version,
+    Recipe-Schema, and Verified-At."""
+    import os
+    from datetime import datetime
+    from billcollector import version as bc_version
+
+    service = "svc-contrib-ver"
+    seed = _seed_recipe(tmp_path, monkeypatch, testdb, service)
+    past = datetime.now().timestamp() - 10
+    os.utime(seed["path"], (past, past))
+    rid = testdb.create_run(seed["task"])
+    testdb.update_run(rid, result="success")
+    monkeypatch.setattr(bc_version, "resolve_version", lambda: "v0.9-6-g7d1f848")
+
+    await _login(user, testdb)
+    await user.open(f"/recipes/{service}")
+
+    user.find(marker="recipe-contribute-btn").click()
+    (summary,) = user.find(marker="recipe-contribute-summary").elements
+    assert "BillCollector-Version: v0.9-6-g7d1f848" in summary.value
+    assert "Recipe-Schema: 1" in summary.value
+    assert "Verified-At:" in summary.value
 
 
 if __name__ == "__main__":

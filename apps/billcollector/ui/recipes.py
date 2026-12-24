@@ -98,20 +98,26 @@ and a **New task** deep link (``/?new_task=<service>``). The
  """
 
 import asyncio
+import copy
+import difflib
 import json
+import re
 
 import yaml
 from fastapi import Request
 from nicegui import ui
 
 from .. import catalog, config, gitcommit
+from .. import recipes as recipe_mod
+from .. import version as bc_version
 from ..control import ControlClient, ControlError
 from ..db import Database
 from ..login import validate_success
 from ..orchestrator import Orchestrator
 from ..recipes import (apply_candidate_to_step, is_goto_contract_error,
                         load_recipe, parse_steps, prepend_goto_step,
-                        repair_target, save_recipe, validate_recipe)
+                        resolve_repair_step_number, save_recipe,
+                        validate_recipe)
 from ..runner import MANUAL_PROPOSAL_FILENAME, MANUAL_TRACE_FILENAME
 from ..trainer import train_recipe, trace_has_login_section
 from ..vault import fetch_credentials
@@ -119,9 +125,337 @@ from .auth import require_auth
 from .layout import build_layout
 from .runfiles import runfile_url
 from .session import control_sock_alive, run_state
+from .theme import ACTION_ICONS
 
 # The truthy spellings of the git_commit_enabled setting (a TEXT value).
 _TRUTHY = ("1", "true", "yes", "on")
+
+_FOOTER_LINK_KEYWORDS = (
+    "impressum", "datenschutz", "privacy", "agb", "faq", "cookie",
+    "kontakt", "rechtliche hinweise", "nutzungsbedingungen",
+    "barrierefreiheit", "legal", "terms",
+)
+
+_LOCATOR_PRIORITY = {
+    "get_by_label": 0,
+    "get_by_placeholder": 1,
+    "get_by_role": 2,
+    "get_by_test_id": 3,
+    "get_by_id": 4,
+    "get_by_text": 5,
+    "locator": 6,
+}
+
+_CLICK_LOCATOR_PRIORITY = {
+    "get_by_role": 0,
+    "get_by_label": 1,
+    "get_by_text": 2,
+    "get_by_placeholder": 3,
+    "get_by_test_id": 4,
+    "get_by_id": 5,
+    "locator": 6,
+}
+
+_LOCATOR_REASONS = {
+    "get_by_label": "Matches by visible field label — resilient to layout changes",
+    "get_by_placeholder": "Matches by field placeholder text",
+    "get_by_role": "Matches by semantic role and name — resilient to layout changes",
+    "get_by_test_id": "Matches by stable test ID attribute",
+    "get_by_id": "Matches by element ID",
+    "get_by_text": "Matches by visible text",
+    "locator": "Matches by CSS selector — may break on layout changes",
+}
+
+_DATE_OR_PDF_RE = re.compile(
+    r"(\b\d{8}\b|\b\d{4}-\d{2}-\d{2}\b|\b\d{2}\.\d{2}\.\d{4}\b|\.pdf\b)",
+    re.IGNORECASE,
+)
+
+
+def _recommendation_reason(locator_type: str | None) -> str:
+    return _LOCATOR_REASONS.get(
+        str(locator_type or ""),
+        "Matches this element on the page",
+    )
+
+
+def generalize_download_candidate(cand: dict) -> tuple[dict, str] | None:
+    """Detect date- or filename-stamped download link labels and return a
+    stable ``(locator_dict, stable_label)`` pair using ``first: True``.
+
+    Returns ``None`` when the candidate does not look like a date- or
+    PDF-stamped link."""
+    if not isinstance(cand, dict):
+        return None
+    name = str(cand.get("name") or "").strip()
+    if not name or not _DATE_OR_PDF_RE.search(name):
+        return None
+    # Strip trailing filename segments (e.g. 20261125_Leistungsabrechnung.pdf)
+    cleaned = re.sub(r"\S+\.pdf\b", "", name, flags=re.IGNORECASE)
+    # Strip standalone date stamps
+    cleaned = re.sub(
+        r"\b(?:\d{8}|\d{4}-\d{2}-\d{2}|\d{2}\.\d{2}\.\d{4})\b", "", cleaned)
+    # Split on common separators and pick the most descriptive remaining segment
+    parts = [
+        p.strip(" -–—_:·|/")
+        for p in re.split(r"[–—|·]|(?:\s-\s)", cleaned)
+    ]
+    parts = [
+        p for p in parts
+        if p and p.lower() not in {"pdf", "pdf laden", "download", "herunterladen"}
+    ]
+    stable = max(parts, key=len) if parts else cleaned.strip(" -–—_:·|/")
+    if len(stable) < 3:
+        return None
+    role = str(cand.get("role") or "link").strip().lower() or "link"
+    locator = {
+        "locatorType": "get_by_role",
+        "arguments": {"role": role, "name": stable},
+        "first": True,
+    }
+    return locator, stable
+
+_FILL_ROLES = frozenset({"textbox", "searchbox", "combobox", "spinbutton"})
+_CLICK_ROLES = frozenset({"button", "link", "menuitem", "tab", "checkbox", "radio"})
+
+
+def _extract_step_action(step: dict | None) -> str:
+    """Return the primary action name ('fill', 'click', ...) for a pause step."""
+    if not isinstance(step, dict):
+        return ""
+    actions = step.get("actions")
+    if isinstance(actions, list):
+        for act in actions:
+            if isinstance(act, dict) and act.get("action"):
+                return str(act["action"]).strip().lower()
+    if step.get("action"):
+        return str(step["action"]).strip().lower()
+    desc = str(step.get("description") or "").lower()
+    if "fill" in desc or "enter" in desc or "type" in desc:
+        return "fill"
+    if "click" in desc or "press" in desc or "submit" in desc:
+        return "click"
+    return ""
+
+
+def _format_failure_error(error) -> str:
+    """Format a pause-context error (plain string or structured dict) cleanly."""
+    if error is None:
+        return ""
+    if isinstance(error, dict):
+        items = error.get("error")
+        if isinstance(items, list) and items:
+            first = items[0]
+            if isinstance(first, dict):
+                method = str(first.get("method") or "step").strip()
+                category = str(first.get("category") or "failed").strip()
+                if category == "timeout":
+                    return f"{method} timed out (element not found on the page)"
+                return f"{method} failed ({category})"
+        return str(error)
+    return str(error).strip()
+
+
+def _plain_repair_guide(
+    step_number: int | None,
+    step: dict | None,
+    error,
+    *,
+    live: bool,
+) -> str:
+    """Plain-English 1-2 sentence explanation of what failed and what to do."""
+    step_txt = f"Step {step_number}" if step_number is not None else "This step"
+    action = _extract_step_action(step)
+    target = ""
+    if isinstance(step, dict):
+        locs = step.get("locators") or []
+        if isinstance(locs, list) and locs and isinstance(locs[0], dict):
+            args = locs[0].get("arguments") or {}
+            if isinstance(args, dict):
+                target = str(
+                    args.get("text") or args.get("name") or args.get("selector") or ""
+                ).strip()
+    if action == "fill":
+        what = f"{step_txt} tried to type into"
+        kind = "matching input field"
+    elif action == "click":
+        what = f"{step_txt} tried to click"
+        kind = "matching button or link"
+    else:
+        what = f"{step_txt} looked for"
+        kind = "matching element"
+    target_part = f" '{target}'" if target else " a page element"
+    next_step = "Save & Resume Run" if live else "Save"
+    return (
+        f"{what}{target_part}, which wasn't found on the page. "
+        f"Pick the {kind} below (best matches first), then click {next_step}."
+    )
+
+
+def _rank_and_group_candidates(
+    candidates: list[dict],
+    step: dict | None,
+) -> tuple[list[dict], list[dict]]:
+    """Group duplicate locators for the same (role, name) element (keeping
+    the best locator in primary and moving alternates to the collapsible
+    secondary list), rank by the failed step's expected role and locator
+    stability, and separate low-signal footer links and CSS selectors."""
+    if not candidates:
+        return [], []
+    action = _extract_step_action(step)
+    prio_map = (
+        _CLICK_LOCATOR_PRIORITY if action == "click" else _LOCATOR_PRIORITY
+    )
+    grouped: dict[tuple[str, str], list[tuple[int, dict]]] = {}
+    order: list[tuple[str, str]] = []
+    for cand in candidates:
+        role = str(cand.get("role") or "").strip().lower()
+        name = str(cand.get("name") or "").strip()
+        key = (role, name.lower())
+        prio = prio_map.get(str(cand.get("locator_type") or ""), 99)
+        if key not in grouped:
+            grouped[key] = []
+            order.append(key)
+        grouped[key].append((prio, cand))
+
+    best_per_element: list[dict] = []
+    alternates: list[dict] = []
+    for k in order:
+        items = sorted(grouped[k], key=lambda item: (item[0], item[1].get("n", 0)))
+        best_per_element.append(items[0][1])
+        for _p, alt in items[1:]:
+            alternates.append(alt)
+
+    expected_roles: frozenset[str] = frozenset()
+    if action == "fill":
+        expected_roles = _FILL_ROLES
+    elif action == "click":
+        expected_roles = _CLICK_ROLES
+
+    primary: list[dict] = []
+    secondary: list[dict] = []
+    for cand in best_per_element:
+        role = str(cand.get("role") or "").strip().lower()
+        name_l = str(cand.get("name") or "").strip().lower()
+        if role == "link" and any(kw in name_l for kw in _FOOTER_LINK_KEYWORDS):
+            secondary.append(cand)
+        else:
+            primary.append(cand)
+    secondary.extend(alternates)
+
+    primary.sort(
+        key=lambda c: (
+            0 if (not expected_roles
+                  or str(c.get("role") or "").strip().lower() in expected_roles)
+            else 1,
+            prio_map.get(str(c.get("locator_type") or ""), 99),
+            c.get("n", 0),
+        )
+    )
+    return primary, secondary
+
+
+def _format_step_list(step_numbers: list[int]) -> str:
+    if not step_numbers:
+        return "step"
+    if len(step_numbers) == 1:
+        return f"Step {step_numbers[0]}"
+    if len(step_numbers) == 2:
+        return f"Steps {step_numbers[0]} and {step_numbers[1]}"
+    return "Steps " + ", ".join(str(n) for n in step_numbers[:-1]) + f", and {step_numbers[-1]}"
+
+
+def apply_candidate_to_matching_steps(
+    doc,
+    step_number: int | None,
+    locator: dict,
+    *,
+    include_nested: bool = False,
+) -> tuple[dict | None, int]:
+    """Replace the failed step's locator prefix AND every other step in the
+    same service whose leading locator methods match the failed step's old
+    locator prefix. Returns ``(new_doc, replaced_count)``."""
+    updated, step_numbers = _apply_candidate_with_step_numbers(
+        doc, step_number, locator, include_nested=include_nested)
+    return updated, len(step_numbers)
+
+
+def _apply_candidate_with_step_numbers(
+    doc,
+    step_number: int | None,
+    locator: dict,
+    *,
+    include_nested: bool = False,
+) -> tuple[dict | None, list[int]]:
+    if not isinstance(doc, dict) or step_number is None:
+        return None, []
+    services = doc.get("services")
+    if not isinstance(services, list):
+        return None, []
+    replacement_entry = recipe_mod._candidate_method_entry(locator)
+    if replacement_entry is None:
+        return None, []
+    prefix = [replacement_entry]
+    if isinstance(locator, dict) and locator.get("first"):
+        prefix.append({"method": "first"})
+
+    target_service_idx = None
+    old_prefix = None
+    for si, svc in enumerate(services):
+        if not isinstance(svc, dict):
+            continue
+        for st in svc.get("steps") or []:
+            if not isinstance(st, dict):
+                continue
+            if st.get("step") == step_number:
+                plen = recipe_mod._locator_prefix_len(st)
+                if plen > 0:
+                    target_service_idx = si
+                    old_prefix = (st.get("methods") or [])[:plen]
+                break
+            if include_nested:
+                for child in st.get("steps") or []:
+                    if isinstance(child, dict) and child.get("step") == step_number:
+                        plen = recipe_mod._locator_prefix_len(child)
+                        if plen > 0:
+                            target_service_idx = si
+                            old_prefix = (child.get("methods") or [])[:plen]
+                        break
+                if target_service_idx is not None:
+                    break
+        if target_service_idx is not None:
+            break
+
+    if target_service_idx is None or not old_prefix:
+        new_doc = apply_candidate_to_step(
+            doc, step_number, locator, include_nested=include_nested)
+        return (new_doc, [step_number]) if new_doc is not None else (None, [])
+
+    updated = copy.deepcopy(doc)
+    steps = updated["services"][target_service_idx].get("steps") or []
+    changed: list[int] = []
+    for st in steps:
+        if not isinstance(st, dict):
+            continue
+        plen = recipe_mod._locator_prefix_len(st)
+        methods = st.get("methods") or []
+        if plen > 0 and methods[:plen] == old_prefix:
+            st["methods"] = copy.deepcopy(prefix) + list(methods[plen:])
+            if isinstance(st.get("step"), int):
+                changed.append(st["step"])
+        if include_nested:
+            for child in st.get("steps") or []:
+                if not isinstance(child, dict):
+                    continue
+                cplen = recipe_mod._locator_prefix_len(child)
+                cmethods = child.get("methods") or []
+                if cplen > 0 and cmethods[:cplen] == old_prefix:
+                    child["methods"] = copy.deepcopy(prefix) + list(cmethods[cplen:])
+                    if isinstance(child.get("step"), int):
+                        changed.append(child["step"])
+    if not changed:
+        return None, []
+    return updated, changed
 
 
 def _commit_summary(old_data, new_data) -> str:
@@ -183,6 +517,7 @@ def failure_panel_data(run) -> dict:
             "name": el.get("name"),
             "locator_type": locator.get("locatorType"),
             "locator": locator,
+            "rect": el.get("rect") if isinstance(el.get("rect"), dict) else None,
         })
     return {
         "context": context,
@@ -243,6 +578,120 @@ def parse_marker_input(raw):
     except ValueError as error:
         return None, str(error)
     return {"success": success}, None
+
+
+def _step_fills_credentials(step: dict) -> bool:
+    cred_vals = {"{{USERNAME}}", "{{PASSWORD}}"}
+    for m in (step.get("methods") or []):
+        if isinstance(m, dict) and m.get("method") == "fill":
+            args = m.get("arguments") or []
+            vals = [a.get("value") for a in args if isinstance(a, dict)]
+            if any(v in cred_vals for v in vals):
+                return True
+    return False
+
+
+def mark_legacy_login_steps_graceful(doc) -> tuple[dict | None, list[int]]:
+    """Mark top-level legacy credential-fill steps (and any preceding/matching
+    click step sharing the same locator prefix) outside a ``login`` block as
+    ``graceful: true``. Returns ``(updated_doc, updated_step_numbers)``."""
+    if not isinstance(doc, dict):
+        return None, []
+    services = doc.get("services")
+    if not isinstance(services, list):
+        return None, []
+    updated = copy.deepcopy(doc)
+    changed: list[int] = []
+    for svc in updated.get("services") or []:
+        if not isinstance(svc, dict):
+            continue
+        steps = svc.get("steps") or []
+        cred_prefixes = []
+        for st in steps:
+            if not isinstance(st, dict):
+                continue
+            methods = [m.get("method") for m in (st.get("methods") or [])
+                       if isinstance(m, dict)]
+            if "login" in methods:
+                continue
+            if _step_fills_credentials(st):
+                plen = recipe_mod._locator_prefix_len(st)
+                if plen > 0:
+                    cred_prefixes.append((st.get("methods") or [])[:plen])
+        for st in steps:
+            if not isinstance(st, dict) or st.get("graceful"):
+                continue
+            methods = [m.get("method") for m in (st.get("methods") or [])
+                       if isinstance(m, dict)]
+            if "login" in methods:
+                continue
+            plen = recipe_mod._locator_prefix_len(st)
+            prefix = (st.get("methods") or [])[:plen] if plen > 0 else None
+            if _step_fills_credentials(st) or (prefix and prefix in cred_prefixes):
+                st["graceful"] = True
+                if isinstance(st.get("step"), int):
+                    changed.append(st["step"])
+    if not changed:
+        return None, []
+    return updated, changed
+
+
+def _semantic_warnings(doc) -> list[str]:
+    """Non-blocking semantic warnings for common generated-recipe pitfalls."""
+    warnings: list[str] = []
+    if not isinstance(doc, dict):
+        return warnings
+    cred_vals = {"{{USERNAME}}", "{{PASSWORD}}", "{{OTP}}"}
+    for svc in doc.get("services") or []:
+        if not isinstance(svc, dict):
+            continue
+        steps = svc.get("steps") or []
+        saw_wait_user = False
+        has_unprotected_login = False
+        for step in steps:
+            if not isinstance(step, dict):
+                continue
+            step_no = step.get("step", "?")
+            methods = [m.get("method") for m in (step.get("methods") or [])
+                       if isinstance(m, dict)]
+            if "login" not in methods and not step.get("graceful") \
+                    and _step_fills_credentials(step):
+                has_unprotected_login = True
+            if "expect_download" in methods:
+                nested = step.get("steps") or []
+                nested_methods = [
+                    m.get("method")
+                    for ns in nested if isinstance(ns, dict)
+                    for m in (ns.get("methods") or [])
+                    if isinstance(m, dict)
+                ]
+                if nested_methods and set(nested_methods) == {"goto"}:
+                    warnings.append(
+                        f"Step {step_no}: expect_download wraps only a goto "
+                        "— most portals require clicking a download link.")
+            if "wait_user" in methods:
+                saw_wait_user = True
+                continue
+            if saw_wait_user and "fill" in methods:
+                for m in (step.get("methods") or []):
+                    if isinstance(m, dict) and m.get("method") == "fill":
+                        args = m.get("arguments") or []
+                        vals = [a.get("value") for a in args
+                                if isinstance(a, dict)]
+                        if any(v in cred_vals for v in vals):
+                            warnings.append(
+                                f"Step {step_no}: credential fill follows "
+                                "wait_user — if you already logged in "
+                                "manually, this step may time out.")
+                            break
+            if "goto" in methods or "click" in methods:
+                saw_wait_user = False
+        if has_unprotected_login:
+            warnings.append(
+                "Login steps may fail when the browser profile is already "
+                "signed in — mark them graceful: true or wrap them in a "
+                "login block.")
+    return warnings
 
 
 def _locator_text(entry) -> str:
@@ -444,90 +893,286 @@ def _render_catalog_preview(db: Database, entry: dict, text: str,
 
 
 def _render_catalog_card(db: Database, entry: dict, service: str,
-                         system_pill=None) -> None:
+                         system_pill=None):
     """The catalog card on the editor (Recipe Library W6): for a
     service whose local recipe file exists and which the catalog index
-    carries, a small card under the header row - the entry's origin
-    badge, display version, ``updated``, ``source`` link, and the row
-    state against the local file (``catalog.row_state``; the file
-    exists in this branch, so only ``installed`` /
-    ``update_available`` occur). When ``update_available``, an
-    **Update** action asks the D4 overwrite confirmation first
-    (Replace runs the full catalog install gate in a worker thread and
-    reloads the page, so the editor shows the updated file; a failed
-    install notifies with the first error line, nothing written). The
-    card adds to the editor, never replaces it. ``system_pill`` (the
-    layout handle) gets a local-only refresh after a successful update
-    (round 2 D2b trigger matrix); ``None`` skips it."""
+    carries, a compact side-by-side card under the header row - Catalog
+    metadata and Update action on the left, Quality Checker / Contribute
+    section on the right. Returns the Quality Checker's ``refresh``
+    callback."""
     origin = str(entry.get("origin") or "community")
     state = catalog.row_state(entry)
-    with ui.card().classes("w-full border border-slate-800") \
+    _compat, compat_reason = catalog.is_entry_compatible(entry)
+    with ui.card().classes("w-full border border-slate-800 py-2 px-3") \
             .mark("recipe-catalog-card"):
-        ui.label("Catalog").classes("text-h6")
-        with ui.row().classes("w-full items-center gap-2"):
-            ui.badge(origin,
-                     color="teal" if origin == "community" else "blue") \
-                .mark("recipe-catalog-origin")
-            version = str(entry.get("version") or "")
-            if version:
-                ui.label(f"v{version}").classes("font-mono text-xs") \
-                    .mark("recipe-catalog-version")
-            updated = str(entry.get("updated") or "")
-            if updated:
-                ui.label(f"updated {updated}").classes("text-slate-400") \
-                    .mark("recipe-catalog-updated")
-            source = str(entry.get("source") or "").strip()
-            if source:
-                ui.link("source", source).classes("text-sky-400") \
-                    .mark("recipe-catalog-source")
-            ui.label("Installed" if state == "installed"
-                     else "Update available").classes("text-slate-400") \
-                .mark("recipe-catalog-state")
-
-        if state == "update_available":
-            def on_update(_e=None) -> None:
-                """The **Update** action (D4): the overwrite
-                confirmation first (the app cannot tell an upstream
-                update from a local edit - both show as a sha256
-                mismatch); **Replace** then runs the full catalog
-                install gate in a worker thread and reloads the page
-                on success (the editor shows the updated file), a
-                failure notifies with the first error line (nothing
-                written)."""
-                with ui.dialog() as confirm, ui.card().classes("w-96"):
-                    ui.label(f"Replace the local recipe for {service}? "
-                             "Local edits will be overwritten.") \
-                        .classes("text-h6") \
-                        .mark("recipe-catalog-update-message")
-                    with ui.row().classes("w-full justify-end gap-2"):
-                        ui.button("Cancel", on_click=confirm.close) \
-                            .props("flat") \
-                            .mark("recipe-catalog-update-cancel")
-                        replace_btn = ui.button("Replace") \
-                            .props("color=primary") \
-                            .mark("recipe-catalog-update-confirm")
-
-                async def do_update() -> None:
-                    ok, error = await asyncio.to_thread(
-                        catalog.install, db, entry)
-                    if ok:
-                        # The local file changed: the pill's local state
-                        # (recipe presence) is refreshed (local only, no
-                        # network).
-                        if system_pill is not None:
-                            system_pill.refresh_local()
-                        ui.navigate.to(f"/recipes/{service}")
+        with ui.row().classes("w-full items-start gap-4 flex-nowrap"):
+            with ui.column().classes("shrink-0 gap-1 min-w-[200px] max-w-[320px]"):
+                ui.label("Catalog").classes("text-subtitle2 text-slate-200")
+                with ui.row().classes("w-full items-center gap-2 flex-wrap"):
+                    ui.badge(origin,
+                             color="teal" if origin == "community" else "blue") \
+                        .mark("recipe-catalog-origin")
+                    version = str(entry.get("version") or "")
+                    if version:
+                        ui.label(f"v{version}").classes("font-mono text-xs") \
+                            .mark("recipe-catalog-version")
+                    updated = str(entry.get("updated") or "")
+                    if updated:
+                        ui.label(f"updated {updated}").classes("text-xs text-slate-400") \
+                            .mark("recipe-catalog-updated")
+                    source = str(entry.get("source") or "").strip()
+                    if source:
+                        ui.link("source", source).classes("text-xs text-sky-400") \
+                            .mark("recipe-catalog-source")
+                    if state == "incompatible":
+                        ui.badge(compat_reason or "Incompatible", color="grey") \
+                            .props("outline") \
+                            .mark("recipe-catalog-state")
                     else:
-                        ui.notify((error or "").split("\n")[0]
-                                  or "update failed", type="negative")
+                        ui.label("Installed" if state == "installed"
+                                 else "Update available").classes("text-xs text-slate-400") \
+                            .mark("recipe-catalog-state")
 
-                replace_btn.on("click", lambda _e: do_update())
-                confirm.open()
+                if state == "incompatible":
+                    ui.button("Update", icon="system_update_alt") \
+                        .props("dense no-caps outline disable") \
+                        .classes("self-start mt-1") \
+                        .mark("recipe-catalog-update")
+                elif state == "update_available":
+                    def on_update(_e=None) -> None:
+                        """The **Update** action (D4): the overwrite
+                        confirmation first (the app cannot tell an upstream
+                        update from a local edit - both show as a sha256
+                        mismatch); **Replace** then runs the full catalog
+                        install gate in a worker thread and reloads the page
+                        on success (the editor shows the updated file), a
+                        failure notifies with the first error line (nothing
+                        written)."""
+                        local_text = ""
+                        try:
+                            local_path = config.recipe_path_for(service)
+                            if local_path.exists():
+                                local_text = local_path.read_text(encoding="utf-8")
+                        except OSError:
+                            local_text = ""
 
-            with ui.row().classes("w-full items-center"):
-                ui.button("Update", icon="refresh") \
-                    .props("color=primary").mark("recipe-catalog-update") \
-                    .on("click", on_update)
+                        with ui.dialog() as confirm, ui.card().classes("w-[36rem] max-w-[92vw]"):
+                            ui.label(f"Replace the local recipe for {service}? "
+                                     "Local edits will be overwritten.") \
+                                .classes("text-h6") \
+                                .mark("recipe-catalog-update-message")
+                            diff_box = ui.column().classes("w-full gap-1")
+                            with ui.row().classes("w-full justify-end gap-2"):
+                                preview_btn = ui.button("Preview diff", icon="difference") \
+                                    .props("flat no-caps") \
+                                    .mark("recipe-catalog-update-preview")
+                                ui.space()
+                                ui.button("Cancel", on_click=confirm.close) \
+                                    .props("flat") \
+                                    .mark("recipe-catalog-update-cancel")
+                                replace_btn = ui.button("Replace") \
+                                    .props("color=primary") \
+                                    .mark("recipe-catalog-update-confirm")
+
+                        async def _load_diff(_e=None) -> None:
+                            preview_btn.disable()
+                            diff_box.clear()
+                            with diff_box:
+                                ui.label("Loading diff preview…").classes("text-xs text-slate-400")
+                            remote_text = entry.get("yaml") or ""
+                            if not remote_text:
+                                url = catalog.catalog_url(db)
+                                if url:
+                                    fetched, _err = await asyncio.to_thread(
+                                        catalog.fetch_recipe_file, url, entry)
+                                    remote_text = fetched or ""
+                            diff_box.clear()
+                            with diff_box:
+                                if local_text and remote_text:
+                                    diff_lines = list(difflib.unified_diff(
+                                        local_text.splitlines(),
+                                        remote_text.splitlines(),
+                                        fromfile="local",
+                                        tofile="catalog",
+                                        lineterm="",
+                                    ))
+                                    if diff_lines:
+                                        added = sum(
+                                            1 for ln in diff_lines
+                                            if ln.startswith("+") and not ln.startswith("+++")
+                                        )
+                                        removed = sum(
+                                            1 for ln in diff_lines
+                                            if ln.startswith("-") and not ln.startswith("---")
+                                        )
+                                        ui.label(f"Diff preview: +{added} / -{removed} lines") \
+                                            .classes("text-xs text-slate-400")
+                                        ui.code("\n".join(diff_lines[:80]), language="diff") \
+                                            .classes("w-full max-h-64 overflow-auto text-xs") \
+                                            .mark("recipe-catalog-update-diff")
+                                    else:
+                                        ui.label("No line differences.").classes("text-xs text-slate-400")
+                                else:
+                                    ui.label("Diff preview unavailable.").classes("text-xs text-slate-400")
+
+                        preview_btn.on("click", _load_diff)
+
+                        async def do_update() -> None:
+                            ok, error = await asyncio.to_thread(
+                                catalog.install, db, entry)
+                            if ok:
+                                if system_pill is not None:
+                                    system_pill.refresh_local()
+                                ui.navigate.to(f"/recipes/{service}")
+                            else:
+                                ui.notify((error or "").split("\n")[0]
+                                          or "update failed", type="negative")
+
+                        replace_btn.on("click", lambda _e: do_update())
+                        confirm.open()
+
+                    with ui.row().classes("w-full items-center mt-1"):
+                        ui.button("Update", icon="refresh") \
+                            .props("dense no-caps color=primary") \
+                            .mark("recipe-catalog-update") \
+                            .on("click", on_update)
+
+            with ui.column().classes("flex-1 min-w-0 border-l border-slate-800 pl-4"):
+                refresh_contribute = _render_contribute_section(
+                    db, service, entry=entry)
+
+    return refresh_contribute
+
+
+def _render_contribute_section(db: Database, service: str,
+                               entry: dict | None = None):
+    """Quality-gated recipe contribution checklist and Contribute / Push
+    button (Wave 3). Renders into a clearable container and returns a
+    ``refresh(text_override=None)`` callback so live editor fixes update
+    the checklist immediately."""
+    container = ui.column().classes("w-full gap-1.5")
+
+    def refresh(text_override: str | None = None) -> None:
+        effective_path = config.recipe_path_for(service)
+        readiness = recipe_mod.contribution_readiness(
+            db, service, effective_path, catalog_entry=entry,
+            text_override=text_override)
+        container.clear()
+        with container:
+            def on_contribute(_e=None) -> None:
+                local_text = ""
+                try:
+                    local_text = effective_path.read_text(encoding="utf-8")
+                except OSError:
+                    local_text = ""
+                run_id = readiness["verified_run_id"]
+                verified_at = readiness.get("verified_at")
+                cur_bc = bc_version.resolve_version()
+                schema_ver = recipe_mod.RECIPE_SCHEMA_VERSION
+                trailers = [
+                    f"BillCollector-Version: {cur_bc}",
+                    f"Recipe-Schema: {schema_ver}",
+                ]
+                if verified_at:
+                    trailers.append(f"Verified-At: {verified_at}")
+                local_note = f" (local #{run_id})" if run_id is not None else ""
+                pr_summary = (
+                    f"recipe({service}): update locators\n\n"
+                    f"- Verified clean automatic run{local_note}\n"
+                    "- All 5 quality gates passed (schema, semantic, sanitization, "
+                    "automatic run proof, catalog diff).\n\n"
+                    + "\n".join(trailers) + "\n"
+                )
+                repo_url = (
+                    str(entry.get("source") or "").strip()
+                    if isinstance(entry, dict) else ""
+                ) or "https://github.com/s-t-e-f-a-n/billcollector-recipes"
+                mode_a = gitcommit.can_push_pr()
+                min_contrib = catalog.index_min_contributing_version(
+                    catalog.catalog_url(db))
+                contrib_outdated = bool(
+                    min_contrib and not bc_version.version_satisfies(cur_bc, min_contrib)
+                )
+
+                with ui.dialog() as dlg, ui.card().classes("w-[40rem] max-w-[92vw]"):
+                    ui.label(f"Contribute recipe: {service}").classes("text-h6") \
+                        .mark("recipe-contribute-dialog-title")
+                    if contrib_outdated:
+                        ui.label(
+                            f"This BillCollector version ({cur_bc}) is below the recipe "
+                            f"repo's minimum contributing version ({min_contrib}) — "
+                            "please upgrade before pushing."
+                        ).classes("text-xs text-amber-300 bg-amber-950/60 border "
+                                  "border-amber-700 rounded px-2 py-1.5 w-full") \
+                            .mark("recipe-contribute-version-warning")
+                    ui.label("PR summary (redacted, ready to copy):").classes(
+                        "text-xs text-slate-400")
+                    ui.textarea(value=pr_summary).props("readonly outlined autogrow") \
+                        .classes("w-full font-mono text-xs") \
+                        .mark("recipe-contribute-summary")
+                    ui.label("Sanitized recipe YAML:").classes("text-xs text-slate-400")
+                    ui.code(local_text, language="yaml").classes(
+                        "w-full max-h-60 overflow-auto text-xs") \
+                        .mark("recipe-contribute-preview")
+                    status_lbl = ui.label("").classes("text-xs text-slate-300") \
+                        .mark("recipe-contribute-status")
+                    with ui.row().classes("w-full justify-end gap-2 items-center"):
+                        ui.link("Open repository", repo_url, new_tab=True) \
+                            .classes("text-sky-400 text-sm") \
+                            .mark("recipe-contribute-repo-link")
+                        ui.space()
+                        if mode_a:
+                            async def _do_push(_ev=None) -> None:
+                                push_btn.disable()
+                                status_lbl.set_text("Pushing branch and opening PR…")
+                                ok_p, out_p = await asyncio.to_thread(
+                                    gitcommit.contribute_recipe_pr,
+                                    service, effective_path, run_id,
+                                    verified_at=verified_at,
+                                    bc_version=cur_bc,
+                                    schema_version=schema_ver,
+                                )
+                                if ok_p:
+                                    status_lbl.set_text(f"PR opened: {out_p}")
+                                    ui.notify("Recipe PR created", type="positive")
+                                else:
+                                    status_lbl.set_text(f"Push failed: {out_p}")
+                                    ui.notify("Push failed", type="negative")
+                                    push_btn.enable()
+
+                            push_btn = ui.button(
+                                "Push branch & open PR", icon="upload",
+                                on_click=_do_push,
+                            ).props("no-caps color=primary") \
+                                .mark("recipe-contribute-push")
+                        ui.button("Close", on_click=dlg.close).props("flat no-caps")
+                dlg.open()
+
+            with ui.row().classes("w-full items-center gap-2"):
+                ui.label("Contribute to catalog").classes("text-subtitle2 text-slate-200")
+                ui.space()
+                btn = ui.button(
+                    "Contribute / Push", icon="publish", on_click=on_contribute,
+                ).props("dense no-caps color=primary").mark("recipe-contribute-btn")
+                if not readiness["ready"]:
+                    btn.disable()
+
+            with ui.element("div").classes(
+                    "w-full grid grid-cols-1 md:grid-cols-2 gap-x-4 gap-y-0.5") \
+                    .mark("recipe-contribute-checklist"):
+                for chk in readiness["checks"]:
+                    icon = "check_circle" if chk["ok"] else "cancel"
+                    color = "text-emerald-400" if chk["ok"] else "text-rose-400"
+                    full_text = f"{chk['label']}: {chk['detail']}"
+                    with ui.row().classes("items-center gap-1.5 text-xs flex-nowrap min-w-0") \
+                            .mark(f"recipe-contribute-check-{chk['id']}"):
+                        ui.icon(icon).classes(f"{color} shrink-0 text-sm")
+                        lbl = ui.label(full_text).classes(
+                            "truncate " + ("text-slate-300" if chk["ok"] else "text-rose-300"))
+                        lbl.tooltip(full_text)
+
+    refresh(None)
+    return refresh
 
 
 def register_recipe_editor(db: Database, orchestrator: Orchestrator) -> None:
@@ -631,7 +1276,12 @@ def register_recipe_editor(db: Database, orchestrator: Orchestrator) -> None:
         # /recipes table, W4); a failed fetch or a missing entry leaves
         # the editor untouched (the D3 hard guarantee). The preview
         # branch (W5) owns the no-file state and returns before this.
+        def _noop_refresh(_text_override: str | None = None) -> None:
+            return None
+
+        refresh_contribute = _noop_refresh
         if path.exists():
+            entry = None
             url = catalog.catalog_url(db)
             if url is not None:
                 entries, _index_error = await asyncio.to_thread(
@@ -639,8 +1289,14 @@ def register_recipe_editor(db: Database, orchestrator: Orchestrator) -> None:
                 key = service.lower().replace(" ", "_")
                 entry = next((e for e in entries
                               if str(e["service"]) == key), None)
-                if entry is not None:
-                    _render_catalog_card(db, entry, service, system_pill)
+            if entry is not None:
+                refresh_contribute = _render_catalog_card(
+                    db, entry, service, system_pill)
+            else:
+                with ui.card().classes("w-full border border-slate-800 py-2 px-3") \
+                        .mark("recipe-contribute-card"):
+                    refresh_contribute = _render_contribute_section(
+                        db, service, entry=None)
 
         if proposal_text is not None:
             ui.label(
@@ -743,10 +1399,10 @@ def register_recipe_editor(db: Database, orchestrator: Orchestrator) -> None:
                 except OSError:
                     pass  # the editor still carries the new proposal
                 editor.value = text
-                render_tree()
                 set_result(
                     "The protected-login proposal is loaded - review, "
                     "then Validate and Save.", True)
+                refresh_contribute(editor.value)
 
             train_btn.on("click", on_train)
 
@@ -760,40 +1416,45 @@ def register_recipe_editor(db: Database, orchestrator: Orchestrator) -> None:
         panel = (failure_panel_data(repair_run)
                  if repair_run is not None else None)
         repair_hint = None
+        target_step_no = None
         if panel is not None:
             if panel["context"] is None:
                 repair_hint = ("No usable pause context for this run; "
                                "edit the YAML below.")
-            elif panel["reason"] != "step_failed":
+            elif panel["reason"] not in ("step_failed", "download_failed"):
                 repair_hint = (
                     f"This pause is a "
                     f"{panel['reason'] or 'pause without a reason'}, "
                     "not a step failure; the candidate picker does not "
                     "apply - edit the YAML below.")
-            elif repair_target(old_data, panel["step_number"]) is None:
-                repair_hint = ("The failed step cannot be "
-                               "candidate-repaired (missing from the "
-                               "recipe, a nested step, or no locator "
-                               "prefix); edit the YAML below.")
-            elif not panel["candidates"]:
-                repair_hint = ("No candidate elements in the pause "
-                               "context; edit the YAML below.")
+            else:
+                target_step_no = resolve_repair_step_number(
+                    old_data, panel["step_number"], panel["reason"])
+                if target_step_no is None:
+                    repair_hint = ("The failed step cannot be "
+                                   "candidate-repaired (missing from the "
+                                   "recipe, a nested step, or no locator "
+                                   "prefix); edit the YAML below.")
+                elif not panel["candidates"]:
+                    repair_hint = ("No candidate elements in the pause "
+                                   "context; edit the YAML below.")
 
-        def on_use(candidate: dict) -> None:
+        def on_use(candidate: dict, *, locator_override: dict | None = None) -> None:
             """The candidate row's **Use** (M3 S2.3, decision 7): the
             editor's current YAML is parsed and the failed step's
-            locator prefix is replaced with the candidate's locator
-            (``apply_candidate_to_step``); the editor reloads with the
-            rewritten YAML (the operator can fine-tune - the advanced
-            path), then the existing Validate -> Save flow applies."""
+            locator prefix (and any matching steps in the same service)
+            is replaced with the candidate's locator."""
             try:
                 doc = yaml.safe_load(editor.value)
             except yaml.YAMLError as e:
                 set_result(f"invalid YAML in the editor: {str(e).strip()}",
                            False)
                 return
-            new_doc = apply_candidate_to_step(doc, panel["step_number"],
-                                              candidate["locator"])
+            loc = locator_override if locator_override is not None else candidate["locator"]
+            include_nested = panel is not None and panel["reason"] == "download_failed"
+            step_no = target_step_no if target_step_no is not None else panel["step_number"]
+            new_doc, changed_steps = _apply_candidate_with_step_numbers(
+                doc, step_no, loc, include_nested=include_nested)
             if new_doc is None:
                 set_result("The candidate does not apply to the current "
                            "editor content; edit the YAML directly.",
@@ -801,12 +1462,17 @@ def register_recipe_editor(db: Database, orchestrator: Orchestrator) -> None:
                 return
             editor.value = yaml.safe_dump(new_doc, sort_keys=False,
                                           width=4096, allow_unicode=True)
-            render_tree()
-            set_result(f"Step {panel['step_number']} locator replaced with "
-                       f"{candidate['locator_type']}; review, then "
-                       "Validate and Save.", True)
+            is_live = (
+                repair_run is not None
+                and run_state(repair_run, control_sock_alive(repair_run)) == "waiting"
+            )
+            next_action = "Save & Resume Run" if is_live else "Save"
+            msg = f"Updated {_format_step_list(changed_steps)} — click {next_action}."
+            set_result(msg, True)
+            refresh_contribute(editor.value)
+            ui.notify(msg, type="positive")
 
-        async def on_test(candidate: dict, result_label) -> None:
+        async def on_test(candidate: dict, result_label, row_el=None) -> None:
             """The candidate row's **Test** (D1): one blocking
             ``locator_test`` request in a worker thread; the result
             renders inline in the row (counts and a boolean only - the
@@ -831,18 +1497,24 @@ def register_recipe_editor(db: Database, orchestrator: Orchestrator) -> None:
                 result_label.set_text("test failed: no result")
                 result_label.classes(replace="text-sm text-slate-400")
             elif matches == 0:
-                result_label.set_text("0 matches")
-                result_label.classes(replace="text-sm text-red-400")
+                result_label.set_text("No match on current page")
+                result_label.classes(replace="text-sm text-rose-400")
+                if row_el is not None:
+                    row_el.classes(add="opacity-50")
             elif matches == 1:
                 if visible:
-                    result_label.set_text("1 match, visible")
-                    result_label.classes(replace="text-sm text-green-400")
+                    result_label.set_text("Matches 1 element")
+                    result_label.classes(replace="text-sm text-emerald-400")
                 else:
-                    result_label.set_text("1 match, hidden")
+                    result_label.set_text("Matches 1 element (hidden)")
                     result_label.classes(replace="text-sm text-amber-300")
+                if row_el is not None:
+                    row_el.classes(remove="opacity-50")
             else:
-                result_label.set_text(f"{matches} matches (ambiguous)")
+                result_label.set_text(f"Matches {matches} elements (uses first)")
                 result_label.classes(replace="text-sm text-amber-300")
+                if row_el is not None:
+                    row_el.classes(remove="opacity-50")
 
         if panel is not None:
             live = run_state(repair_run, control_sock_alive(repair_run)) \
@@ -857,9 +1529,24 @@ def register_recipe_editor(db: Database, orchestrator: Orchestrator) -> None:
                 ui.label(f"Failure (run {repair_run['id']})") \
                     .classes("text-rose-300 text-h6") \
                     .mark("recipe-failure-title")
+                if repair_hint is None and panel["candidates"]:
+                    ui.label(
+                        _plain_repair_guide(
+                            step_no, panel["step"], panel["error"], live=live)
+                    ).classes(
+                        "text-sm text-slate-100 bg-slate-900/60 border "
+                        "border-slate-700 rounded px-3 py-2 w-full"
+                    ).mark("recipe-repair-guide")
+                shot_img = None
                 if panel["shot_url"]:
-                    ui.image(panel["shot_url"]).classes("max-h-[24rem]") \
+                    shot_img = ui.image(panel["shot_url"]) \
+                        .classes("max-h-[24rem] cursor-crosshair") \
                         .mark("recipe-failure-shot")
+                    if panel["candidates"]:
+                        ui.label(
+                            "Tip: click an element on the screenshot to "
+                            "highlight its candidate below."
+                        ).classes("text-xs text-slate-400")
                 if panel["step"] is not None:
                     ui.label(step_label).classes("text-rose-300") \
                         .mark("recipe-failure-step")
@@ -868,8 +1555,9 @@ def register_recipe_editor(db: Database, orchestrator: Orchestrator) -> None:
                             "text-sm font-mono text-slate-300") \
                             .mark("recipe-failure-locator")
                 if panel["error"]:
-                    ui.label(f"Error: {panel['error']}").classes(
-                        "text-rose-400").mark("recipe-failure-error")
+                    ui.label(
+                        f"Error: {_format_failure_error(panel['error'])}"
+                    ).classes("text-rose-400").mark("recipe-failure-error")
                 probe_text = _locator_probe_text(panel["locator_probe"])
                 if probe_text:
                     ui.label(probe_text).classes(
@@ -881,29 +1569,107 @@ def register_recipe_editor(db: Database, orchestrator: Orchestrator) -> None:
                 if repair_hint:
                     ui.label(repair_hint).classes("text-slate-400") \
                         .mark("recipe-repair-hint")
-                for cand in panel["candidates"]:
-                    with ui.row().classes("items-center gap-2") \
-                            .mark("recipe-candidate-row"):
-                        ui.label(
-                            f"{cand['n']} · {cand['role']} · "
-                            f"{cand['name']} ({cand['locator_type']})"
-                        ).classes("text-sm").mark("recipe-candidate")
-                        use_btn = ui.button(icon="check").props("no-caps dense") \
+                cand_rows: list[tuple] = []
+                show_all_state = {"open": False}
+                primary_cands, footer_cands = _rank_and_group_candidates(
+                    panel["candidates"], panel["step"])
+                collapse_secondary = len(panel["candidates"]) > 5
+
+                def _apply_cand_visibility(q: str) -> None:
+                    q_l = (q or "").strip().lower()
+                    for row_el, hay, is_footer, _cand, _btn in cand_rows:
+                        if q_l:
+                            row_el.set_visibility(q_l in hay)
+                        else:
+                            row_el.set_visibility(
+                                not is_footer or not collapse_secondary
+                                or show_all_state["open"])
+
+                if panel["candidates"]:
+                    cand_filter = ui.input(
+                        placeholder="Filter candidates (e.g. E-Mail, "
+                                    "Passwort, textbox)...",
+                    ).props("dense outlined clearable").classes("w-full max-w-md") \
+                        .mark("recipe-candidate-filter")
+
+                    def _filter_candidates(e) -> None:
+                        _apply_cand_visibility(e.value or "")
+
+                    cand_filter.on_value_change(_filter_candidates)
+
+                action_kind = _extract_step_action(panel["step"])
+                expected_roles = (
+                    _FILL_ROLES if action_kind == "fill"
+                    else (_CLICK_ROLES if action_kind == "click" else frozenset())
+                )
+                auto_verify_targets: list[tuple[dict, object, object]] = []
+                recommended_shown = {"done": False}
+
+                def _render_cand_row(cand: dict, *, is_footer: bool) -> None:
+                    cand_text = (
+                        f"{cand['n']} · {cand['role']} · "
+                        f"{cand['name']} ({cand['locator_type']})"
+                    )
+                    role_match = (
+                        not is_footer
+                        and (not expected_roles
+                             or str(cand.get("role") or "").strip().lower() in expected_roles)
+                    )
+                    is_recommended = role_match and not recommended_shown["done"]
+                    if is_recommended:
+                        recommended_shown["done"] = True
+                    with ui.row().classes(
+                            "items-center gap-2 rounded px-2 py-1 flex-wrap"
+                            + (" bg-emerald-500/10 border border-emerald-500/30"
+                               if is_recommended else "")) \
+                            .mark("recipe-candidate-row") as crow:
+                        if is_footer and collapse_secondary:
+                            crow.set_visibility(False)
+                        if is_recommended:
+                            ui.badge("Recommended", color="positive") \
+                                .props("outline") \
+                                .mark("recipe-candidate-recommended")
+                        ui.label(cand_text).classes("text-sm") \
+                            .mark("recipe-candidate")
+                        if is_recommended:
+                            ui.label(_recommendation_reason(cand.get("locator_type"))) \
+                                .classes("text-xs text-emerald-300") \
+                                .mark("recipe-candidate-reason")
+                        use_btn = ui.button("Use", icon="check") \
+                            .props("no-caps dense color=primary") \
                             .mark(f"recipe-use-{cand['n']}")
                         with use_btn:
-                            ui.tooltip("Use this candidate's locator")
-                        test_btn = ui.button(icon="science") \
-                            .props("no-caps dense") \
+                            ui.tooltip("Replace the failed step (and matching steps) with this element")
+                        gen = generalize_download_candidate(cand)
+                        if gen is not None and repair_hint is None:
+                            gen_loc, gen_label = gen
+                            newest_btn = ui.button(
+                                "Use newest match", icon="auto_awesome",
+                            ).props("no-caps dense outline color=positive") \
+                                .mark(f"recipe-use-newest-{cand['n']}")
+                            with newest_btn:
+                                ui.tooltip(
+                                    f"Matches the newest {gen_label} link on future runs."
+                                )
+                            newest_btn.on(
+                                "click",
+                                lambda _e, c=cand, gl=gen_loc: on_use(
+                                    c, locator_override=gl),
+                            )
+                        test_btn = ui.button("Test", icon="science") \
+                            .props("no-caps dense" + (" outline" if live else " flat")) \
                             .mark(f"recipe-test-{cand['n']}")
                         with test_btn:
-                            ui.tooltip("Resolve this candidate on the "
-                                       "live page")
+                            ui.tooltip("Verify on the live page (available while paused)")
                         test_label = ui.label("").classes("text-sm") \
                             .mark(f"recipe-test-result-{cand['n']}")
+                        cand_rows.append((crow, cand_text.lower(), is_footer, cand, use_btn))
+                        if not is_footer and len(auto_verify_targets) < 3:
+                            auto_verify_targets.append((cand, test_label, crow))
                         if live:
                             test_btn.on("click",
-                                        lambda _e, c=cand, t=test_label:
-                                            on_test(c, t))
+                                        lambda _e, c=cand, t=test_label, r=crow:
+                                            on_test(c, t, r))
                         else:
                             test_btn.disable()
                         if repair_hint is None:
@@ -912,75 +1678,208 @@ def register_recipe_editor(db: Database, orchestrator: Orchestrator) -> None:
                         else:
                             use_btn.disable()
 
-        with ui.row().classes("w-full gap-4 items-start"):
-            with ui.column().classes("w-72 shrink-0 gap-2"):
-                ui.label("Step tree").classes("text-subtitle1")
-                tree_body = ui.column().classes("w-full gap-1 text-sm")
-            with ui.column().classes("flex-grow items-start gap-2"):
-                # The proposal (manual mode 3f) preloads over the
-                # current recipe; the editor stays fully editable
-                # either way.
-                editor = ui.codemirror(
-                    value=proposal_text if proposal_text is not None
-                    else text or "",
-                    language="YAML"
-                ).classes("w-full h-[480px]").mark("recipe-editor")
-                editor.set_theme("oneDark")
-                result_label = ui.label().mark("recipe-result")
-                # The goto-first repair offer (Step 8): shown only while
-                # the gate fails with the goto contract error.
-                goto_card = ui.card().classes(
-                    "w-full border border-slate-800 bg-amber-500/10") \
-                    .mark("recipe-goto-repair")
-                with goto_card:
-                    ui.label("Missing goto").classes(
-                        "text-amber-300 text-h6") \
-                        .mark("recipe-goto-repair-title")
-                    ui.label(
-                        "The first step of a service block must be a "
-                        "goto (the run opens a blank page). Enter the "
-                        "service page URL - the vault item's login URI "
-                        "is prefilled - to prepend it as step 1."
-                    ).classes("text-slate-400")
-                    with ui.row().classes("w-full items-center gap-2"):
-                        goto_url_input = ui.input(
-                            "Goto URL",
-                            placeholder="https://portal.example/login") \
-                            .classes("flex-grow font-mono") \
-                            .mark("recipe-goto-url")
-                        goto_btn = ui.button("Prepend goto") \
-                            .props("no-caps dense color=primary") \
-                            .mark("recipe-goto-prepend")
-                goto_card.visible = False
-                # Icon actions (hover tooltips carry the action text).
-                with ui.row().classes("gap-2"):
-                    validate_btn = ui.button(icon="check_circle") \
-                        .mark("recipe-validate")
-                    with validate_btn:
-                        ui.tooltip("Validate recipe")
-                    save_btn = ui.button(icon="save").mark("recipe-save") \
-                        .props("color=primary")
-                    with save_btn:
-                        ui.tooltip("Save (validates first)")
-                run_section = ui.column().classes("w-full")
+                for cand in primary_cands:
+                    _render_cand_row(cand, is_footer=False)
+                if footer_cands and collapse_secondary:
+                    toggle_btn = ui.button(
+                        f"More options ({len(footer_cands)})",
+                        icon="expand_more",
+                    ).props("no-caps flat dense size=sm") \
+                        .mark("recipe-candidate-show-all")
 
-        def render_tree() -> None:
-            """Re-parse the editor content into the step-tree sidebar;
-            a YAML parse failure is marked instead of rendered."""
-            tree_body.clear()
-            with tree_body:
-                try:
-                    doc = yaml.safe_load(editor.value)
-                except yaml.YAMLError as e:
-                    ui.label(f"(YAML parse error: {str(e).strip()})").classes(
-                        "text-rose-400").mark("recipe-tree-error")
-                    return
-                steps = parse_steps(doc)
-                if not steps:
-                    ui.label("(no steps)").classes("text-slate-400")
-                    return
-                for step in steps:
-                    _render_step(tree_body, step)
+                    def _toggle_footer(_e=None) -> None:
+                        show_all_state["open"] = not show_all_state["open"]
+                        toggle_btn.set_text(
+                            "Hide more options"
+                            if show_all_state["open"]
+                            else f"More options ({len(footer_cands)})"
+                        )
+                        _apply_cand_visibility("")
+
+                    toggle_btn.on("click", _toggle_footer)
+                for cand in footer_cands:
+                    _render_cand_row(cand, is_footer=True)
+
+                if live and auto_verify_targets:
+                    async def _auto_verify_top() -> None:
+                        run_row = db.get_run(run_id)
+                        if run_row is None or not run_row["control_sock"]:
+                            return
+                        for c, lbl, crow in auto_verify_targets:
+                            try:
+                                await on_test(c, lbl, crow)
+                            except Exception:
+                                pass
+
+                    ui.timer(0.1, _auto_verify_top, once=True)
+
+                if shot_img is not None and cand_rows:
+                    def _on_shot_click(e) -> None:
+                        args = e.args if isinstance(e.args, dict) else {}
+                        ox = args.get("x")
+                        oy = args.get("y")
+                        if ox is None or oy is None:
+                            return
+                        best = None
+                        best_btn = None
+                        best_area = float("inf")
+                        for row_el, _hay, _is_f, c, ubtn in cand_rows:
+                            rect = c.get("rect")
+                            if not isinstance(rect, dict):
+                                continue
+                            rx = rect.get("x", 0)
+                            ry = rect.get("y", 0)
+                            rw = rect.get("w", rect.get("width", 0))
+                            rh = rect.get("h", rect.get("height", 0))
+                            if rw <= 0 or rh <= 0:
+                                continue
+                            if rx <= ox <= rx + rw and ry <= oy <= ry + rh:
+                                area = rw * rh
+                                if area < best_area:
+                                    best_area = area
+                                    best = row_el
+                                    best_btn = ubtn
+                        for row_el, _hay, _is_f, _c, ubtn in cand_rows:
+                            row_el.classes(remove="bg-sky-500/25 ring-1 ring-sky-400")
+                            ubtn.classes(remove="ring-2 ring-emerald-400")
+                        if best is not None:
+                            best.set_visibility(True)
+                            best.classes(add="bg-sky-500/25 ring-1 ring-sky-400")
+                            if best_btn is not None:
+                                best_btn.classes(add="ring-2 ring-emerald-400")
+                            ui.run_javascript(
+                                f"document.getElementById('c{best.id}')"
+                                "?.scrollIntoView({behavior:'smooth',block:'center'})"
+                            )
+
+                    shot_img.on(
+                        "click",
+                        _on_shot_click,
+                        js_handler=(
+                            "(e) => {"
+                            " const img = e.currentTarget.querySelector('img') || e.target;"
+                            " if (!img || !img.clientWidth || !img.naturalWidth) return;"
+                            " const r = img.getBoundingClientRect();"
+                            " const sx = img.naturalWidth / r.width;"
+                            " const sy = img.naturalHeight / r.height;"
+                            " emit({x: (e.clientX - r.left) * sx, y: (e.clientY - r.top) * sy});"
+                            "}"
+                        ),
+                    )
+
+        with ui.column().classes("w-full min-w-0 items-start gap-2"):
+            # The proposal (manual mode 3f) preloads over the
+            # current recipe; the editor stays fully editable
+            # either way.
+            editor = ui.codemirror(
+                value=proposal_text if proposal_text is not None
+                else text or "",
+                language="YAML"
+            ).classes("w-full h-[calc(100vh-22rem)] min-h-[220px] max-h-[480px]").mark("recipe-editor")
+            editor.set_theme("oneDark")
+            result_label = ui.label().mark("recipe-result")
+            warnings_box = ui.column().classes("w-full gap-1") \
+                .mark("recipe-warnings")
+            # The goto-first repair offer (Step 8): shown only while
+            # the gate fails with the goto contract error.
+            goto_card = ui.card().classes(
+                "w-full border border-slate-800 bg-amber-500/10") \
+                .mark("recipe-goto-repair")
+            with goto_card:
+                ui.label("Missing goto").classes(
+                    "text-amber-300 text-h6") \
+                    .mark("recipe-goto-repair-title")
+                ui.label(
+                    "The first step of a service block must be a "
+                    "goto (the run opens a blank page). Enter the "
+                    "service page URL - the vault item's login URI "
+                    "is prefilled - to prepend it as step 1."
+                ).classes("text-slate-400")
+                with ui.row().classes("w-full items-center gap-2"):
+                    goto_url_input = ui.input(
+                        "Goto URL",
+                        placeholder="https://portal.example/login") \
+                        .classes("flex-grow font-mono") \
+                        .mark("recipe-goto-url")
+                    goto_btn = ui.button("Prepend goto") \
+                        .props("no-caps dense color=primary") \
+                        .mark("recipe-goto-prepend")
+            goto_card.visible = False
+            with ui.row().classes("gap-2 items-center flex-wrap"):
+                validate_btn = ui.button("Validate", icon="check_circle") \
+                    .props("no-caps").mark("recipe-validate")
+                with validate_btn:
+                    ui.tooltip("Validate recipe")
+                save_btn = ui.button("Save", icon="save") \
+                    .props("no-caps color=primary").mark("recipe-save")
+                with save_btn:
+                    ui.tooltip("Save (validates first)")
+                save_resume_btn = None
+                if repair_run is not None and control_sock_alive(repair_run):
+                    save_resume_btn = ui.button(
+                        "Save & Resume Run", icon=ACTION_ICONS["resume"],
+                    ).props("no-caps color=positive") \
+                        .mark("recipe-save-resume")
+                service_tasks = [
+                    t for t in db.list_tasks() if t["service"] == service
+                ]
+                if service_tasks:
+                    target_task = service_tasks[0]
+                    if repair_run is not None:
+                        for t in service_tasks:
+                            if t["id"] == repair_run["task_id"]:
+                                target_task = t
+                                break
+
+                    async def on_test_run(_e=None,
+                                          tid=target_task["id"]) -> None:
+                        prev_runs = db.list_runs(tid)
+                        prev_id = prev_runs[0]["id"] if prev_runs else 0
+                        started = await orchestrator.start_run(tid)
+                        if not started:
+                            ui.notify(
+                                "Not started (already running/waiting?)",
+                                type="warning")
+                            return
+                        ui.notify("Test run started", type="positive")
+                        for _ in range(25):
+                            cur_runs = db.list_runs(tid)
+                            if cur_runs and cur_runs[0]["id"] > prev_id:
+                                ui.navigate.to(f"/runs/{cur_runs[0]['id']}")
+                                return
+                            await asyncio.sleep(0.1)
+
+                    async def on_rerecord(_e=None,
+                                          tid=target_task["id"]) -> None:
+                        prev_runs = db.list_runs(tid)
+                        prev_id = prev_runs[0]["id"] if prev_runs else 0
+                        started = await orchestrator.start_run(
+                            tid, manual=True)
+                        if not started:
+                            ui.notify(
+                                "Not started (already running/waiting?)",
+                                type="warning")
+                            return
+                        ui.notify(
+                            "Manual capture started — finish the "
+                            "session to review the proposal",
+                            type="positive")
+                        for _ in range(25):
+                            cur_runs = db.list_runs(tid)
+                            if cur_runs and cur_runs[0]["id"] > prev_id:
+                                ui.navigate.to(f"/runs/{cur_runs[0]['id']}")
+                                return
+                            await asyncio.sleep(0.1)
+
+                    ui.button(
+                        "Test run", icon=ACTION_ICONS["run"],
+                        on_click=on_test_run,
+                    ).props("no-caps outline").mark("recipe-test-run")
+                    ui.button(
+                        "Re-record", icon="fiber_manual_record",
+                        on_click=on_rerecord,
+                    ).props("no-caps outline").mark("recipe-rerecord")
+            run_section = ui.column().classes("w-full")
 
         def set_result(message: str, ok: bool) -> None:
             result_label.text = message
@@ -1003,9 +1902,44 @@ def register_recipe_editor(db: Database, orchestrator: Orchestrator) -> None:
                     goto_url_input.value = url
             goto_card.visible = True
 
+        def render_warnings(doc) -> None:
+            warnings_box.clear()
+            warns = _semantic_warnings(doc)
+            if not warns:
+                return
+            with warnings_box:
+                for w in warns:
+                    ui.label(f"Warning: {w}").classes(
+                        "text-xs text-amber-300") \
+                        .mark("recipe-warning-item")
+                updated_login, login_steps = mark_legacy_login_steps_graceful(doc)
+                if updated_login is not None and login_steps:
+                    def _on_mark_graceful(_e=None, udoc=updated_login,
+                                          steps_changed=login_steps) -> None:
+                        editor.value = yaml.safe_dump(
+                            udoc, sort_keys=False, width=4096,
+                            allow_unicode=True)
+                        ok2, err2, data2 = validate_recipe(editor.value)
+                        set_result(
+                            f"Marked {_format_step_list(steps_changed)} graceful."
+                            if ok2 else err2,
+                            ok2,
+                        )
+                        render_warnings(data2 if ok2 else None)
+                        refresh_contribute(editor.value)
+
+                    ui.button(
+                        "Mark login steps graceful",
+                        icon="shield",
+                        on_click=_on_mark_graceful,
+                    ).props("no-caps dense outline color=warning") \
+                        .mark("recipe-mark-login-graceful")
+
         def on_validate(_e=None) -> None:
-            ok, error, _data = validate_recipe(editor.value)
+            ok, error, data = validate_recipe(editor.value)
             set_result("Valid." if ok else error, ok)
+            render_warnings(data if ok else None)
+            refresh_contribute(editor.value)
             show_goto_repair(not ok and is_goto_contract_error(error))
 
         def on_prepend_goto(_e=None) -> None:
@@ -1034,9 +1968,9 @@ def register_recipe_editor(db: Database, orchestrator: Orchestrator) -> None:
                 return
             editor.value = yaml.safe_dump(new_doc, sort_keys=False,
                                           width=4096, allow_unicode=True)
-            render_tree()
             ok, error, _data = validate_recipe(editor.value)
             set_result("Valid." if ok else error, ok)
+            refresh_contribute(editor.value)
             show_goto_repair(not ok and is_goto_contract_error(error))
 
         def build_run_section() -> None:
@@ -1052,7 +1986,7 @@ def register_recipe_editor(db: Database, orchestrator: Orchestrator) -> None:
                 with ui.row().classes("gap-2"):
                     for task in current:
                         btn = ui.button(task["user"] or "—",
-                                        icon="play_arrow").mark("recipe-run-now")
+                                        icon=ACTION_ICONS["run"]).mark("recipe-run-now")
 
                         async def on_run(_e=None, tid=task["id"],
                                          label=task["user"] or "—") -> None:
@@ -1064,22 +1998,24 @@ def register_recipe_editor(db: Database, orchestrator: Orchestrator) -> None:
 
                         btn.on("click", on_run)
 
-        def on_save(_e=None) -> None:
+        def on_save(_e=None) -> bool:
             """Save = validate -> save_recipe -> git_commit (when
             enabled). Validation failure writes nothing."""
             ok, error, new_data = validate_recipe(editor.value)
             if not ok:
                 set_result(error, False)
+                render_warnings(None)
                 show_goto_repair(is_goto_contract_error(error))
                 ui.notify("Recipe does not validate; nothing saved",
                           type="negative")
-                return
+                return False
             show_goto_repair(False)
+            render_warnings(new_data)
             ok, error = save_recipe(save_path, editor.value)
             if not ok:
                 set_result(error, False)
                 ui.notify(error, type="negative")
-                return
+                return False
             summary = _commit_summary(old_data, new_data)
             if (db.get_setting("git_commit_enabled") or "").strip().lower() \
                     in _TRUTHY:
@@ -1090,14 +2026,33 @@ def register_recipe_editor(db: Database, orchestrator: Orchestrator) -> None:
                 else:
                     set_result(f"Saved, but git commit failed: {out}", False)
                     ui.notify(f"Git commit failed: {out}", type="negative")
-                    return
+                    return False
             else:
                 set_result(f"Saved {save_path.name}.", True)
-            render_tree()
             build_run_section()
+            refresh_contribute(None)
+            return True
 
-        editor.on_value_change(render_tree)
+        async def on_save_and_resume(_e=None) -> None:
+            if not on_save():
+                return
+            if repair_run is None or not repair_run["control_sock"]:
+                return
+            try:
+                await asyncio.to_thread(
+                    send_action, repair_run["control_sock"], "resume")
+            except ControlError as e:
+                ui.notify(f"Saved, but resume failed: {e}", type="warning")
+                return
+            ui.notify("Saved and resumed run")
+            ui.navigate.to(f"/runs/{repair_run['id']}")
+
         validate_btn.on("click", on_validate)
         save_btn.on("click", on_save)
+        if save_resume_btn is not None:
+            save_resume_btn.on("click", on_save_and_resume)
         goto_btn.on("click", on_prepend_goto)
-        render_tree()
+        if proposal_text is not None:
+            _ok, _err, _pdata = validate_recipe(editor.value)
+            if _ok:
+                render_warnings(_pdata)

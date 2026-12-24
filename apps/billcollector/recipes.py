@@ -14,8 +14,11 @@ unvalidated text is refused at the write site).
 """
 
 import copy
+import hashlib
 import os
+import re
 import tempfile
+from datetime import datetime
 from pathlib import Path
 
 import jsonschema
@@ -27,6 +30,10 @@ from .methods import validate_method_recipe
 from .notice import validate_notice_recipe
 from .recipe_safety import validate_control_words, validate_safety_method_surface
 from .variables import validate_variable_recipe
+
+#: Integer recipe contract version; bump only when a recipe uses runner
+#: capabilities that older BillCollector instances cannot execute.
+RECIPE_SCHEMA_VERSION = 1
 
 
 def _error_location(data, path):
@@ -322,14 +329,12 @@ def _locator_prefix_len(step) -> int:
     return count
 
 
-def _find_repair_step(recipe_data, step_number):
-    """The top-level step ``step_number`` can be candidate-repaired:
-    ``(service_index, step_index, step)``; None otherwise (a non-recipe
-    document, a non-int step number, the number missing from the
-    top-level steps - nested ``expect_download`` steps are never
-    repaired - or a step with no locator prefix). The first step with
-    the number decides, so a prefix-less step is never skipped for a
-    later same-numbered step."""
+def _find_repair_step(recipe_data, step_number, *, include_nested: bool = False):
+    """The step ``step_number`` can be candidate-repaired:
+    ``(service_index, step_index, nested_index, step)`` when
+    ``include_nested=True``, or ``(service_index, step_index, step)``
+    when ``include_nested=False`` (default, top-level steps only); None
+    otherwise."""
     if not isinstance(recipe_data, dict):
         return None
     if isinstance(step_number, bool) or not isinstance(step_number, int):
@@ -338,10 +343,56 @@ def _find_repair_step(recipe_data, step_number):
         if not isinstance(service, dict):
             continue
         for step_index, step in enumerate(service.get("steps") or []):
-            if isinstance(step, dict) and step.get("step") == step_number:
+            if not isinstance(step, dict):
+                continue
+            if step.get("step") == step_number:
                 if _locator_prefix_len(step) > 0:
+                    if include_nested:
+                        return service_index, step_index, None, step
                     return service_index, step_index, step
                 return None
+            if include_nested:
+                for nested_index, child in enumerate(step.get("steps") or []):
+                    if isinstance(child, dict) and child.get("step") == step_number:
+                        if _locator_prefix_len(child) > 0:
+                            return service_index, step_index, nested_index, child
+                        return None
+    return None
+
+
+def resolve_repair_step_number(recipe_data, step_number, reason=None):
+    """Resolve the repairable step number for a pause.
+
+    For ``step_failed``, returns ``step_number`` if it is a top-level
+    repairable step. For ``download_failed``, if ``step_number`` is an
+    ``expect_download`` wrapper, returns the first nested child step
+    number that carries a locator prefix."""
+    if not isinstance(recipe_data, dict):
+        return None
+    if isinstance(step_number, bool) or not isinstance(step_number, int):
+        return None
+    if reason == "download_failed":
+        for service in recipe_data.get("services") or []:
+            if not isinstance(service, dict):
+                continue
+            for step in service.get("steps") or []:
+                if not isinstance(step, dict) or step.get("step") != step_number:
+                    continue
+                methods = [
+                    m.get("method") for m in (step.get("methods") or [])
+                    if isinstance(m, dict)
+                ]
+                if "expect_download" in methods:
+                    for child in step.get("steps") or []:
+                        if (isinstance(child, dict)
+                                and isinstance(child.get("step"), int)
+                                and not isinstance(child.get("step"), bool)
+                                and _locator_prefix_len(child) > 0):
+                            return child["step"]
+                return None
+        return None
+    if _find_repair_step(recipe_data, step_number) is not None:
+        return step_number
     return None
 
 
@@ -358,7 +409,8 @@ def repair_target(recipe_data, step_number):
     return found[2] if found is not None else None
 
 
-def apply_candidate_to_step(recipe_data, step_number, candidate):
+def apply_candidate_to_step(recipe_data, step_number, candidate, *,
+                            include_nested: bool = False):
     """Replace a step's locator prefix with a scan candidate (M3 S2.2).
 
     The pure core of the recipe repair flow (decision 7): the step's
@@ -375,9 +427,8 @@ def apply_candidate_to_step(recipe_data, step_number, candidate):
     YAML (the advanced path).
 
     ``recipe_data`` is the parsed recipe document (the ``services``
-    list); ``step_number`` the top-level step number (the pause
-    context's ``step_number``); ``candidate`` the scan entry's
-    ``locator`` dict (``locatorType`` + ``arguments``).
+    list); ``step_number`` the step number; ``candidate`` the scan
+    entry's ``locator`` dict (``locatorType`` + ``arguments``).
 
     Returns a new document (the input is never mutated) or ``None``
     when not applicable (the picker's YAML-path hint): a malformed
@@ -386,14 +437,26 @@ def apply_candidate_to_step(recipe_data, step_number, candidate):
     entry = _candidate_method_entry(candidate)
     if entry is None:
         return None
-    found = _find_repair_step(recipe_data, step_number)
+    found = _find_repair_step(recipe_data, step_number,
+                              include_nested=include_nested)
     if found is None:
         return None
-    service_index, step_index, step = found
-    methods = step.get("methods") or []
     document = copy.deepcopy(recipe_data)
-    new_step = document["services"][service_index]["steps"][step_index]
-    new_step["methods"] = [entry] + methods[_locator_prefix_len(step):]
+    if include_nested:
+        service_index, step_index, nested_index, step = found
+        methods = step.get("methods") or []
+        if nested_index is None:
+            new_step = document["services"][service_index]["steps"][step_index]
+        else:
+            new_step = document["services"][service_index]["steps"][step_index]["steps"][nested_index]
+    else:
+        service_index, step_index, step = found
+        methods = step.get("methods") or []
+        new_step = document["services"][service_index]["steps"][step_index]
+    prefix = [entry]
+    if isinstance(candidate, dict) and candidate.get("first"):
+        prefix.append({"method": "first"})
+    new_step["methods"] = prefix + methods[_locator_prefix_len(step):]
     return document
 
 
@@ -497,3 +560,281 @@ def save_recipe(path, text: str) -> tuple:
                 pass
         return False, f"cannot write recipe: {e}"
     return True, None
+
+
+_EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
+_IBAN_RE = re.compile(r"\b[A-Z]{2}\d{2}[A-Z0-9]{11,30}\b")
+_LONG_DIGITS_RE = re.compile(r"\b\d{9,}\b")
+_LITERAL_DATE_RE = re.compile(
+    r"\b(?:\d{8}|\d{4}-\d{2}-\d{2}|\d{2}\.\d{2}\.\d{4})\b")
+_TEMPLATE_VAL_RE = re.compile(r"^\{\{[A-Z0-9_]+\}\}$")
+
+
+def _step_fills_credentials_doc(step: dict) -> bool:
+    cred_vals = {"{{USERNAME}}", "{{PASSWORD}}"}
+    for m in (step.get("methods") or []):
+        if isinstance(m, dict) and m.get("method") == "fill":
+            args = m.get("arguments") or []
+            vals = [a.get("value") for a in args if isinstance(a, dict)]
+            if any(v in cred_vals for v in vals):
+                return True
+    return False
+
+
+def semantic_warnings(doc) -> list[str]:
+    """Non-blocking semantic warnings for common recipe pitfalls."""
+    warnings: list[str] = []
+    if not isinstance(doc, dict):
+        return warnings
+    cred_vals = {"{{USERNAME}}", "{{PASSWORD}}", "{{OTP}}"}
+    for svc in doc.get("services") or []:
+        if not isinstance(svc, dict):
+            continue
+        steps = svc.get("steps") or []
+        saw_wait_user = False
+        has_unprotected_login = False
+        for step in steps:
+            if not isinstance(step, dict):
+                continue
+            step_no = step.get("step", "?")
+            methods = [m.get("method") for m in (step.get("methods") or [])
+                       if isinstance(m, dict)]
+            if "login" not in methods and not step.get("graceful") \
+                    and _step_fills_credentials_doc(step):
+                has_unprotected_login = True
+            if "expect_download" in methods:
+                nested = step.get("steps") or []
+                nested_methods = [
+                    m.get("method")
+                    for ns in nested if isinstance(ns, dict)
+                    for m in (ns.get("methods") or [])
+                    if isinstance(m, dict)
+                ]
+                if nested_methods and set(nested_methods) == {"goto"}:
+                    warnings.append(
+                        f"Step {step_no}: expect_download wraps only a goto "
+                        "— most portals require clicking a download link.")
+            if "wait_user" in methods:
+                saw_wait_user = True
+                continue
+            if saw_wait_user and "fill" in methods:
+                for m in (step.get("methods") or []):
+                    if isinstance(m, dict) and m.get("method") == "fill":
+                        args = m.get("arguments") or []
+                        vals = [a.get("value") for a in args
+                                if isinstance(a, dict)]
+                        if any(v in cred_vals for v in vals):
+                            warnings.append(
+                                f"Step {step_no}: credential fill follows "
+                                "wait_user — if you already logged in "
+                                "manually, this step may time out.")
+                            break
+            if "goto" in methods or "click" in methods:
+                saw_wait_user = False
+        if has_unprotected_login:
+            warnings.append(
+                "Login steps may fail when the browser profile is already "
+                "signed in — mark them graceful: true or wrap them in a "
+                "login block.")
+    return warnings
+
+
+def _iter_all_methods(data):
+    if not isinstance(data, dict):
+        return
+    for svc in data.get("services") or []:
+        if not isinstance(svc, dict):
+            continue
+
+        def _visit(step):
+            if not isinstance(step, dict):
+                return
+            for m in step.get("methods") or []:
+                if isinstance(m, dict):
+                    yield step, m
+            for child in step.get("steps") or []:
+                yield from _visit(child)
+            if isinstance(step.get("submit"), dict):
+                yield from _visit(step["submit"])
+            for phase in step.get("phases") or []:
+                if isinstance(phase, dict):
+                    for child in phase.get("steps") or []:
+                        yield from _visit(child)
+                    if isinstance(phase.get("submit"), dict):
+                        yield from _visit(phase["submit"])
+
+        for st in svc.get("steps") or []:
+            yield from _visit(st)
+
+
+def sanitization_issues(text: str, data=None) -> list[str]:
+    """Scan recipe YAML text and parsed data for PII, hardcoded secrets, or
+    literal date stamps in locators."""
+    issues: list[str] = []
+    if not text:
+        return issues
+    if _EMAIL_RE.search(text):
+        issues.append("Contains an email address")
+    if _IBAN_RE.search(text):
+        issues.append("Contains an IBAN-like identifier")
+    if _LONG_DIGITS_RE.search(text):
+        issues.append("Contains a long numeric identifier (9+ digits)")
+    if isinstance(data, dict):
+        for step, m in _iter_all_methods(data):
+            mname = str(m.get("method") or "")
+            args = m.get("arguments") or []
+            if mname.startswith("get_by_") or mname == "locator":
+                for arg in args:
+                    if not isinstance(arg, dict):
+                        continue
+                    for val in arg.values():
+                        if isinstance(val, str) and _LITERAL_DATE_RE.search(val):
+                            issues.append(
+                                f"Step {step.get('step', '?')}: literal date "
+                                f"stamp in {mname} locator")
+                            break
+            if mname == "fill":
+                desc = str(step.get("description") or "").lower()
+                is_secret_desc = any(
+                    kw in desc for kw in ("password", "passwort", "secret", "token", "pin")
+                )
+                for arg in args:
+                    if not isinstance(arg, dict) or "value" not in arg:
+                        continue
+                    val = str(arg.get("value") or "").strip()
+                    if is_secret_desc and val and not _TEMPLATE_VAL_RE.match(val):
+                        issues.append(
+                            f"Step {step.get('step', '?')}: hardcoded secret "
+                            "in fill step (use {{PASSWORD}})")
+    return issues
+
+
+def _run_started_sec(value) -> int | None:
+    if not value:
+        return None
+    try:
+        return int(datetime.strptime(str(value)[:19], "%Y-%m-%d %H:%M:%S").timestamp())
+    except (TypeError, ValueError):
+        return None
+
+
+def contribution_readiness(db, service: str, path, *,
+                           catalog_entry: dict | None = None,
+                           text_override: str | None = None) -> dict:
+    """Evaluate the 5 mandatory quality gates before a recipe can be
+    contributed/pushed upstream. When ``text_override`` is provided,
+    schema, semantic, sanitization, and catalog-diff checks run against
+    the live editor buffer, while ``verified_run`` requires the buffer to
+    match the saved on-disk file."""
+    path = Path(path)
+    disk_sha: str | None = None
+    try:
+        disk_sha = hashlib.sha256(path.read_bytes()).hexdigest()
+    except OSError:
+        disk_sha = None
+
+    has_unsaved = False
+    if text_override is not None:
+        text: str | None = text_override
+        ok, error, data = validate_recipe(text_override, check_methods=True)
+        local_sha: str | None = hashlib.sha256(
+            text_override.encode("utf-8")).hexdigest()
+        has_unsaved = disk_sha is None or local_sha != disk_sha
+    else:
+        ok, error, text, data = load_recipe(path, check_methods=True)
+        local_sha = disk_sha
+
+    checks: list[dict] = []
+
+    checks.append({
+        "id": "schema",
+        "label": "Schema valid",
+        "ok": ok,
+        "detail": "Valid recipe schema and methods" if ok else (error or "Invalid recipe"),
+    })
+
+    warns = semantic_warnings(data) if ok else ["Fix schema errors first"]
+    checks.append({
+        "id": "semantic",
+        "label": "Semantic checks clean",
+        "ok": ok and not warns,
+        "detail": "No semantic warnings" if (ok and not warns) else warns[0],
+    })
+
+    pii = sanitization_issues(text or "", data) if text is not None else ["File unreadable"]
+    checks.append({
+        "id": "sanitization",
+        "label": "Sanitization clean",
+        "ok": text is not None and not pii,
+        "detail": "No PII, secrets, or literal dates detected" if (text is not None and not pii) else pii[0],
+    })
+
+    verified_run_id = None
+    verified_at: str | None = None
+    verified_ok = False
+    if has_unsaved:
+        verified_detail = "Unsaved edits — click Save and run a test to verify"
+    else:
+        verified_detail = "No clean automatic success run after the latest edit"
+        try:
+            recipe_mtime = int(path.stat().st_mtime)
+        except OSError:
+            recipe_mtime = None
+        if db is not None and recipe_mtime is not None:
+            task_ids = [t["id"] for t in db.list_tasks() if t["service"] == service]
+            best_run = None
+            best_ts = -1
+            for tid in task_ids:
+                for run in db.list_runs(tid):
+                    if run["result"] != "success":
+                        continue
+                    if run["pause_reason"] is not None:
+                        continue
+                    started = _run_started_sec(run["started_at"])
+                    if started is None or started < recipe_mtime:
+                        continue
+                    if started > best_ts:
+                        best_ts = started
+                        best_run = run
+            if best_run is not None:
+                verified_ok = True
+                verified_run_id = best_run["id"]
+                verified_at = str(best_run["started_at"]) if best_run["started_at"] is not None else None
+                verified_detail = f"Verified by clean automatic run #{verified_run_id}"
+    checks.append({
+        "id": "verified_run",
+        "label": "Clean automatic run proof",
+        "ok": verified_ok,
+        "detail": verified_detail,
+    })
+
+    cat_sha = (
+        str(catalog_entry.get("sha256") or "").strip().lower()
+        if isinstance(catalog_entry, dict) else ""
+    )
+    if local_sha is None:
+        diff_ok = False
+        diff_detail = "Recipe file unreadable"
+    elif not cat_sha:
+        diff_ok = True
+        diff_detail = "New recipe (not yet in upstream catalog)"
+    elif local_sha != cat_sha:
+        diff_ok = True
+        diff_detail = "Differs from upstream catalog"
+    else:
+        diff_ok = False
+        diff_detail = "Identical to upstream catalog (no changes to contribute)"
+    checks.append({
+        "id": "differs_from_catalog",
+        "label": "Differs from upstream catalog",
+        "ok": diff_ok,
+        "detail": diff_detail,
+    })
+
+    return {
+        "ready": all(c["ok"] for c in checks),
+        "checks": checks,
+        "verified_run_id": verified_run_id,
+        "verified_at": verified_at,
+        "local_sha256": local_sha,
+    }

@@ -41,6 +41,7 @@ revalidates on save) or git, and a page refresh revalidates.
 """
 
 import asyncio
+from datetime import datetime
 
 from fastapi import Request
 from nicegui import ui
@@ -134,6 +135,10 @@ ROW_BODY = """
                @click.stop="$event.currentTarget.dispatchEvent(new CustomEvent('rowaction', {detail: {action: 'install', key: props.row.key}, bubbles: true}))">Install</q-btn>
         <q-btn v-else-if="props.row.state === 'update_available'" size="sm"
                @click.stop="$event.currentTarget.dispatchEvent(new CustomEvent('rowaction', {detail: {action: 'update', key: props.row.key, name: props.row.name}, bubbles: true}))">Update</q-btn>
+        <span v-else-if="props.row.state === 'incompatible'" class="inline-flex items-center gap-1">
+          <q-badge color="grey" outline>{{ props.row.compat_reason || 'Incompatible' }}</q-badge>
+          <q-btn size="sm" outline disable>Update</q-btn>
+        </span>
         <a :href="'/?new_task=' + props.row.key" class="no-underline text-sky-400 text-xs">New task</a>
       </span>
       <span v-else class="text-slate-400">—</span>
@@ -182,11 +187,14 @@ def _row(key: str, name: str, link, tasks: int, overlay: bool, valid,
         "origin": None,
         "version": None,
         "state": None,
+        "compat_reason": None,
     }
     if entry is not None:
         row["origin"] = entry.get("origin") or "community"
         row["version"] = str(entry.get("version") or "")
         row["state"] = catalog.row_state(entry)
+        _compat, compat_reason = catalog.is_entry_compatible(entry)
+        row["compat_reason"] = compat_reason
     return row
 
 
@@ -197,13 +205,41 @@ def _validate(path) -> tuple[bool, str]:
     return (ok, (error or "").split("\n")[0])
 
 
-def _evidence(db: Database, task_ids: set[int]) -> tuple[str, str, str, int | None]:
+def _recipe_mtime_sec(path) -> int | None:
+    if path is None:
+        return None
+    try:
+        return int(path.stat().st_mtime)
+    except OSError:
+        return None
+
+
+def _run_started_sec(started_at: str | None) -> int | None:
+    if not started_at:
+        return None
+    try:
+        return int(datetime.strptime(
+            started_at[:19], "%Y-%m-%d %H:%M:%S").timestamp())
+    except ValueError:
+        return None
+
+
+def _evidence(
+    db: Database,
+    task_ids: set[int],
+    recipe_path=None,
+) -> tuple[str, str, str, int | None]:
     """The service's newest conclusive run as
     ``(label, color, date, run_id)``; ``('unverified', 'grey', '', None)``
-    when there is none. ``db.list_runs`` is id-DESC, so the first match
-    is the newest."""
+    when there is none or when ``recipe_path`` was modified after that run
+    started. ``db.list_runs`` is id-DESC, so the first match is the newest."""
+    mtime_sec = _recipe_mtime_sec(recipe_path)
     for run in db.list_runs():
         if run["task_id"] in task_ids and run["result"] in CONCLUSIVE_RESULTS:
+            started_sec = _run_started_sec(run["started_at"])
+            if (mtime_sec is not None and started_sec is not None
+                    and mtime_sec > started_sec):
+                return ("unverified", "grey", "", None)
             label = "verified" if run["result"] == "success" else "failing"
             color = "green" if run["result"] == "success" else "red"
             date = (run["started_at"] or "")[:10]
@@ -284,12 +320,15 @@ def register_recipe_index(db: Database) -> None:
                     key, str(entry.get("name") or key.replace("_", " ")),
                     None, 0, False, None, "", entry))
 
+        paths_by_key = {key: path for key, path, _o in files}
+
         def refresh_evidence() -> None:
             """DB poll (~2 s): re-read only the Last evidence column."""
             for row in rows:
                 task_ids = {t["id"] for t in grouped.get(row["key"], [])}
                 row["evidence"], row["evidence_color"], row["evidence_date"], \
-                    row["evidence_run_id"] = _evidence(db, task_ids)
+                    row["evidence_run_id"] = _evidence(
+                        db, task_ids, paths_by_key.get(row["key"]))
             table.rows = rows
 
         columns = BASE_COLUMNS + (CATALOG_COLUMNS if url is not None else [])

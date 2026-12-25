@@ -66,8 +66,25 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   clean automatic run, and differs-from-catalog) and attaches the version
   trailers above.
 
+### Changed
+
+- Technical log UX: Dashboard and Task-detail raw log views are now presented
+  as collapsed **Technical log** sections. The Dashboard Technical log header
+  names the task and run producing the log and follows whichever task row is
+  clicked (retaining focus when the same row is clicked again to close the
+  Quick-Detail drawer).
+- Recipe editor Quality Checker: when a local recipe is byte-identical to the
+  upstream catalog entry, the catalog-diff gate now renders as a neutral
+  **Up to date with catalog (no changes to contribute)** info line instead of
+  a red failure while still keeping **Contribute / Push** disabled.
+
 ### Fixed
 
+- Technical log level filtering (`classify_level`) now checks the structured
+  Python logger prefix (`%(asctime)s %(name)s %(levelname)s`) before falling
+  back to content markers, so `WARNING` lines containing `"error"` (such as
+  `Client error: 400`) and `INFO` lines mentioning `"errors"` are no longer
+  misclassified as errors.
 - Returning to a manually-paused auto run no longer polls the control socket
   for an unsupported `"status"` action and no longer mounts manual-session
   controls: manual-capture sessions and user-paused auto runs are now

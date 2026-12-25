@@ -113,6 +113,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   not. `max_concurrency` shows an amber **Restart required** badge (it
   takes effect on the next daemon start); every other field applies
   without a restart.
+- Delivery status on the downloads views (`/downloads` and the task
+  detail's downloads section, FR-4.1): the Delivery column now renders a
+  color-coded badge (blue = **downloaded**, orange = **pending
+  delivery**, green = **delivered**, red = **failed delivery (N)**)
+  whose tooltip carries the raw internal state (`staged` / `published` /
+  `consumed` / `failed`), and the per-row retry action is a labeled
+  **Retry** button (refresh icon + text) instead of an icon-only one.
 - Recipe YAML serialization is unified: the capture trainer, the recipe
   editor's auto-fix actions (Use candidate, mark graceful, Prepend goto)
   and the doctor step splice now all emit the catalog's canonical style -

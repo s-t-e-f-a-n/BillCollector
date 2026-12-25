@@ -106,7 +106,7 @@ import yaml
 from fastapi import Request
 from nicegui import ui
 
-from .. import catalog, config, gitcommit
+from .. import catalog, config, gitcommit, recipe_yaml
 from .. import recipes as recipe_mod
 from .. import version as bc_version
 from ..control import ControlClient, ControlError
@@ -1460,8 +1460,7 @@ def register_recipe_editor(db: Database, orchestrator: Orchestrator) -> None:
                            "editor content; edit the YAML directly.",
                            False)
                 return
-            editor.value = yaml.safe_dump(new_doc, sort_keys=False,
-                                          width=4096, allow_unicode=True)
+            editor.value = recipe_yaml.dump_recipe(new_doc)
             is_live = (
                 repair_run is not None
                 and run_state(repair_run, control_sock_alive(repair_run)) == "waiting"
@@ -1916,9 +1915,7 @@ def register_recipe_editor(db: Database, orchestrator: Orchestrator) -> None:
                 if updated_login is not None and login_steps:
                     def _on_mark_graceful(_e=None, udoc=updated_login,
                                           steps_changed=login_steps) -> None:
-                        editor.value = yaml.safe_dump(
-                            udoc, sort_keys=False, width=4096,
-                            allow_unicode=True)
+                        editor.value = recipe_yaml.dump_recipe(udoc)
                         ok2, err2, data2 = validate_recipe(editor.value)
                         set_result(
                             f"Marked {_format_step_list(steps_changed)} graceful."
@@ -1966,8 +1963,7 @@ def register_recipe_editor(db: Database, orchestrator: Orchestrator) -> None:
                 set_result("the edited document is not a recipe with "
                            "service steps; edit the YAML directly.", False)
                 return
-            editor.value = yaml.safe_dump(new_doc, sort_keys=False,
-                                          width=4096, allow_unicode=True)
+            editor.value = recipe_yaml.dump_recipe(new_doc)
             ok, error, _data = validate_recipe(editor.value)
             set_result("Valid." if ok else error, ok)
             refresh_contribute(editor.value)

@@ -18,57 +18,14 @@ Design constraints:
   unaffected when the LLM endpoint is down or missing.
 """
 
-import copy
 import difflib
 import json
 import re
 from pathlib import Path
 
 import requests
-import yaml
 
-from . import config, recipes
-
-# --- recipe YAML style (matches the files produced by the codegen
-# helper: plain keys, double-quoted argument string values) ----------
-
-class DoubleQuoted(str):
-    """Marker: represent this string value with double quotes."""
-
-
-class _Dumper(yaml.SafeDumper):
-    pass
-
-
-def _represent_double_quoted(dumper, data):
-    return dumper.represent_scalar("tag:yaml.org,2002:str", data, style='"')
-
-
-_Dumper.add_representer(DoubleQuoted, _represent_double_quoted)
-
-
-def _quote_step(step):
-    """Deep-copy a step and double-quote its argument string values."""
-    step = copy.deepcopy(step)
-
-    def quote(step_node):
-        for method in step_node.get("methods") or []:
-            if not isinstance(method, dict):
-                continue
-            args = method.get("arguments")
-            if not isinstance(args, list):
-                continue
-            method["arguments"] = [
-                {key: DoubleQuoted(value) if isinstance(value, str) else value
-                 for key, value in entry.items()}
-                if isinstance(entry, dict) else entry
-                for entry in args]
-        for child in step_node.get("steps") or []:
-            if isinstance(child, dict):
-                quote(child)
-
-    quote(step)
-    return step
+from . import config, recipe_yaml, recipes
 
 
 def _order_method(method):
@@ -98,8 +55,10 @@ def serialize_step(step) -> str:
     if isinstance(ordered.get("methods"), list):
         ordered["methods"] = [_order_method(m)
                               for m in ordered["methods"]]
-    return yaml.dump(_quote_step(ordered), Dumper=_Dumper, sort_keys=False,
-                     allow_unicode=True, default_flow_style=False)
+    # The catalog's quote style (recipe_yaml): plain keys and
+    # structural scalars, double-quoted argument string values - the
+    # splice then matches the surrounding file's formatting.
+    return recipe_yaml.dump_recipe(ordered)
 
 
 _STEP_RE = re.compile(r"^(\s*)- step:\s*(\d+)\s*$")

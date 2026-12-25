@@ -29,11 +29,11 @@ in-service re-authoring the manual session's capture supersedes its
 workflow (same production profile, real downloads, no separate login).
 """
 
-import yaml
 from urllib.parse import urlsplit
 
 from helpers import VARIABLE_LABELS
 
+from . import recipe_yaml
 from .login import validate_success
 from .login_assembly import build_login_step
 from .recipes import validate_recipe
@@ -172,8 +172,7 @@ def assemble_events(events, service, start_url=None, login=None,
         "services": [{"serviceName": key, "description": description,
                       "steps": steps}],
     }
-    text = yaml.safe_dump(doc, sort_keys=False, allow_unicode=True,
-                          default_flow_style=False)
+    text = recipe_yaml.dump_recipe(doc)
     ok, error, _ = validate_recipe(text)
     if not ok:
         return False, f"generated recipe does not validate: {error}", None

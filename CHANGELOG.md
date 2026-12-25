@@ -88,8 +88,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   is active, `/recipes/<service>` shows the YAML editor side-by-side with a
   tabbed companion pane (**Repair** / **Proposal Diff** / **Catalog Diff** -
   the tabs that apply); plain local recipes keep the full-width editor. The
-  proposal diff refreshes live as the YAML changes; the catalog diff loads on
-  demand.
+   proposal diff refreshes live as the YAML changes; the catalog diff loads on
+   demand.
+- Recipe index filter bar & inspector (`/recipes`): a filter bar narrows the
+  table to a case-insensitive **Search** (recipe name or key), an **Origin**
+  select (`all` / `pinned` / `overlay` / `local` - the row's file origin: an
+  overlay file wins, else pinned when the content matches the catalog pin,
+  else a plain local file) and a **State** select (`all` plus the five
+  lifecycle states). Clicking a row opens a right-hand **inspector** drawer
+  with the lifecycle state and its one-line explanation, the last evidence
+  (the run link for a content-matched run), the service's tasks, the
+  validation result, the catalog entry, and the local file; the close button
+  or Escape closes it, and the ~2 s poll re-renders it only when the row's
+  state changes.
 
 ### Changed
 

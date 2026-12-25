@@ -22,19 +22,17 @@ subtitle title:
   (M4 C1: empty falls back to the ``BW_API_URL`` / ``BW_API_HOST``
   environment values; an empty field shows the currently effective
   environment value in its hint, re-read on page load only)
-- **Git** - the ``git_commit_enabled`` switch
 - **Recipe catalog** - the ``recipe_catalog_enabled`` switch (on by
-  default; read + saved exactly like the git switch, not a FIELDS entry)
-  + the ``recipe_catalog_url`` field (a FIELDS ``optional_text`` entry;
-  empty = the built-in official-repo URL)
+  default; read + saved directly, not a FIELDS entry) + the
+  ``recipe_catalog_url`` field (a FIELDS ``optional_text`` entry; empty
+  = the built-in official-repo URL)
 
 One **Save** button at the bottom (right-aligned, ``save`` icon,
 tooltip) writes all daemon settings at once: every field is validated
-first (``_validate``; the git and catalog switches need no validation)
-and the save is all-or-nothing - all valid writes every value (all
-``FIELDS`` keys + ``git_commit_enabled`` + ``recipe_catalog_enabled``)
-and notifies "Settings saved"; any invalid
-writes nothing and notifies the failing keys' names
+first (``_validate``; the catalog switch needs no validation) and the
+save is all-or-nothing - all valid writes every value (all ``FIELDS``
+keys + ``recipe_catalog_enabled``) and notifies "Settings saved"; any
+invalid writes nothing and notifies the failing keys' names
 (``invalid: <key>, <key>``). No dirty tracking: Save is always
 available and idempotent. ``ui_password_hash``, ``session_secret`` and
 ``onboarding_done`` are not part of this form.
@@ -132,8 +130,8 @@ def register_settings(db: Database) -> None:
 
         ui.label("Settings").classes("text-h6")
 
-        # The per-field inputs, collected for the single Save (the git
-        # switch is read directly).
+        # The per-field inputs, collected for the single Save (the
+        # catalog switch is read directly).
         controls: dict = {}
 
         def field_row(label: str, key: str, kind: str, hint: str):
@@ -295,25 +293,10 @@ def register_settings(db: Database) -> None:
 
                     sync_btn.on("click", on_vault_sync)
 
-            # ---- Git -------------------------------------------------------
-            with ui.card().classes("w-full"):
-                ui.label("Git").classes("text-subtitle1")
-                with ui.row().classes("w-full items-start gap-3"):
-                    ui.label("Git auto-commit").classes("w-48 shrink-0 pt-3")
-                    with ui.column().classes("gap-1"):
-                        commit_switch = ui.switch(
-                            value=(db.get_setting("git_commit_enabled")
-                                   or "").strip().lower()
-                            in ("1", "true", "yes", "on")) \
-                            .mark("set-git_commit_enabled")
-                        ui.label("Auto-commit recipe edits saved in the "
-                                 "UI.").classes("text-xs text-slate-400")
-
             # ---- Recipe catalog --------------------------------------------
-            # The switch is read + saved exactly like git_commit_enabled
-            # (not a FIELDS entry; absent row = on, the D3 default); the
-            # URL is the FIELDS optional_text entry (empty = the built-in
-            # official-repo URL).
+            # The switch is read + saved directly (not a FIELDS entry;
+            # absent row = on, the D3 default); the URL is the FIELDS
+            # optional_text entry (empty = the built-in official-repo URL).
             with ui.card().classes("w-full"):
                 ui.label("Recipe catalog").classes("text-subtitle1")
                 with ui.column().classes("w-full gap-4"):
@@ -355,9 +338,6 @@ def register_settings(db: Database) -> None:
                         return
                     for key, stored in values.items():
                         db.set_setting(key, stored)
-                    db.set_setting("git_commit_enabled",
-                                   "true" if commit_switch.value
-                                   else "false")
                     db.set_setting("recipe_catalog_enabled",
                                    "true" if catalog_switch.value
                                    else "false")

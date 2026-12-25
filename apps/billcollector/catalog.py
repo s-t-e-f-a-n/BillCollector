@@ -22,8 +22,9 @@ API (Design contract section 3 of
   derived from the catalog base + the engine filename convention; the
   sha256 pin is verified against the raw file bytes.
 - :func:`install` - fetch + the full ``recipes.validate_recipe`` gate
-  + write via ``config.recipe_save_path_for`` + a best-effort git
-  commit; a validation failure writes nothing.
+  + write via ``config.recipe_save_path_for``; a validation failure
+  writes nothing. The local write never commits - publishing is the
+  editor's explicit, quality-gated Contribute / Push action.
 - :func:`seed_missing` - the D6 startup auto-seed (missing files
   only, never overwrites).
 - :func:`row_state` - install / installed / update_available.
@@ -43,7 +44,7 @@ from pathlib import Path
 
 import requests
 
-from . import config, gitcommit, recipes, version
+from . import config, recipes, version
 
 logger = logging.getLogger(__name__)
 
@@ -61,9 +62,6 @@ FILE_TIMEOUT = 15
 
 # The falsy spellings of the recipe_catalog_enabled setting (TEXT).
 _FALSEY = ("0", "false")
-# The truthy spellings of git_commit_enabled (TEXT; the same set the
-# recipe editor uses).
-_TRUTHY = ("1", "true", "yes", "on")
 
 
 def catalog_enabled(db) -> bool:
@@ -71,8 +69,7 @@ def catalog_enabled(db) -> bool:
 
     The ``recipe_catalog_enabled`` Settings row is deliberately absent
     from ``config.DEFAULT_SETTINGS``: absent row -> on; ``"0"`` /
-    ``"false"`` (case-insensitive) -> off; any other value -> on (the
-    ``git_commit_enabled`` switch pattern)."""
+    ``"false"`` (case-insensitive) -> off; any other value -> on."""
     value = db.get_setting("recipe_catalog_enabled")
     if value is None:
         return True
@@ -303,14 +300,10 @@ def install(db, entry):
     else the built-in dir): the content goes to a ``.tmp`` sibling and
     ``os.replace`` moves it into place, so a reader never observes an
     empty or partial recipe file (the install runs in a worker thread
-    while the UI keeps serving). With ``git_commit_enabled`` a
-    best-effort
-    :func:`gitcommit.git_commit` follows (message
-    ``recipe(<service>): installed from catalog``) - a commit failure
-    is a partial success (the editor's "saved, but git commit failed"
-    pattern). A validation failure writes nothing. Returns
-    ``(ok, error)``; with ``ok`` True, ``error`` is the warning note
-    (the partial-success case) or None."""
+    while the UI keeps serving). The write never commits - publishing
+    is the editor's explicit, quality-gated Contribute / Push action.
+    A validation failure writes nothing. Returns ``(ok, error)``; with
+    ``ok`` True, ``error`` is None."""
     url = catalog_url(db)
     if url is None:
         return False, "catalog disabled"
@@ -338,12 +331,6 @@ def install(db, entry):
         except OSError:
             pass
         return False, f"cannot write recipe file: {e}"
-    value = str(db.get_setting("git_commit_enabled") or "").strip().lower()
-    if value in _TRUTHY:
-        commit_ok, output = gitcommit.git_commit(
-            [path], f"recipe({service}): installed from catalog")
-        if not commit_ok:
-            return True, f"recipe written; git commit failed: {output}"
     return True, None
 
 

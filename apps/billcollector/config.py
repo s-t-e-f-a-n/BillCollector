@@ -81,7 +81,6 @@ DEFAULT_SETTINGS = {
     "max_concurrency": "1",              # global runner semaphore
     "display_start": "99",               # first Xvfb display (:99)
     "display_count": "16",               # how many displays to scan when allocating
-    "git_commit_enabled": "false",       # auto-commit recipe edits made in the UI
     "ui_base_url": "http://127.0.0.1:8000",
     # Empty: no push notifications until the operator sets a topic (opt-in).
     "ntfy_topic": "",

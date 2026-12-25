@@ -6,12 +6,11 @@ per-service recipe file (shared by all tasks of the service - shown
 explicitly with the service's task list), a read-only step-tree sidebar
 (D5.1 ``parse_steps``, re-parsed on edit, a broken YAML document is
 marked instead of rendered), **Validate** (inline result, run again on
-save), and **Save** = validate -> ``save_recipe`` -> ``git_commit``
-with the message ``recipe(<service>): <summary>`` when
-``git_commit_enabled`` (the summary is the first changed service
-description, else "edited via UI", locked decision 13). After a
-successful save the page offers a **Run now** button per task of the
-service (the D3 action, one click away).
+save), and **Save** = validate -> ``save_recipe`` (writes the local
+recipe file only; it never commits - publishing is the explicit,
+quality-gated **Contribute / Push** action). After a successful save
+the page offers a **Run now** button per task of the service (the D3
+action, one click away).
 
 M3 chunk S2.3 (decision 7): opened with ``?run=<run_id>`` (the
 session page's **Repair recipe** link), the editor preloads the
@@ -126,9 +125,6 @@ from .layout import build_layout
 from .runfiles import runfile_url
 from .session import control_sock_alive, run_state
 from .theme import ACTION_ICONS
-
-# The truthy spellings of the git_commit_enabled setting (a TEXT value).
-_TRUTHY = ("1", "true", "yes", "on")
 
 _FOOTER_LINK_KEYWORDS = (
     "impressum", "datenschutz", "privacy", "agb", "faq", "cookie",
@@ -456,25 +452,6 @@ def _apply_candidate_with_step_numbers(
     if not changed:
         return None, []
     return updated, changed
-
-
-def _commit_summary(old_data, new_data) -> str:
-    """The commit summary (locked decision 13): the first changed
-    service description (a new service counts as changed), else
-    "edited via UI"."""
-    old = {}
-    if isinstance(old_data, dict):
-        for s in old_data.get("services") or []:
-            if isinstance(s, dict):
-                old[s.get("serviceName")] = s.get("description") or ""
-    if isinstance(new_data, dict):
-        for s in new_data.get("services") or []:
-            if not isinstance(s, dict):
-                continue
-            desc = s.get("description") or ""
-            if old.get(s.get("serviceName")) != desc:
-                return desc or "edited via UI"
-    return "edited via UI"
 
 
 def failure_panel_data(run) -> dict:
@@ -2022,8 +1999,9 @@ def register_recipe_editor(db: Database, orchestrator: Orchestrator) -> None:
                         btn.on("click", on_run)
 
         def on_save(_e=None) -> bool:
-            """Save = validate -> save_recipe -> git_commit (when
-            enabled). Validation failure writes nothing."""
+            """Save = validate -> save_recipe (the local recipe file only;
+            it never commits - publishing is the explicit quality-gated
+            Contribute / Push action). Validation failure writes nothing."""
             ok, error, new_data = validate_recipe(editor.value)
             if not ok:
                 set_result(error, False)
@@ -2039,19 +2017,7 @@ def register_recipe_editor(db: Database, orchestrator: Orchestrator) -> None:
                 set_result(error, False)
                 ui.notify(error, type="negative")
                 return False
-            summary = _commit_summary(old_data, new_data)
-            if (db.get_setting("git_commit_enabled") or "").strip().lower() \
-                    in _TRUTHY:
-                ok, out = gitcommit.git_commit(
-                    [str(save_path)], f"recipe({service}): {summary}")
-                if ok:
-                    set_result(f"Saved and committed: {summary}.", True)
-                else:
-                    set_result(f"Saved, but git commit failed: {out}", False)
-                    ui.notify(f"Git commit failed: {out}", type="negative")
-                    return False
-            else:
-                set_result(f"Saved {save_path.name}.", True)
+            set_result(f"Saved {save_path.name}.", True)
             build_run_section()
             refresh_contribute(None)
             return True

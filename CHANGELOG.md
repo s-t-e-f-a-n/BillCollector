@@ -77,6 +77,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   upstream catalog entry, the catalog-diff gate now renders as a neutral
   **Up to date with catalog (no changes to contribute)** info line instead of
   a red failure while still keeping **Contribute / Push** disabled.
+- Recipe commissioning lifecycle (content-strict): a recipe's state is now a
+  5-state model computed from content instead of file mtimes — **Draft**
+  (local-only, no passing run), **Modified** (differs from the catalog pin
+  and the current content has no passing run), **Verified** (a clean
+  automatic run executed exactly the current content, which still differs
+  from the catalog pin), **Published** (the content matches the catalog pin
+  and a content-matched clean run passed), **Failing** (the content is
+  schema-invalid or the newest conclusive run did not succeed on this exact
+  content; takes precedence over all other states). Runs now record the
+  digest of the recipe they executed (`Run.recipe_sha256`, additive
+  migration), so a run is evidence only for the exact content it ran and the
+  previous mtime-based "verified" heuristic is superseded. The `/recipes`
+  list shows the state in a new **State** column and the recipe editor header
+  carries the matching badge; the **Contribute / Push** verified-run gate
+  now requires a content-matched clean automatic run.
 
 ### Fixed
 

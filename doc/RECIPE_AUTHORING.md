@@ -41,11 +41,11 @@ recipe, without a rebuild:
   configured (a direct `python -m billcollector` run without
   `BC_RECIPE_EXTRA_DIR`), saves go to the built-in location, as before.
 - **Durable history and export.** The mounted folder is the durable store -
-  exporting your recipes is copying the directory. For per-edit history, mount
-  a git checkout instead of a plain folder and keep the Settings git
-  auto-commit switch on: the editor commits each save to that checkout. A
-  plain mounted folder - and the image itself, which ships without a `.git` -
-  gives the auto-commit switch nothing to commit to.
+  exporting your recipes is copying the directory. **Save** writes the local
+  recipe file only and never commits, so per-edit git history is up to you:
+  mount a git checkout instead of a plain folder and commit your edits
+  yourself (or use the editor's explicit, quality-gated **Contribute / Push**
+  action to publish a verified recipe upstream).
 - **Invalid overlay files fail loudly.** An overlay file that does not
   validate fails the service at load/run time with the usual structured
   error; the built-in recipe is not silently used as a fallback. A schema file

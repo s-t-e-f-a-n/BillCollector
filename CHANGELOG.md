@@ -68,6 +68,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- Recipe editor Save is now split from publishing (D4): **Save** writes the
+  local recipe file only and never commits, the optional `git_commit_enabled`
+  Settings toggle is retired, and the recipe catalog install no longer
+  auto-commits. Publishing a recipe is the explicit, quality-gated
+  **Contribute / Push** action (schema, semantic, sanitization, a clean
+  automatic run, and differs-from-catalog).
 - Technical log UX: Dashboard and Task-detail raw log views are now presented
   as collapsed **Technical log** sections. The Dashboard Technical log header
   names the task and run producing the log and follows whichever task row is

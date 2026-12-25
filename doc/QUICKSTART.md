@@ -177,8 +177,9 @@ docker compose -p billcollector-local -f docker-compose.yml -f compose.local.yam
   Built-in recipes stay maintainer-owned and update with the image; a shadow
   keeps winning across image upgrades until you update or delete it (no
   auto-merge). The mounted folder is the durable store (export = copy the
-  directory); mounting a git checkout instead of a plain folder enables the
-  git auto-commit history. See [Adding or updating recipes via the mounted
+  directory); **Save** writes the local recipe file only (it never commits),
+  so per-edit git history is yours to keep by mounting a git checkout and
+  committing your own edits. See [Adding or updating recipes via the mounted
   directory](RECIPE_AUTHORING.md#adding-or-updating-recipes-via-the-mounted-directory).
 - Broader pre-run method validation (C3/F08) and empty-run semantics must be
   checked against the public version you install. Do not assume approval means

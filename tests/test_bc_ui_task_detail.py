@@ -570,7 +570,9 @@ def test_download_rows_expose_the_delivery_states(testdb):
     """The row builder maps the four internal delivery states to the
     exposed labels (issue #24 C8), carries the attempt count on failed
     rows (``—`` when it was never attempted), and flags every
-    non-``consumed``, non-duplicate row as retryable."""
+    non-``consumed``, non-duplicate row as retryable. Phase 4 item 2
+    (FR-4.1): ``delivery_color`` / ``delivery_tip`` carry the badge's
+    color and the raw-internal-state tooltip."""
     task = testdb.create_task("svc-dl", "user1")
     run = testdb.create_run(task)
     staged = testdb.insert_download(run, task, "http://dl.example/s.pdf",
@@ -591,6 +593,14 @@ def test_download_rows_expose_the_delivery_states(testdb):
     assert rows[published]["delivery"] == "pending delivery"
     assert rows[failed]["delivery"] == "failed delivery (—)"
     assert rows[dup]["delivery"] == "failed delivery (—)"
+    assert rows[staged]["delivery_color"] == "blue"
+    assert rows[staged]["delivery_tip"] == "internal state: staged"
+    assert rows[published]["delivery_color"] == "orange"
+    assert rows[published]["delivery_tip"] == "internal state: published"
+    assert rows[failed]["delivery_color"] == "red"
+    assert rows[failed]["delivery_tip"] == "internal state: failed"
+    assert rows[dup]["delivery_color"] == "red"
+    assert rows[dup]["delivery_tip"] == "internal state: failed"
     for rid in (staged, published, failed):
         assert rows[rid]["retryable"] is True
     assert rows[dup]["retryable"] is False
@@ -602,6 +612,8 @@ def test_download_rows_expose_the_delivery_states(testdb):
     testdb.set_download_state(published, "consumed")
     rows = {r["id"]: r for r in build_download_rows(testdb, task_id=task)}
     assert rows[published]["delivery"] == "delivered"
+    assert rows[published]["delivery_color"] == "green"
+    assert rows[published]["delivery_tip"] == "internal state: consumed"
     assert rows[published]["retryable"] is False
 
 

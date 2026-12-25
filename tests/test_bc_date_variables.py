@@ -391,7 +391,7 @@ def test_cli_consumes_override_from_stdin_only(monkeypatch):
     monkeypatch.setattr(runner, 'run_task', run)
     monkeypatch.setattr(sys, 'stdin', io.StringIO('2026-01-01'))
     assert cli.main(['run', '1', '--date-from-stdin']) == 0
-    run.assert_called_once_with(1, False, date_from='2026-01-01')
+    run.assert_called_once_with(1, False, date_from='2026-01-01', manual=False)
 
 
 def test_optional_totp_exact_token_keeps_none_and_inline_is_empty(monkeypatch):

@@ -769,3 +769,26 @@ async def test_detail_delete_idle_deletes_and_navigates_non_idle_disabled(
     assert testdb.get_task(task) is None
     assert not profile.exists()
     assert testdb.get_run(run) is not None
+
+
+async def test_detail_rerecord_and_action_bar_labels(user, testdb, monkeypatch):
+    import asyncio
+    from billcollector.orchestrator import Orchestrator
+
+    calls = []
+
+    async def fake_start(self, tid, date_from=None, manual=False):
+        calls.append((tid, manual))
+        return True
+
+    monkeypatch.setattr(Orchestrator, "start_run", fake_start)
+    task = testdb.create_task("svc-rr", "user1", enabled=True)
+    await _login(user, testdb)
+    await user.open(f"/tasks/{task}")
+
+    for marker in ("detail-run", "detail-rerecord", "detail-omit", "detail-delete"):
+        (btn,) = user.find(marker=marker).elements
+        assert btn.text
+    user.find(marker="detail-rerecord").click()
+    await asyncio.sleep(0.05)
+    assert calls == [(task, True)]

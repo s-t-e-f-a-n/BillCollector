@@ -1302,5 +1302,46 @@ async def test_user_paused_run_opens_auto_waiting_view_and_never_sends_status(
     assert all(action != "status" for action, _ in client.calls)
 
 
+async def test_running_pause_and_stop_buttons_call_orchestrator(
+        user, testdb, tmp_path, monkeypatch):
+    import asyncio
+    from billcollector.orchestrator import Orchestrator
+
+    paused = []
+    stopped = []
+
+    def fake_pause(self, tid):
+        paused.append(tid)
+        return True
+
+    async def fake_stop(self, tid):
+        stopped.append(tid)
+        return True
+
+    monkeypatch.setattr(Orchestrator, "pause_run", fake_pause)
+    monkeypatch.setattr(Orchestrator, "stop_run", fake_stop)
+
+    recipe_dir = tmp_path / "recipes"
+    recipe_dir.mkdir(parents=True, exist_ok=True)
+    (recipe_dir / "recipe-pw__svc-r.yaml").write_text(
+        "services:\n- serviceName: svc-r\n  steps:\n"
+        "  - step: 1\n    methods:\n    - method: goto\n"
+        "      arguments:\n      - url: https://example.test\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(config, "RECIPE_DIR", recipe_dir)
+    task, run = _seed_running(testdb, novnc_port=6082)
+    await _login(user, testdb)
+    await user.open(f"/runs/{run}")
+
+    user.find(marker="session-running-pause").click()
+    await asyncio.sleep(0.05)
+    assert paused == [task]
+
+    user.find(marker="session-running-stop").click()
+    await asyncio.sleep(0.05)
+    assert stopped == [task]
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))

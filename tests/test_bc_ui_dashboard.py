@@ -2610,5 +2610,49 @@ async def test_column_picker_and_color_legend_and_task_drawer(user, testdb):
     await user.should_see("New task")
 
 
+async def test_quick_detail_test_navigates_to_run_and_rerecord_and_repair(
+        user, testdb, tmp_path, monkeypatch):
+    import asyncio
+
+    t = testdb.create_task("svc-qt", "u1", enabled=True)
+    failed_run = testdb.create_run(t)
+    testdb.update_run(
+        failed_run, result="failure", pause_reason="step_failed",
+        pause_context='{"reason": "step_failed", "step_number": 3, "error": "timeout"}',
+    )
+    calls = []
+
+    async def fake_start(self, tid, date_from=None, manual=False):
+        calls.append((tid, manual))
+        testdb.create_run(tid)
+        testdb.set_task_status(tid, "running")
+        return True
+
+    monkeypatch.setattr(Orchestrator, "start_run", fake_start)
+
+    await _login(user, testdb)
+    await user.open("/")
+    user.find(kind=ui.table).trigger("rowclick", {"id": t})
+    await user.should_see(marker="quicktask-repair")
+    await user.should_see(marker="quicktask-rerecord")
+
+    user.find(marker="quicktask-rerecord").click()
+    await asyncio.sleep(0.05)
+    assert calls == [(t, True)]
+
+    testdb.set_task_status(t, "idle")
+    for r in testdb.list_runs(t):
+        if r["result"] is None:
+            testdb.update_run(r["id"], result="success")
+
+    await user.open("/")
+    user.find(kind=ui.table).trigger("rowclick", {"id": t})
+    user.find(marker="quicktask-run").click()
+    await asyncio.sleep(0.05)
+    assert calls[-1] == (t, False)
+    newest = testdb.list_runs(t)[0]["id"]
+    await user.should_see(f"Run {newest}", retries=10)
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))

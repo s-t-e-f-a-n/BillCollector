@@ -1749,5 +1749,128 @@ async def test_contribute_dialog_includes_version_and_verified_at_trailers(
     assert "Verified-At:" in summary.value
 
 
+async def test_recipe_test_run_rerecord_and_catalog_preview_diff(
+        user, testdb, tmp_path, monkeypatch):
+    from billcollector.orchestrator import Orchestrator
+
+    service = "svc-ui-actions"
+    testdb.set_setting("recipe_catalog_enabled", "true")
+    seed = _seed_recipe(tmp_path, monkeypatch, testdb, service)
+    remote_yaml = seed["path"].read_text(encoding="utf-8") + "\n# catalog update\n"
+    entry = {
+        "service": service,
+        "origin": "community",
+        "version": "2.0",
+        "sha256": "e" * 64,
+    }
+    monkeypatch.setattr(catalog, "fetch_index", lambda url, timeout=10: ([entry], None))
+    monkeypatch.setattr(
+        catalog, "fetch_index_full",
+        lambda url, timeout=10, deadline=None: ([entry], None, "2026-12-24T00:00:00Z", False),
+    )
+    fetched = []
+    monkeypatch.setattr(
+        catalog, "fetch_recipe_file",
+        lambda url, e, timeout=15: (fetched.append(e["service"]), (remote_yaml, None))[1],
+    )
+    started = []
+
+    async def fake_start(self, tid, date_from=None, manual=False):
+        started.append((tid, manual))
+        testdb.create_run(tid)
+        return True
+
+    monkeypatch.setattr(Orchestrator, "start_run", fake_start)
+
+    await _login(user, testdb)
+    await user.open(f"/recipes/{service}")
+
+    user.find(marker="recipe-catalog-update").click()
+    await user.should_see(marker="recipe-catalog-update-preview")
+    user.find(marker="recipe-catalog-update-preview").click()
+    await user.should_see("+# catalog update", retries=10)
+    assert fetched == [service]
+    user.find(marker="recipe-catalog-update-cancel").click()
+
+    user.find(marker="recipe-rerecord").click()
+    await asyncio.sleep(0.05)
+    assert started == [(seed["task"], True)]
+
+    await user.open(f"/recipes/{service}")
+    await user.should_see(marker="recipe-test-run", retries=10)
+    user.find(marker="recipe-test-run").click()
+    await asyncio.sleep(0.05)
+    assert started[-1] == (seed["task"], False)
+    newest = testdb.list_runs(seed["task"])[0]["id"]
+    await user.should_see(f"Run {newest}", retries=10)
+
+
+async def test_candidate_use_updates_all_matching_steps(
+        user, testdb, tmp_path, monkeypatch):
+    import json
+
+    service = "svc-multi-step"
+    multi_yaml = (
+        '$schema: "recipe-pw-schema.yaml"\n'
+        "services:\n"
+        f'- serviceName: "{service}"\n'
+        '  description: "Multi-step matching test."\n'
+        "  steps:\n"
+        "  - step: 1\n"
+        "    methods:\n"
+        '    - method: "goto"\n'
+        "      arguments:\n"
+        '      - url: "https://example.test/login"\n'
+        "  - step: 2\n"
+        "    methods:\n"
+        '    - method: "get_by_placeholder"\n'
+        "      arguments:\n"
+        '      - text: "Passwort"\n'
+        '    - method: "click"\n'
+        "  - step: 3\n"
+        "    methods:\n"
+        '    - method: "get_by_placeholder"\n'
+        "      arguments:\n"
+        '      - text: "Passwort"\n'
+        '    - method: "fill"\n'
+        "      arguments:\n"
+        '      - value: "{{PASSWORD}}"\n'
+    )
+    seed = _seed_recipe(tmp_path, monkeypatch, testdb, service)
+    seed["path"].write_text(multi_yaml, encoding="utf-8")
+    run = testdb.create_run(seed["task"])
+    pause_ctx = {
+        "reason": "step_failed",
+        "step_number": 2,
+        "error": "TimeoutError: waiting for get_by_placeholder('Passwort')",
+        "elements": [
+            {
+                "n": 1,
+                "tag": "input",
+                "role": "textbox",
+                "name": "Kennwort",
+                "rect": {"x": 10, "y": 20, "w": 200, "h": 30},
+                "locator": {
+                    "locatorType": "get_by_label",
+                    "arguments": {"text": "Kennwort"},
+                },
+            },
+        ],
+    }
+    testdb.update_run(
+        run, result="failure", pause_reason="step_failed",
+        pause_context=json.dumps(pause_ctx),
+    )
+
+    await _login(user, testdb)
+    await user.open(f"/recipes/{service}?run={run}")
+
+    await user.should_see(marker="recipe-use-1")
+    user.find(marker="recipe-use-1").click()
+    (editor,) = user.find(marker="recipe-editor").elements
+    assert editor.value.count("get_by_label") == 2
+    assert "get_by_placeholder" not in editor.value
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))

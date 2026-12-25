@@ -25,7 +25,9 @@ subtitle title:
 - **Recipe catalog** - the ``recipe_catalog_enabled`` switch (on by
   default; read + saved directly, not a FIELDS entry) + the
   ``recipe_catalog_url`` field (a FIELDS ``optional_text`` entry; empty
-  = the built-in official-repo URL)
+  = the built-in official-repo URL) + the ``recipe_contribute_repo``
+  field (a FIELDS ``optional_text`` entry; empty = the PR target
+  derived from the catalog URL)
 
 One **Save** button at the bottom (right-aligned, ``save`` icon,
 tooltip) writes all daemon settings at once: every field is validated
@@ -82,6 +84,9 @@ FIELDS = (
      "Optional Host header override; empty: the URL's host."),
     ("recipe_catalog_url", "Catalog URL", "optional_text",
      "Empty: the built-in URL (the official recipes repo)."),
+    ("recipe_contribute_repo", "Contribute repo", "optional_text",
+     "Where Contribute / Push opens its PRs. Empty: derived from the "
+     "catalog URL (HTTPS github.com repo URLs only)."),
 )
 
 
@@ -313,6 +318,10 @@ def register_settings(db: Database) -> None:
                                 "text-xs text-slate-400")
                     k, label, kind, hint = _field_spec("recipe_catalog_url")
                     controls["recipe_catalog_url"] = field_row(
+                        label, k, kind, hint)
+                    k, label, kind, hint = _field_spec(
+                        "recipe_contribute_repo")
+                    controls["recipe_contribute_repo"] = field_row(
                         label, k, kind, hint)
 
             # ---- One Save (all-or-nothing) ---------------------------------

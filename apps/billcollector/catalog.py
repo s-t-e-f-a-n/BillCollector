@@ -18,6 +18,11 @@ API (Design contract section 3 of
 - :func:`fetch_index` / :func:`fetch_index_full` - a bounded (10 s)
   GET + defensive parse; a failed fetch serves the stale cache
   (``DATA_DIR/recipe_catalog.json``), flagged stale.
+- :func:`contribute_repo_for` - the Contribute / Push PR target
+  (``(git_url, base_branch)``), derived from the catalog URL for the
+  official GitHub shape or the ``recipe_contribute_repo`` override;
+  ``None`` when Mode A is unavailable (self-hosted / plain-dir /
+  disabled catalogs).
 - :func:`raw_url` / :func:`fetch_recipe_file` - the recipe file URL
   derived from the catalog base + the engine filename convention; the
   sha256 pin is verified against the raw file bytes.
@@ -38,6 +43,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -91,6 +97,55 @@ def catalog_url(db):
     if value is not None and str(value).strip():
         return str(value).strip()
     return DEFAULT_CATALOG_URL
+
+
+# An HTTPS github.com repo URL: https://github.com/<owner>/<repo>
+# (an optional ``.git`` suffix and trailing slash are tolerated).
+_GITHUB_REPO_URL_RE = re.compile(
+    r"^https://github\.com/([A-Za-z0-9._-]+)/"
+    r"([A-Za-z0-9._-]+?)(?:\.git)?/?$")
+
+# The official catalog URL shape: the raw.githubusercontent.com index
+# of a GitHub repo (one branch segment).
+_RAW_GITHUB_INDEX_RE = re.compile(
+    r"^https://raw\.githubusercontent\.com/([A-Za-z0-9._-]+)/"
+    r"([A-Za-z0-9._-]+)/([^/]+)/index\.json$")
+
+
+def _github_repo_url(url: str) -> bool:
+    """Whether ``url`` is an HTTPS github.com repo URL (the only PR
+    target shape the container can push - no SSH keys, no ``gh``)."""
+    return _GITHUB_REPO_URL_RE.match(str(url).strip()) is not None
+
+
+def contribute_repo_for(db):
+    """The Contribute / Push PR target as ``(git_url, base_branch)``,
+    or ``None`` when Mode A is unavailable.
+
+    The optional ``recipe_contribute_repo`` Settings row (an HTTPS
+    git URL; deliberately absent from ``config.DEFAULT_SETTINGS``)
+    wins verbatim - no branch, so the base branch is ``main``.  A
+    non-GitHub or non-HTTPS override is rejected (``None``).  With no
+    override the target is derived from the effective catalog URL: the
+    ``raw.githubusercontent.com/<owner>/<repo>/<branch>/index.json``
+    shape maps to ``https://github.com/<owner>/<repo>.git`` on
+    ``<branch>``.  Anything else (a plain directory of recipe files,
+    another host, a disabled catalog, an unparseable URL) returns
+    ``None`` - such deployments keep Mode B (copy-paste) only."""
+    override = db.get_setting("recipe_contribute_repo")
+    if override is not None and str(override).strip():
+        url = str(override).strip()
+        if not _github_repo_url(url):
+            return None
+        return url, "main"
+    url = catalog_url(db)
+    if url is None:
+        return None
+    match = _RAW_GITHUB_INDEX_RE.match(str(url).strip())
+    if match is None:
+        return None
+    owner, repo, branch = match.groups()
+    return f"https://github.com/{owner}/{repo}.git", branch
 
 
 def cache_path() -> Path:

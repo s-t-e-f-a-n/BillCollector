@@ -105,6 +105,7 @@ import re
 import yaml
 from fastapi import Request
 from nicegui import ui
+from nicegui.core import get_loop
 
 from .. import catalog, config, gitcommit, recipe_yaml
 from .. import recipes as recipe_mod
@@ -1064,7 +1065,8 @@ def _render_contribute_section(db: Database, service: str,
                     str(entry.get("source") or "").strip()
                     if isinstance(entry, dict) else ""
                 ) or "https://github.com/s-t-e-f-a-n/billcollector-recipes"
-                mode_a = gitcommit.can_push_pr()
+                mode_a = gitcommit.can_contribute_push(db)
+                target = catalog.contribute_repo_for(db)
                 min_contrib = catalog.index_min_contributing_version(
                     catalog.catalog_url(db))
                 contrib_outdated = bool(
@@ -1082,6 +1084,16 @@ def _render_contribute_section(db: Database, service: str,
                         ).classes("text-xs text-amber-300 bg-amber-950/60 border "
                                   "border-amber-700 rounded px-2 py-1.5 w-full") \
                             .mark("recipe-contribute-version-warning")
+                    if mode_a and target is not None:
+                        target_label = gitcommit.github_repo_label(target[0])
+                        with ui.row().classes("w-full items-center gap-1.5"):
+                            ui.label("Pushes to:").classes(
+                                "text-xs text-slate-400")
+                            ui.link(
+                                target_label or target[0],
+                                target[0].removesuffix(".git"), new_tab=True,
+                            ).classes("text-sky-400 text-xs") \
+                                .mark("recipe-contribute-target")
                     ui.label("PR summary (redacted, ready to copy):").classes(
                         "text-xs text-slate-400")
                     ui.textarea(value=pr_summary).props("readonly outlined autogrow") \
@@ -1098,17 +1110,46 @@ def _render_contribute_section(db: Database, service: str,
                             .classes("text-sky-400 text-sm") \
                             .mark("recipe-contribute-repo-link")
                         ui.space()
-                        if mode_a:
-                            async def _do_push(_ev=None) -> None:
-                                push_btn.disable()
-                                status_lbl.set_text("Pushing branch and opening PR…")
-                                ok_p, out_p = await asyncio.to_thread(
-                                    gitcommit.contribute_recipe_pr,
+                        if mode_a and target is not None:
+                            phase_text = {
+                                "cloning": "Cloning…",
+                                "validating": "Validating…",
+                                "pushing": "Pushing & opening PR…",
+                            }
+
+                            async def _set_status(text: str) -> None:
+                                status_lbl.set_text(text)
+
+                            def _on_progress(phase: str) -> None:
+                                try:
+                                    asyncio.run_coroutine_threadsafe(
+                                        _set_status(phase_text.get(phase, phase)),
+                                        get_loop())
+                                except RuntimeError:
+                                    pass  # the event loop stopped mid-push
+
+                            def _push_worker() -> tuple[bool, str]:
+                                check = recipe_mod.contribution_readiness(
+                                    db, service, effective_path,
+                                    catalog_entry=entry)
+                                if not check["ready"]:
+                                    return False, (
+                                        "the quality gates no longer pass - "
+                                        "fix the editor, then push again")
+                                return gitcommit.contribute_recipe_pr(
                                     service, effective_path, run_id,
                                     verified_at=verified_at,
                                     bc_version=cur_bc,
                                     schema_version=schema_ver,
+                                    repo_url=target[0],
+                                    base_branch=target[1],
+                                    on_progress=_on_progress,
                                 )
+
+                            async def _do_push(_ev=None) -> None:
+                                push_btn.disable()
+                                status_lbl.set_text("Re-checking quality gates…")
+                                ok_p, out_p = await asyncio.to_thread(_push_worker)
                                 if ok_p:
                                     status_lbl.set_text(f"PR opened: {out_p}")
                                     ui.notify("Recipe PR created", type="positive")

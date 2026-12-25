@@ -1844,5 +1844,78 @@ async def test_candidate_use_updates_all_matching_steps(
     assert "get_by_placeholder" not in editor.value
 
 
+async def test_split_view_absent_for_plain_local_recipe(
+    user, tmp_path, monkeypatch, testdb,
+):
+    """A plain local recipe with no ?run=, ?proposal=, or catalog diff keeps
+    the full-width YAML editor without a split-view right pane."""
+    service = "PlainLocal"
+    _seed_recipe(tmp_path, monkeypatch, testdb, service)
+
+    await _login(user, testdb)
+    await user.open(f"/recipes/{service}")
+
+    await user.should_see(marker="recipe-editor", retries=10)
+    await user.should_not_see(marker="recipe-split-view")
+
+
+async def test_split_view_shows_repair_tab_for_failed_run(
+    user, tmp_path, monkeypatch, testdb,
+):
+    """?run=<id> opens the split-view editor with the Repair tab active
+    alongside the YAML editor."""
+    service = "SplitRepair"
+    seed = _seed_recipe(tmp_path, monkeypatch, testdb, service)
+    run = testdb.create_run(seed["task"])
+    pause_ctx = {
+        "reason": "step_failed",
+        "step_number": 1,
+        "error": "TimeoutError: selector not found",
+        "elements": [],
+    }
+    testdb.update_run(
+        run, result="failure", pause_reason="step_failed",
+        pause_context=json.dumps(pause_ctx),
+    )
+
+    await _login(user, testdb)
+    await user.open(f"/recipes/{service}?run={run}")
+
+    await user.should_see(marker="recipe-split-view", retries=10)
+    await user.should_see(marker="recipe-tab-repair")
+    await user.should_see(marker="recipe-failure")
+    await user.should_see(marker="recipe-editor")
+
+
+async def test_split_view_shows_proposal_diff_tab(
+    user, tmp_path, monkeypatch, testdb,
+):
+    """?proposal=<id> opens the split-view editor with the Proposal Diff tab
+    showing a unified diff against the saved recipe."""
+    service = "SplitProposal"
+    seed = _seed_recipe(tmp_path, monkeypatch, testdb, service)
+    run = testdb.create_run(seed["task"])
+    proposal_dir = config.RUN_DIR / str(run)
+    proposal_dir.mkdir(parents=True, exist_ok=True)
+    proposal_yaml = (
+        f"services:\n  {service}:\n"
+        "  - step: 1\n"
+        "    methods:\n"
+        '    - method: "goto"\n'
+        "      arguments:\n"
+        '      - url: "https://example.test/updated"\n'
+    )
+    (proposal_dir / MANUAL_PROPOSAL_FILENAME).write_text(
+        proposal_yaml, encoding="utf-8"
+    )
+
+    await _login(user, testdb)
+    await user.open(f"/recipes/{service}?proposal={run}")
+
+    await user.should_see(marker="recipe-split-view", retries=10)
+    await user.should_see(marker="recipe-tab-proposal")
+    await user.should_see(marker="recipe-proposal-diff")
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))

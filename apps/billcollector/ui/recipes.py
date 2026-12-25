@@ -1248,6 +1248,7 @@ def register_recipe_editor(db: Database, orchestrator: Orchestrator) -> None:
         # the /recipes table). No local file => no lifecycle (the missing
         # file renders the empty state; the preview branch returned early).
         entry = None
+        local_sha = recipe_mod.recipe_file_sha256(path) if path.exists() else None
         if path.exists():
             _url = catalog.catalog_url(db)
             if _url is not None:
@@ -1262,7 +1263,7 @@ def register_recipe_editor(db: Database, orchestrator: Orchestrator) -> None:
             if path.exists():
                 _lc = recipe_mod.recipe_lifecycle(
                     db, service,
-                    local_sha=recipe_mod.recipe_file_sha256(path),
+                    local_sha=local_sha,
                     valid=_ok, catalog_entry=entry)
                 ui.badge(_lc["label"], color=_lc["color"]) \
                     .props("outline").mark("recipe-state-badge")
@@ -1403,6 +1404,7 @@ def register_recipe_editor(db: Database, orchestrator: Orchestrator) -> None:
                     "The protected-login proposal is loaded - review, "
                     "then Validate and Save.", True)
                 refresh_contribute(editor.value)
+                refresh_proposal_diff_ref["fn"]()
 
             train_btn.on("click", on_train)
 
@@ -1515,7 +1517,7 @@ def register_recipe_editor(db: Database, orchestrator: Orchestrator) -> None:
                 if row_el is not None:
                     row_el.classes(remove="opacity-50")
 
-        if panel is not None:
+        def _render_failure_panel() -> None:
             live = run_state(repair_run, control_sock_alive(repair_run)) \
                 == "waiting"
             step_no = panel["step_number"]
@@ -1766,119 +1768,319 @@ def register_recipe_editor(db: Database, orchestrator: Orchestrator) -> None:
                         ),
                     )
 
-        with ui.column().classes("w-full min-w-0 items-start gap-2"):
-            # The proposal (manual mode 3f) preloads over the
-            # current recipe; the editor stays fully editable
-            # either way.
-            editor = ui.codemirror(
-                value=proposal_text if proposal_text is not None
-                else text or "",
-                language="YAML"
-            ).classes("w-full h-[calc(100vh-22rem)] min-h-[220px] max-h-[480px]").mark("recipe-editor")
-            editor.set_theme("oneDark")
-            result_label = ui.label().mark("recipe-result")
-            warnings_box = ui.column().classes("w-full gap-1") \
-                .mark("recipe-warnings")
-            # The goto-first repair offer (Step 8): shown only while
-            # the gate fails with the goto contract error.
-            goto_card = ui.card().classes(
-                "w-full border border-slate-800 bg-amber-500/10") \
-                .mark("recipe-goto-repair")
-            with goto_card:
-                ui.label("Missing goto").classes(
-                    "text-amber-300 text-h6") \
-                    .mark("recipe-goto-repair-title")
-                ui.label(
-                    "The first step of a service block must be a "
-                    "goto (the run opens a blank page). Enter the "
-                    "service page URL - the vault item's login URI "
-                    "is prefilled - to prepend it as step 1."
-                ).classes("text-slate-400")
-                with ui.row().classes("w-full items-center gap-2"):
-                    goto_url_input = ui.input(
-                        "Goto URL",
-                        placeholder="https://portal.example/login") \
-                        .classes("flex-grow font-mono") \
-                        .mark("recipe-goto-url")
-                    goto_btn = ui.button("Prepend goto") \
-                        .props("no-caps dense color=primary") \
-                        .mark("recipe-goto-prepend")
-            goto_card.visible = False
-            with ui.row().classes("gap-2 items-center flex-wrap"):
-                validate_btn = ui.button("Validate", icon="check_circle") \
-                    .props("no-caps").mark("recipe-validate")
-                with validate_btn:
-                    ui.tooltip("Validate recipe")
-                save_btn = ui.button("Save", icon="save") \
-                    .props("no-caps color=primary").mark("recipe-save")
-                with save_btn:
-                    ui.tooltip("Save (validates first)")
-                save_resume_btn = None
-                if repair_run is not None and control_sock_alive(repair_run):
-                    save_resume_btn = ui.button(
-                        "Save & Resume Run", icon=ACTION_ICONS["resume"],
-                    ).props("no-caps color=positive") \
-                        .mark("recipe-save-resume")
-                service_tasks = [
-                    t for t in db.list_tasks() if t["service"] == service
-                ]
-                if service_tasks:
-                    target_task = service_tasks[0]
-                    if repair_run is not None:
-                        for t in service_tasks:
-                            if t["id"] == repair_run["task_id"]:
-                                target_task = t
-                                break
+        has_repair = panel is not None
+        has_proposal = proposal_text is not None
+        has_catalog_diff = (
+            entry is not None
+            and path.exists()
+            and local_sha != entry.get("sha256")
+        )
+        has_split = has_repair or has_proposal or has_catalog_diff
+        refresh_proposal_diff_ref = {"fn": _noop_refresh}
 
-                    async def on_test_run(_e=None,
-                                          tid=target_task["id"]) -> None:
-                        prev_runs = db.list_runs(tid)
-                        prev_id = prev_runs[0]["id"] if prev_runs else 0
-                        started = await orchestrator.start_run(tid)
-                        if not started:
-                            ui.notify(
-                                "Not started (already running/waiting?)",
-                                type="warning")
-                            return
-                        ui.notify("Test run started", type="positive")
-                        for _ in range(25):
-                            cur_runs = db.list_runs(tid)
-                            if cur_runs and cur_runs[0]["id"] > prev_id:
-                                ui.navigate.to(f"/runs/{cur_runs[0]['id']}")
+        if has_split:
+            split_outer = ui.element("div").classes(
+                "w-full grid grid-cols-1 lg:grid-cols-12 gap-4 items-start"
+            ).mark("recipe-split-view")
+        else:
+            split_outer = ui.column().classes("w-full min-w-0 items-start gap-2")
+
+        with split_outer:
+            left_col = ui.column().classes(
+                "w-full min-w-0 items-start gap-2"
+                + (" lg:col-span-7" if has_split else "")
+            )
+            with left_col:
+                # The proposal (manual mode 3f) preloads over the
+                # current recipe; the editor stays fully editable
+                # either way.
+                editor = ui.codemirror(
+                    value=proposal_text if proposal_text is not None
+                    else text or "",
+                    language="YAML"
+                ).classes("w-full h-[calc(100vh-22rem)] min-h-[220px] max-h-[480px]").mark("recipe-editor")
+                editor.set_theme("oneDark")
+                result_label = ui.label().mark("recipe-result")
+                warnings_box = ui.column().classes("w-full gap-1") \
+                    .mark("recipe-warnings")
+                # The goto-first repair offer (Step 8): shown only while
+                # the gate fails with the goto contract error.
+                goto_card = ui.card().classes(
+                    "w-full border border-slate-800 bg-amber-500/10") \
+                    .mark("recipe-goto-repair")
+                with goto_card:
+                    ui.label("Missing goto").classes(
+                        "text-amber-300 text-h6") \
+                        .mark("recipe-goto-repair-title")
+                    ui.label(
+                        "The first step of a service block must be a "
+                        "goto (the run opens a blank page). Enter the "
+                        "service page URL - the vault item's login URI "
+                        "is prefilled - to prepend it as step 1."
+                    ).classes("text-slate-400")
+                    with ui.row().classes("w-full items-center gap-2"):
+                        goto_url_input = ui.input(
+                            "Goto URL",
+                            placeholder="https://portal.example/login") \
+                            .classes("flex-grow font-mono") \
+                            .mark("recipe-goto-url")
+                        goto_btn = ui.button("Prepend goto") \
+                            .props("no-caps dense color=primary") \
+                            .mark("recipe-goto-prepend")
+                goto_card.visible = False
+                with ui.row().classes("gap-2 items-center flex-wrap"):
+                    validate_btn = ui.button("Validate", icon="check_circle") \
+                        .props("no-caps").mark("recipe-validate")
+                    with validate_btn:
+                        ui.tooltip("Validate recipe")
+                    save_btn = ui.button("Save", icon="save") \
+                        .props("no-caps color=primary").mark("recipe-save")
+                    with save_btn:
+                        ui.tooltip("Save (validates first)")
+                    save_resume_btn = None
+                    if repair_run is not None and control_sock_alive(repair_run):
+                        save_resume_btn = ui.button(
+                            "Save & Resume Run", icon=ACTION_ICONS["resume"],
+                        ).props("no-caps color=positive") \
+                            .mark("recipe-save-resume")
+                    service_tasks = [
+                        t for t in db.list_tasks() if t["service"] == service
+                    ]
+                    if service_tasks:
+                        target_task = service_tasks[0]
+                        if repair_run is not None:
+                            for t in service_tasks:
+                                if t["id"] == repair_run["task_id"]:
+                                    target_task = t
+                                    break
+
+                        async def on_test_run(_e=None,
+                                              tid=target_task["id"]) -> None:
+                            prev_runs = db.list_runs(tid)
+                            prev_id = prev_runs[0]["id"] if prev_runs else 0
+                            started = await orchestrator.start_run(tid)
+                            if not started:
+                                ui.notify(
+                                    "Not started (already running/waiting?)",
+                                    type="warning")
                                 return
-                            await asyncio.sleep(0.1)
+                            ui.notify("Test run started", type="positive")
+                            for _ in range(25):
+                                cur_runs = db.list_runs(tid)
+                                if cur_runs and cur_runs[0]["id"] > prev_id:
+                                    ui.navigate.to(f"/runs/{cur_runs[0]['id']}")
+                                    return
+                                await asyncio.sleep(0.1)
 
-                    async def on_rerecord(_e=None,
-                                          tid=target_task["id"]) -> None:
-                        prev_runs = db.list_runs(tid)
-                        prev_id = prev_runs[0]["id"] if prev_runs else 0
-                        started = await orchestrator.start_run(
-                            tid, manual=True)
-                        if not started:
-                            ui.notify(
-                                "Not started (already running/waiting?)",
-                                type="warning")
-                            return
-                        ui.notify(
-                            "Manual capture started — finish the "
-                            "session to review the proposal",
-                            type="positive")
-                        for _ in range(25):
-                            cur_runs = db.list_runs(tid)
-                            if cur_runs and cur_runs[0]["id"] > prev_id:
-                                ui.navigate.to(f"/runs/{cur_runs[0]['id']}")
+                        async def on_rerecord(_e=None,
+                                              tid=target_task["id"]) -> None:
+                            prev_runs = db.list_runs(tid)
+                            prev_id = prev_runs[0]["id"] if prev_runs else 0
+                            started = await orchestrator.start_run(
+                                tid, manual=True)
+                            if not started:
+                                ui.notify(
+                                    "Not started (already running/waiting?)",
+                                    type="warning")
                                 return
-                            await asyncio.sleep(0.1)
+                            ui.notify(
+                                "Manual capture started — finish the "
+                                "session to review the proposal",
+                                type="positive")
+                            for _ in range(25):
+                                cur_runs = db.list_runs(tid)
+                                if cur_runs and cur_runs[0]["id"] > prev_id:
+                                    ui.navigate.to(f"/runs/{cur_runs[0]['id']}")
+                                    return
+                                await asyncio.sleep(0.1)
 
-                    ui.button(
-                        "Test run", icon=ACTION_ICONS["run"],
-                        on_click=on_test_run,
-                    ).props("no-caps outline").mark("recipe-test-run")
-                    ui.button(
-                        "Re-record", icon="fiber_manual_record",
-                        on_click=on_rerecord,
-                    ).props("no-caps outline").mark("recipe-rerecord")
-            run_section = ui.column().classes("w-full")
+                        ui.button(
+                            "Test run", icon=ACTION_ICONS["run"],
+                            on_click=on_test_run,
+                        ).props("no-caps outline").mark("recipe-test-run")
+                        ui.button(
+                            "Re-record", icon="fiber_manual_record",
+                            on_click=on_rerecord,
+                        ).props("no-caps outline").mark("recipe-rerecord")
+                run_section = ui.column().classes("w-full")
+
+            if has_split:
+                default_tab = (
+                    "repair" if has_repair
+                    else ("proposal" if has_proposal else "catalog")
+                )
+                with ui.column().classes(
+                    "w-full min-w-0 lg:col-span-5 gap-2"
+                ).mark("recipe-split-right"):
+                    with ui.tabs().classes("w-full").props(
+                        "dense no-caps align=left"
+                    ).mark("recipe-split-tabs") as split_tabs:
+                        if has_repair:
+                            ui.tab("repair", label="Repair", icon="build") \
+                                .mark("recipe-tab-repair")
+                        if has_proposal:
+                            ui.tab("proposal", label="Proposal Diff",
+                                   icon="difference") \
+                                .mark("recipe-tab-proposal")
+                        if has_catalog_diff:
+                            ui.tab("catalog", label="Catalog Diff",
+                                   icon="compare_arrows") \
+                                .mark("recipe-tab-catalog")
+
+                    with ui.tab_panels(split_tabs, value=default_tab).classes(
+                        "w-full bg-transparent"
+                    ).props("animated=false").mark("recipe-split-panels"):
+                        if has_repair:
+                            with ui.tab_panel("repair").classes("p-0"):
+                                _render_failure_panel()
+
+                        if has_proposal:
+                            with ui.tab_panel("proposal").classes("p-0"):
+                                with ui.card().classes(
+                                    "w-full border border-slate-800 gap-2"
+                                ).mark("recipe-proposal-diff-panel"):
+                                    ui.label(
+                                        f"Proposal (run {proposal_run_id}) "
+                                        f"vs {path.name}"
+                                        if path.exists()
+                                        else f"New recipe proposal (run {proposal_run_id})"
+                                    ).classes("text-sm font-medium text-emerald-300")
+                                    proposal_diff_box = ui.column().classes(
+                                        "w-full gap-1"
+                                    )
+
+                                    def _render_proposal_diff(_e=None) -> None:
+                                        proposal_diff_box.clear()
+                                        base_text = text or ""
+                                        cur_text = editor.value or ""
+                                        diff_lines = list(difflib.unified_diff(
+                                            base_text.splitlines(),
+                                            cur_text.splitlines(),
+                                            fromfile=(path.name if path.exists()
+                                                      else "(none)"),
+                                            tofile=f"proposal (run {proposal_run_id})",
+                                            lineterm="",
+                                        ))
+                                        with proposal_diff_box:
+                                            if not path.exists():
+                                                ui.label(
+                                                    "No local recipe on disk yet — "
+                                                    "saving will create it."
+                                                ).classes("text-xs text-slate-400")
+                                            if diff_lines:
+                                                added = sum(
+                                                    1 for ln in diff_lines
+                                                    if ln.startswith("+")
+                                                    and not ln.startswith("+++")
+                                                )
+                                                removed = sum(
+                                                    1 for ln in diff_lines
+                                                    if ln.startswith("-")
+                                                    and not ln.startswith("---")
+                                                )
+                                                ui.label(
+                                                    f"+{added} / -{removed} lines"
+                                                ).classes("text-xs text-slate-400")
+                                                ui.code(
+                                                    "\n".join(diff_lines[:120]),
+                                                    language="diff",
+                                                ).classes(
+                                                    "w-full text-xs overflow-auto "
+                                                    "max-h-[26rem]"
+                                                ).mark("recipe-proposal-diff")
+                                            else:
+                                                ui.label(
+                                                    "No differences from saved recipe."
+                                                ).classes("text-xs text-slate-400")
+
+                                    refresh_proposal_diff_ref["fn"] = _render_proposal_diff
+                                    _render_proposal_diff()
+                                    editor.on_value_change(
+                                        lambda _e: _render_proposal_diff()
+                                    )
+
+                        if has_catalog_diff:
+                            with ui.tab_panel("catalog").classes("p-0"):
+                                with ui.card().classes(
+                                    "w-full border border-slate-800 gap-2"
+                                ).mark("recipe-catalog-diff-panel"):
+                                    with ui.row().classes(
+                                        "w-full items-center justify-between gap-2"
+                                    ):
+                                        ui.label(
+                                            f"Catalog ({entry.get('version') or 'latest'}) "
+                                            f"vs {path.name}"
+                                        ).classes("text-sm font-medium text-sky-300")
+                                        cat_diff_btn = ui.button(
+                                            "Load diff", icon="difference",
+                                        ).props("no-caps dense flat size=sm") \
+                                            .mark("recipe-catalog-diff-load")
+                                    cat_diff_box = ui.column().classes(
+                                        "w-full gap-1"
+                                    )
+
+                                    async def _load_catalog_diff(_e=None) -> None:
+                                        cat_diff_btn.disable()
+                                        cat_diff_box.clear()
+                                        with cat_diff_box:
+                                            ui.label("Loading catalog diff…") \
+                                                .classes("text-xs text-slate-400")
+                                        cat_text = entry.get("yaml") or None
+                                        cat_err = None
+                                        if cat_text is None:
+                                            cat_url = catalog.catalog_url(db)
+                                            if cat_url is None:
+                                                cat_diff_box.clear()
+                                                with cat_diff_box:
+                                                    ui.label("Catalog is disabled.") \
+                                                        .classes("text-xs text-slate-400")
+                                                cat_diff_btn.enable()
+                                                return
+                                            cat_text, cat_err = await asyncio.to_thread(
+                                                catalog.fetch_recipe_file, cat_url, entry)
+                                        cat_diff_box.clear()
+                                        with cat_diff_box:
+                                            if cat_err is not None or cat_text is None:
+                                                ui.label(
+                                                    f"Could not load catalog recipe: {cat_err}"
+                                                ).classes("text-xs text-rose-400")
+                                            else:
+                                                diff_lines = list(difflib.unified_diff(
+                                                    cat_text.splitlines(),
+                                                    (editor.value or "").splitlines(),
+                                                    fromfile="catalog",
+                                                    tofile=path.name,
+                                                    lineterm="",
+                                                ))
+                                                if diff_lines:
+                                                    added = sum(
+                                                        1 for ln in diff_lines
+                                                        if ln.startswith("+")
+                                                        and not ln.startswith("+++")
+                                                    )
+                                                    removed = sum(
+                                                        1 for ln in diff_lines
+                                                        if ln.startswith("-")
+                                                        and not ln.startswith("---")
+                                                    )
+                                                    ui.label(
+                                                        f"+{added} / -{removed} lines vs catalog"
+                                                    ).classes("text-xs text-slate-400")
+                                                    ui.code(
+                                                        "\n".join(diff_lines[:120]),
+                                                        language="diff",
+                                                    ).classes(
+                                                        "w-full text-xs overflow-auto "
+                                                        "max-h-[26rem]"
+                                                    ).mark("recipe-catalog-diff-code")
+                                                else:
+                                                    ui.label(
+                                                        "No line differences from catalog."
+                                                    ).classes("text-xs text-slate-400")
+                                        cat_diff_btn.set_text("Refresh diff")
+                                        cat_diff_btn.enable()
+
+                                    cat_diff_btn.on("click", _load_catalog_diff)
 
         def set_result(message: str, ok: bool) -> None:
             result_label.text = message

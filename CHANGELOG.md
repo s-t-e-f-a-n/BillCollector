@@ -17,7 +17,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   update, runs the repo's own catalog validation, and commits
   `BillCollector-Version` / `Recipe-Schema` / `Verified-At` trailers
   before pushing `recipe/<service>-<YYYYMMDD>` and opening (or reusing)
-  the PR. The copy-paste PR summary stays available without a token.
+   the PR. The copy-paste PR summary stays available without a token.
+- The recipe **Contribute / Push** dialog's copy-paste (Mode B) block now
+  shows the target filename, the recipe's `sha256`, and a ready-to-paste
+  `index.json` entry (add the entry, or replace the existing service
+  entry), and its PR summary titles the contribution `add recipe` /
+  `update recipe` to match the one-click path. The **Push branch & open
+  PR** button gains a tooltip, a lightweight confirm step (the push runs
+  only after **Confirm push**), and actionable hints: a failed push maps
+  its redacted tail to a write-access / `GITHUB_TOKEN` / network hint, and
+  a success explains what happens next and links the PR.
+  `doc/RECIPE_AUTHORING.md` now documents obtaining the write access Mode A
+  requires and the full manual copy-paste PR process.
 - v1 UI (Phases 1-2): a consolidated dark-theme UI restyled onto a WCAG-AA
   token set with a single canonical action-icon set. The dashboard
   consolidates task rows with a Quick-Detail drawer, an `Included / Omitted

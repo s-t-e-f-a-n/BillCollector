@@ -70,16 +70,73 @@ entry.
   the PR against the catalog's base branch (an open PR for that branch
   is reused, so a retry is safe).
 - **Mode B - copy-paste** (always available): the redacted PR summary
-  and the sanitized recipe YAML, ready to paste into a manual PR.
+  (with a ready-to-paste `index.json` entry and the recipe's
+  `sha256`) and the sanitized recipe YAML, ready to paste into a manual
+  PR.
+
+### Getting write access (Mode A)
+
+Mode A pushes from your GitHub account, so that account must hold
+collaborator **Write** access to the recipes repo — a fine-grained token
+can only grant what your account already has. A normal user's account
+does not have it by default, so request it first:
+
+1. Open an **issue** on
+   [`s-t-e-f-a-n/billcollector-recipes`](https://github.com/s-t-e-f-a-n/billcollector-recipes)
+   titled `Write access request: <your-github-handle> (<service>)`, with
+   your GitHub handle, the service, and "I'd like the one-click
+   Contribute / Push." in the body.
+2. A maintainer grants access: repo **Settings → Collaborators → Add
+   people → Write** (or you accept the invitation they send you).
+3. Then create the fine-grained personal access token and set it in the
+   container (below).
 
 One-time setup for Mode A: create a fine-grained GitHub personal access
-token with *Contents: Write* and *Pull requests: Write* on the recipes
-repo, add `GITHUB_TOKEN=...` to the root `.env`, and recreate the
-container (`docker compose up -d billcollector`). Without a token the
-push button stays hidden and Mode B remains available. The optional
-**Contribute repo** setting (`recipe_contribute_repo`) points Mode A at
-a different HTTPS GitHub repo URL; empty derives the target from the
-catalog URL.
+token scoped to the recipes repo only, with *Contents: Read + Write* and
+*Pull requests: Read + Write*, add `GITHUB_TOKEN=...` to the root
+`.env`, and recreate the container (`docker compose up -d
+billcollector`). Without a token the push button stays hidden and Mode B
+remains available. The optional **Contribute repo** setting
+(`recipe_contribute_repo`) points Mode A at a different HTTPS GitHub
+repo URL; empty derives the target from the catalog URL.
+
+Note: a token whose account lacks write access still shows the push
+button, but the push fails with a `403`. The in-app failure hint points
+back here — request write access (step 1 above) or fall back to the
+copy-paste Mode B.
+
+### Publishing with copy-paste (Mode B)
+
+Mode B needs no token and no git. The dialog already builds the two
+artifacts, and both are required (the repo's CI validates that
+`index.json`, the recipe file, and the file's `sha256` agree):
+
+- the **sanitized recipe YAML** → becomes the recipe file
+  `recipe-pw__<service>.yaml`;
+- the **`index.json` entry** → goes into the repo's `index.json`.
+
+**Web-UI flow (no git):**
+
+1. Copy the sanitized YAML and the `index.json` entry from the dialog.
+2. On `s-t-e-f-a-n/billcollector-recipes`, **Fork** the repo.
+3. In your fork, **Add file → Create new file** named
+   `recipe-pw__<service>.yaml` and paste the YAML (for an existing
+   recipe, edit that file and replace its contents).
+4. Edit `index.json`: add the entry, or replace the existing entry for
+   `<service>`; keep it valid JSON. For a manual PR set the entry's
+   `source` to the URL of the branch you are opening.
+5. **Commit** to a new branch named `recipe/<service>-<YYYYMMDD>`.
+6. Click **Compare & pull request** → target
+   `s-t-e-f-a-n/billcollector-recipes`, base `main`, head your branch.
+7. Paste the dialog's PR title and body, then **Create pull request**.
+
+**Git flow (technical):** fork/clone, add the recipe file, edit
+`index.json`, commit `recipe(<service>): add|update recipe` with the
+`BillCollector-Version` / `Recipe-Schema` / `Verified-At` trailers, push
+the branch, and open the PR. Mode A automates exactly this.
+
+After a PR merges, the recipe ships in the next catalog release with
+`origin: community` and your name preserved.
 
 ## Chain locators and actions
 

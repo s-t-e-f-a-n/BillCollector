@@ -40,21 +40,33 @@ COLUMNS = [
 # A deduplicated download is rendered as an outlined badge (a plain
 # string cell cannot carry one): the slot draws the ``duplicate`` cell
 # as a ``q-badge`` whenever it is not ``—`` (the same slot pattern as
-# the dashboard's body). The per-row **Retry delivery** icon button
-# (``refresh`` icon, a hover tooltip carries the action text; issue #24
-# C8) appears only on retryable rows; as on the dashboard, the slot
-# template is not a NiceGUI element, so the button dispatches a
-# bubbling DOM ``dlretry`` CustomEvent (``detail`` = the payload) that
-# the owning page binds on the table root with the same bare-``detail``
-# js_handler, and ``.stop`` keeps the click from reaching the row. The
-# default cell span carries the mono flag of the table convention.
+# the dashboard's body). The Delivery cell is a color-coded
+# ``q-badge`` (``delivery_color``: blue = downloaded/staged, orange =
+# pending delivery/published, green = delivered/consumed, red = failed;
+# an unknown state renders a plain ``—``) whose hover tooltip carries
+# the raw internal state (``delivery_tip``, FR-4.1). The per-row
+# **Retry** button (``refresh`` icon + label; issue #24 C8) appears
+# only on retryable rows; as on the dashboard, the slot template is not
+# a NiceGUI element, so the button dispatches a bubbling DOM ``dlretry``
+# CustomEvent (``detail`` = the payload) that the owning page binds on
+# the table root with the same bare-``detail`` js_handler, and ``.stop``
+# keeps the click from reaching the row. The default cell span carries
+# the mono flag of the table convention.
 BODY = """
 <q-tr :props="props">
   <q-td v-for="col in props.cols" :key="col.name">
     <q-badge v-if="col.name === 'duplicate' && props.row[col.name] !== '—'"
              color="orange" outline>{{ props.row[col.name] }}</q-badge>
+    <span v-else-if="col.name === 'delivery'">
+      <q-badge v-if="props.row.delivery_color"
+               :color="props.row.delivery_color" outline>
+        {{ props.row[col.name] }}
+        <q-tooltip>{{ props.row.delivery_tip }}</q-tooltip>
+      </q-badge>
+      <span v-else class="text-slate-400">—</span>
+    </span>
     <span v-else-if="col.name === 'actions'">
-      <q-btn v-if="props.row.retryable" size="sm" icon="refresh"
+      <q-btn v-if="props.row.retryable" size="sm" icon="refresh" label="Retry"
              @click.stop="$event.currentTarget.dispatchEvent(new CustomEvent('dlretry', {detail: {id: props.row.id, task: props.row.task}, bubbles: true}))">
         <q-tooltip>Retry delivery</q-tooltip>
       </q-btn>
@@ -94,6 +106,17 @@ def _delivery_label(state, attempts) -> str:
     return "—"
 
 
+# The badge color per internal delivery state (Phase 4 item 2, FR-4.1):
+# the exposed label stays human-readable, the color carries the state at
+# a glance, and the badge's tooltip carries the raw internal state.
+_DELIVERY_COLORS = {
+    "staged": "blue",
+    "published": "orange",
+    "consumed": "green",
+    "failed": "red",
+}
+
+
 def build_download_rows(db: Database, task_id: int | None = None) -> list[dict]:
     """One display row per Download, newest first (D4.3).
 
@@ -101,7 +124,10 @@ def build_download_rows(db: Database, task_id: int | None = None) -> list[dict]:
     options (the table's ``row_key`` is the row index, as on the
     dashboard). The hidden ``retryable`` field drives the per-row Retry
     delivery button (issue #24 C8): every non-``consumed``,
-    non-duplicate row."""
+    non-duplicate row. ``delivery_color`` / ``delivery_tip`` (Phase 4
+    item 2, FR-4.1) render the Delivery cell as a color-coded badge
+    whose tooltip carries the raw internal state; both are ``None`` for
+    an unknown state (the cell falls back to ``—``)."""
     rows = []
     for d in reversed(db.list_downloads(task_id=task_id)):
         task = db.get_task(d["task_id"]) if d["task_id"] is not None else None
@@ -122,6 +148,9 @@ def build_download_rows(db: Database, task_id: int | None = None) -> list[dict]:
             "duplicate": (f"duplicate of #{d['duplicate_of_id']}"
                           if d["duplicate_of_id"] else "—"),
             "delivery": _delivery_label(d["state"], d["delivery_attempts"]),
+            "delivery_color": _DELIVERY_COLORS.get(d["state"]),
+            "delivery_tip": (f"internal state: {d['state']}"
+                             if d["state"] in _DELIVERY_COLORS else None),
             "date": (d["created_at"] or "—")[:19],
             "retryable": d["state"] != "consumed" and not d["duplicate_of_id"],
         })

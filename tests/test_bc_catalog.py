@@ -165,6 +165,66 @@ def test_catalog_url_custom_row_wins(db):
     assert catalog.catalog_url(db) == "https://host/cat/index.json"
 
 
+# ---- contribute_repo_for ----------------------------------------------
+
+def test_contribute_repo_default_catalog_is_the_official_repo(db):
+    assert catalog.contribute_repo_for(db) == (
+        "https://github.com/s-t-e-f-a-n/billcollector-recipes.git", "main")
+
+
+def test_contribute_repo_github_catalog_derives_owner_repo_branch(db):
+    db.set_setting("recipe_catalog_url",
+                   "https://raw.githubusercontent.com/acme/recipes/dev/"
+                   "index.json")
+    assert catalog.contribute_repo_for(db) == (
+        "https://github.com/acme/recipes.git", "dev")
+
+
+def test_contribute_repo_override_wins_verbatim(db):
+    db.set_setting("recipe_contribute_repo", "https://github.com/me/recipes")
+    db.set_setting("recipe_catalog_url",
+                   "https://raw.githubusercontent.com/acme/recipes/dev/"
+                   "index.json")
+    assert catalog.contribute_repo_for(db) == (
+        "https://github.com/me/recipes", "main")
+
+
+@pytest.mark.parametrize("url", [
+    "git@github.com:acme/recipes.git",       # SSH: the container has no keys
+    "http://github.com/acme/recipes.git",     # plain HTTP
+    "https://gitlab.com/acme/recipes.git",    # non-GitHub host
+    "https://github.com/acme",                # no repo segment
+    "https://github.com/acme/recipes/extra",  # deeper path
+])
+def test_contribute_repo_unsupported_override_is_none(db, url):
+    db.set_setting("recipe_contribute_repo", url)
+    assert catalog.contribute_repo_for(db) is None
+
+
+@pytest.mark.parametrize("url", [
+    "/srv/recipes",  # a plain directory of recipe files
+    "https://raw.githubusercontent.com/acme/recipes/main/"
+    "recipe-pw__examplemobile.yaml",
+    "https://example.com/catalog/index.json",  # another host
+    "https://raw.githubusercontent.com/acme/recipes/main",  # no index.json
+    "https://github.com/acme/recipes.git",  # git URL, not the raw index
+])
+def test_contribute_repo_unresolvable_catalog_is_none(db, url):
+    db.set_setting("recipe_catalog_url", url)
+    assert catalog.contribute_repo_for(db) is None
+
+
+def test_contribute_repo_disabled_catalog_is_none(db):
+    db.set_setting("recipe_catalog_enabled", "0")
+    assert catalog.contribute_repo_for(db) is None
+
+
+def test_contribute_repo_blank_override_falls_back_to_the_catalog(db):
+    db.set_setting("recipe_contribute_repo", "   ")
+    assert catalog.contribute_repo_for(db) == (
+        "https://github.com/s-t-e-f-a-n/billcollector-recipes.git", "main")
+
+
 # ---- fetch_index -------------------------------------------------------
 
 def test_fetch_index_success_writes_cache(db, dirs, monkeypatch):

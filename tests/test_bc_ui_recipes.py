@@ -1625,6 +1625,87 @@ async def test_contribute_button_gates_on_clean_automatic_run(
     assert btn2.enabled is True
 
 
+def _verified_run(testdb, seed) -> int:
+    """A content-matched clean automatic success run (the verified-run
+    gate evidence) for the seeded recipe file."""
+    file_sha = hashlib.sha256(seed["path"].read_bytes()).hexdigest()
+    rid = testdb.create_run(seed["task"])
+    testdb.update_run(rid, result="success", recipe_sha256=file_sha)
+    return rid
+
+
+async def test_contribute_push_hidden_without_github_token(
+        user, testdb, tmp_path, monkeypatch):
+    """Mode A (the one-click PR push) is hidden without a GITHUB_TOKEN:
+    the dialog keeps only the copy-paste Mode B block."""
+    service = "svc-noauth"
+    seed = _seed_recipe(tmp_path, monkeypatch, testdb, service)
+    _verified_run(testdb, seed)
+    monkeypatch.delenv("GITHUB_TOKEN", raising=False)
+    await _login(user, testdb)
+    await user.open(f"/recipes/{service}")
+    await user.should_see(marker="recipe-contribute-btn", retries=10)
+
+    user.find(marker="recipe-contribute-btn").click()
+    await user.should_see(marker="recipe-contribute-dialog-title")
+
+    await user.should_not_see(marker="recipe-contribute-push")
+    await user.should_not_see(marker="recipe-contribute-target")
+
+
+async def test_contribute_push_shown_with_token_and_target_label(
+        user, testdb, tmp_path, monkeypatch):
+    """With GITHUB_TOKEN set and the default catalog (a
+    raw.githubusercontent index URL), Mode A is offered and the dialog
+    names the derived target repository."""
+    service = "svc-withauth"
+    seed = _seed_recipe(tmp_path, monkeypatch, testdb, service)
+    _verified_run(testdb, seed)
+    monkeypatch.setenv("GITHUB_TOKEN", "test-token")
+    await _login(user, testdb)
+    await user.open(f"/recipes/{service}")
+    await user.should_see(marker="recipe-contribute-btn", retries=10)
+
+    user.find(marker="recipe-contribute-btn").click()
+    await user.should_see(marker="recipe-contribute-push")
+    (target,) = user.find(marker="recipe-contribute-target").elements
+    assert "s-t-e-f-a-n/billcollector-recipes" in target.text
+
+
+async def test_contribute_push_reverifies_gates_before_pushing(
+        user, testdb, tmp_path, monkeypatch):
+    """The push worker re-checks the quality gates in the worker thread
+    (D6): a file that stops validating after the dialog opened is
+    never pushed."""
+    from billcollector import gitcommit
+
+    service = "svc-reverify"
+    seed = _seed_recipe(tmp_path, monkeypatch, testdb, service)
+    _verified_run(testdb, seed)
+    monkeypatch.setenv("GITHUB_TOKEN", "test-token")
+
+    pushed = []
+
+    def fake_contribute(*args, **kwargs):
+        pushed.append((args, kwargs))
+        return True, "https://github.com/s-t-e-f-a-n/billcollector-recipes/pull/1"
+
+    monkeypatch.setattr(gitcommit, "contribute_recipe_pr", fake_contribute)
+
+    await _login(user, testdb)
+    await user.open(f"/recipes/{service}")
+    await user.should_see(marker="recipe-contribute-btn", retries=10)
+    user.find(marker="recipe-contribute-btn").click()
+    await user.should_see(marker="recipe-contribute-push")
+
+    # The dialog is open; the file then stops validating (a gate is
+    # stale at click time).
+    seed["path"].write_text("not: [valid yaml", encoding="utf-8")
+    user.find(marker="recipe-contribute-push").click()
+    await user.should_see(content="quality gates no longer pass", retries=10)
+    assert pushed == []
+
+
 async def test_mark_login_graceful_immediately_refreshes_quality_checker(
         user, testdb, tmp_path, monkeypatch):
     """Clicking 'Mark login steps graceful' immediately clears the semantic

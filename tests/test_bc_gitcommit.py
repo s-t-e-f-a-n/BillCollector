@@ -7,15 +7,19 @@ second no-op commit succeeds without a new commit; a dirty unrelated
 file is never swept in (only the recipe file is staged/committed).
 """
 
+import hashlib
+import json
 import subprocess
 import sys
+from datetime import datetime
 from pathlib import Path
 
 import pytest
+import requests
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "apps"))
 
-from billcollector import gitcommit  # noqa: E402
+from billcollector import config, gitcommit  # noqa: E402
 
 RECIPE_NAME = "recipe-pw__testhappy.yaml"
 
@@ -97,6 +101,402 @@ def test_missing_repo_fails_cleanly(tmp_path):
                                    repo=tmp_path / "no-repo")
     assert ok is False
     assert out
+
+
+# ---------------------------------------------------------------------------
+# Mode A: contribute_recipe_pr (clone + index update + gate + push + REST PR)
+# ---------------------------------------------------------------------------
+
+TOKEN = "SECRET-TOKEN"
+CONTRIB_URL = "https://github.com/acme/recipes.git"
+
+# A stand-in for the recipes repo's tools/validate_catalog.py: records
+# its own invocation (argv + PYTHONPATH) and exits with GATE_EXIT.
+GATE_STUB = """\
+import json, os, sys
+probe = os.environ.get("GATE_PROBE")
+if probe:
+    with open(probe, "w", encoding="utf-8") as f:
+        json.dump({"argv": sys.argv,
+                   "pythonpath": os.environ.get("PYTHONPATH", "")}, f)
+sys.exit(int(os.environ.get("GATE_EXIT", "0")))
+"""
+
+SEED_RECIPE = RECIPE.replace("testhappy", "seedsvc")
+
+
+class _SettingsDB:
+    """Minimal ``get_setting`` stub for the catalog resolution."""
+
+    def __init__(self, settings=None):
+        self._settings = dict(settings or {})
+
+    def get_setting(self, key):
+        return self._settings.get(key)
+
+
+def test_can_contribute_push_requires_token_and_resolvable_repo(monkeypatch):
+    db = _SettingsDB({"recipe_catalog_url":
+                      "https://raw.githubusercontent.com/acme/recipes/"
+                      "dev/index.json"})
+    monkeypatch.delenv("GITHUB_TOKEN", raising=False)
+    assert gitcommit.can_contribute_push(db) is False
+    monkeypatch.setenv("GITHUB_TOKEN", "tok")
+    assert gitcommit.can_contribute_push(db) is True
+    # A plain directory catalog has no PR target: Mode B only.
+    assert gitcommit.can_contribute_push(
+        _SettingsDB({"recipe_catalog_url": "/srv/recipes"})) is False
+
+
+def test_github_token_strips_and_defaults_empty(monkeypatch):
+    monkeypatch.setenv("GITHUB_TOKEN", "  abc  ")
+    assert gitcommit.github_token() == "abc"
+    monkeypatch.delenv("GITHUB_TOKEN")
+    assert gitcommit.github_token() == ""
+
+
+def test_push_url_injects_the_token():
+    assert (gitcommit._push_url("https://github.com/acme/recipes.git", "tok")
+            == "https://x-access-token:tok@github.com/acme/recipes.git")
+
+
+def test_redact_replaces_every_occurrence():
+    assert gitcommit.redact(f"a{TOKEN}b{TOKEN}c", TOKEN) == "a***b***c"
+    assert gitcommit.redact("nothing", "", TOKEN) == "nothing"
+
+
+# -- apply_contribution (pure) ------------------------------------------------
+
+def _existing_index():
+    return {"recipes": [
+        {"service": "aaa", "name": "AAA", "description": "a",
+         "sha256": "1" * 64, "version": "1", "origin": "community",
+         "updated": "2026-12-01", "source": "s"},
+        {"service": "coned", "name": "ConEd", "description": "d",
+         "sha256": "2" * 64, "version": "3", "origin": "official",
+         "updated": "2026-11-01", "source": "s"},
+        {"service": "zzz", "name": "ZZZ", "description": "z",
+         "sha256": "3" * 64, "version": "x", "origin": "community",
+         "updated": "2026-12-01", "source": "s"},
+    ]}
+
+
+def test_apply_contribution_update_touches_only_the_three_fields():
+    index = _existing_index()
+    snapshot = json.loads(json.dumps(index))
+    new, is_new = gitcommit.apply_contribution(
+        index, service="coned", name="IGNORED", description="IGNORED",
+        sha256="f" * 64, source="IGNORED")
+    assert is_new is False
+    assert index == snapshot  # pure: the input is not modified
+    entry = new["recipes"][1]
+    assert entry["sha256"] == "f" * 64
+    assert entry["version"] == "4"
+    assert entry["updated"] == datetime.now().strftime("%Y-%m-%d")
+    assert entry["name"] == "ConEd"      # preserved
+    assert entry["origin"] == "official"  # preserved
+    assert entry["source"] == "s"         # preserved
+    assert list(entry.keys()) == list(gitcommit.INDEX_KEY_ORDER)
+    assert new["recipes"][0] == snapshot["recipes"][0]
+    assert new["recipes"][2] == snapshot["recipes"][2]
+
+
+def test_apply_contribution_update_with_unparseable_version():
+    new, is_new = gitcommit.apply_contribution(
+        _existing_index(), service="zzz", name="n", description="d",
+        sha256="f" * 64, source="s")
+    assert is_new is False
+    assert new["recipes"][2]["version"] == "2"
+
+
+def test_apply_contribution_new_entry_is_alphabetical_with_key_order():
+    new, is_new = gitcommit.apply_contribution(
+        _existing_index(), service="mmm", name="MMM", description="md",
+        sha256="e" * 64,
+        source="https://github.com/acme/recipes/tree/recipe/mmm-20261225")
+    assert is_new is True
+    services = [e["service"] for e in new["recipes"]]
+    assert services == ["aaa", "coned", "mmm", "zzz"]
+    entry = new["recipes"][2]
+    assert list(entry.keys()) == list(gitcommit.INDEX_KEY_ORDER)
+    assert entry["version"] == "1"
+    assert entry["origin"] == "community"
+    assert entry["name"] == "MMM"
+    assert entry["description"] == "md"
+    assert entry["source"] == \
+        "https://github.com/acme/recipes/tree/recipe/mmm-20261225"
+    assert entry["updated"] == datetime.now().strftime("%Y-%m-%d")
+
+
+# -- end-to-end against a local bare remote -----------------------------------
+
+def _seed_bare(tmp_path, entries):
+    """A local bare remote seeded with index.json, one recipe file per
+    entry, and the stub catalog gate on branch ``main``."""
+    bare = tmp_path / "remote.git"
+    bare.mkdir()
+    _git(bare, "init", "--bare", "-b", "main")
+    work = tmp_path / "seed"
+    work.mkdir()
+    _git(work, "init", "-b", "main")
+    _git(work, "config", "user.email", "seed@test.local")
+    _git(work, "config", "user.name", "Seed")
+    (work / "index.json").write_text(
+        json.dumps({"recipes": [dict(e) for e in entries]}, indent=2,
+                   ensure_ascii=False) + "\n", encoding="utf-8")
+    files = ["index.json"]
+    for entry in entries:
+        name = config.recipe_filename_for(entry["service"])
+        (work / name).write_text(SEED_RECIPE, encoding="utf-8")
+        files.append(name)
+    tools = work / "tools"
+    tools.mkdir()
+    (tools / "validate_catalog.py").write_text(GATE_STUB, encoding="utf-8")
+    _git(work, "add", "--", *files, "tools/validate_catalog.py")
+    _git(work, "commit", "-m", "seed")
+    _git(work, "push", str(bare), "main")
+    return bare
+
+
+def _recipe_path(tmp_path, service):
+    text = RECIPE.replace("testhappy", service)
+    path = tmp_path / config.recipe_filename_for(service)
+    path.write_text(text, encoding="utf-8")
+    return path
+
+
+class _Resp:
+    def __init__(self, status_code, payload=None, text=""):
+        self.status_code = status_code
+        self._payload = payload
+        self.text = text
+
+    def json(self):
+        return self._payload
+
+
+def _e2e(monkeypatch, tmp_path, entries, get_resp=None, post_resp=None):
+    """The full Mode A harness: a local bare remote standing in for
+    github.com/acme/recipes, the env-var token, a local git identity,
+    DATA_DIR under tmp, the clone pointed at the bare remote, the push
+    URL replaced by the bare remote path, and a stubbed requests."""
+    bare = _seed_bare(tmp_path, entries)
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    monkeypatch.setattr(gitcommit.config, "DATA_DIR", data_dir)
+    monkeypatch.setenv("GITHUB_TOKEN", TOKEN)
+    monkeypatch.setenv("GIT_AUTHOR_NAME", "UI Test")
+    monkeypatch.setenv("GIT_AUTHOR_EMAIL", "ui@test.local")
+    monkeypatch.setenv("GIT_COMMITTER_NAME", "UI Test")
+    monkeypatch.setenv("GIT_COMMITTER_EMAIL", "ui@test.local")
+
+    def fake_clone(url, dest, base_branch):
+        return subprocess.run(
+            ["git", "clone", "--depth", "1", "--branch", base_branch,
+             str(bare), str(dest)], capture_output=True, text=True,
+            timeout=gitcommit.CLONE_TIMEOUT)
+
+    monkeypatch.setattr(gitcommit, "_git_clone", fake_clone)
+    monkeypatch.setattr(gitcommit, "_push_url",
+                        lambda repo_url, token: str(bare))
+
+    calls = {"get": None, "post": None}
+    get_resp = get_resp or _Resp(200, [])
+    post_resp = post_resp or _Resp(
+        201, {"html_url": "https://github.com/acme/recipes/pull/77"})
+
+    class _FakeRequests:
+        RequestException = requests.RequestException
+
+        @staticmethod
+        def get(url, headers=None, params=None, timeout=None):
+            calls["get"] = {"url": url, "headers": headers,
+                            "params": params, "timeout": timeout}
+            return get_resp
+
+        @staticmethod
+        def post(url, headers=None, json=None, timeout=None):
+            calls["post"] = {"url": url, "headers": headers,
+                             "json": json, "timeout": timeout}
+            return post_resp
+
+    monkeypatch.setattr(gitcommit, "requests", _FakeRequests)
+    return {"bare": bare, "data_dir": data_dir, "calls": calls}
+
+
+def _seed_entries():
+    return [{"service": "coned", "name": "ConEd", "description": "Seed entry.",
+             "sha256": "a" * 64, "version": "1", "origin": "community",
+             "updated": "2026-12-01",
+             "source": "https://github.com/acme/recipes/tree/main"}]
+
+
+def test_contribute_pr_pushes_branch_and_opens_pr(monkeypatch, tmp_path):
+    e2e = _e2e(monkeypatch, tmp_path, _seed_entries())
+    bare, calls = e2e["bare"], e2e["calls"]
+    recipe = _recipe_path(tmp_path, "coned")
+    phases = []
+    ok, out = gitcommit.contribute_recipe_pr(
+        "coned", recipe, None,
+        verified_at="2026-12-25 10:00:00",
+        bc_version="v0.9-6-g7d1f848", schema_version=1,
+        repo_url=CONTRIB_URL, base_branch="main",
+        on_progress=phases.append)
+    assert ok is True, out
+    assert out == "https://github.com/acme/recipes/pull/77"
+    assert TOKEN not in out
+    assert phases == ["cloning", "validating", "pushing"]
+
+    branch = "recipe/coned-" + datetime.now().strftime("%Y%m%d")
+    branches = _git(bare, "branch", "--format=%(refname:short)").splitlines()
+    assert branch in branches
+    # Exactly the recipe file and index.json are committed on the branch.
+    names = sorted(
+        _git(bare, "show", "--name-only", "--pretty=", branch).splitlines())
+    assert names == ["index.json", config.recipe_filename_for("coned")]
+
+    msg = _git(bare, "log", "-1", "--format=%B", branch)
+    assert msg.startswith("recipe(coned): update recipe")
+    assert "BillCollector-Version: v0.9-6-g7d1f848" in msg
+    assert "Recipe-Schema: 1" in msg
+    assert "Verified-At: 2026-12-25 10:00:00" in msg
+
+    index = json.loads(_git(bare, "show", f"{branch}:index.json"))
+    entry = index["recipes"][0]
+    assert entry["service"] == "coned"
+    assert entry["sha256"] == hashlib.sha256(recipe.read_bytes()).hexdigest()
+    assert entry["version"] == "2"
+    assert entry["updated"] == datetime.now().strftime("%Y-%m-%d")
+    assert entry["name"] == "ConEd"  # preserved, not re-derived
+    assert entry["source"] == "https://github.com/acme/recipes/tree/main"
+
+    # The REST PR calls carry the right target, auth, and body.
+    get, post = calls["get"], calls["post"]
+    assert get["url"] == "https://api.github.com/repos/acme/recipes/pulls"
+    assert get["params"] == {"state": "open", "head": f"acme:{branch}"}
+    assert post["url"] == get["url"]
+    assert post["headers"]["Authorization"] == f"Bearer {TOKEN}"
+    assert post["headers"]["Accept"] == "application/vnd.github+json"
+    assert post["headers"]["User-Agent"] == "BillCollector"
+    body = post["json"]
+    assert body["head"] == branch
+    assert body["base"] == "main"
+    assert body["title"] == "recipe(coned): update recipe"
+    assert "Quality gates (all passing):" in body["body"]
+    assert "BillCollector-Version: v0.9-6-g7d1f848" in body["body"]
+
+    # The ephemeral clone is removed.
+    assert list(e2e["data_dir"].glob("contribute/*/")) == []
+
+
+def test_contribute_pr_new_recipe_adds_index_entry(monkeypatch, tmp_path):
+    entries = [
+        {"service": "aaa", "name": "AAA", "description": "a",
+         "sha256": "b" * 64, "version": "1", "origin": "community",
+         "updated": "2026-12-01", "source": "s"},
+        {"service": "zzz", "name": "ZZZ", "description": "z",
+         "sha256": "c" * 64, "version": "1", "origin": "community",
+         "updated": "2026-12-01", "source": "s"},
+    ]
+    e2e = _e2e(monkeypatch, tmp_path, entries)
+    recipe = _recipe_path(tmp_path, "midsvc")
+    ok, out = gitcommit.contribute_recipe_pr(
+        "midsvc", recipe, None, bc_version="v0.9-6-g7d1f848",
+        schema_version=1, repo_url=CONTRIB_URL)
+    assert ok is True, out
+
+    branch = "recipe/midsvc-" + datetime.now().strftime("%Y%m%d")
+    index = json.loads(_git(e2e["bare"], "show", f"{branch}:index.json"))
+    assert [e["service"] for e in index["recipes"]] == \
+        ["aaa", "midsvc", "zzz"]
+    entry = index["recipes"][1]
+    assert entry["version"] == "1"
+    assert entry["origin"] == "community"
+    assert entry["name"] == "midsvc"  # the recipe's serviceName
+    assert entry["sha256"] == hashlib.sha256(recipe.read_bytes()).hexdigest()
+    assert entry["source"] == f"https://github.com/acme/recipes/tree/{branch}"
+    assert _git(e2e["bare"], "log", "-1", "--format=%s", branch) == \
+        "recipe(midsvc): add recipe"
+
+
+def test_contribute_pr_gate_failure_blocks_push(monkeypatch, tmp_path):
+    e2e = _e2e(monkeypatch, tmp_path, _seed_entries())
+    probe = tmp_path / "gate-probe.json"
+    monkeypatch.setenv("GATE_PROBE", str(probe))
+    monkeypatch.setenv("GATE_EXIT", "1")
+    recipe = _recipe_path(tmp_path, "coned")
+    ok, out = gitcommit.contribute_recipe_pr("coned", recipe, None,
+                                             repo_url=CONTRIB_URL)
+    assert ok is False
+    assert "catalog gate failed" in out
+    branches = _git(e2e["bare"], "branch",
+                    "--format=%(refname:short)").splitlines()
+    assert branches == ["main"]  # nothing pushed
+    assert e2e["calls"]["post"] is None
+    assert list(e2e["data_dir"].glob("contribute/*/")) == []
+    # The gate ran the clone's own script with the apps dir on PYTHONPATH.
+    probe_data = json.loads(probe.read_text(encoding="utf-8"))
+    assert probe_data["argv"][-2:] == ["--root", probe_data["argv"][-1]]
+    assert str(gitcommit.REPO_ROOT / "apps") in probe_data["pythonpath"]
+
+
+def test_contribute_pr_without_token_reports_the_env_instruction(monkeypatch):
+    monkeypatch.delenv("GITHUB_TOKEN", raising=False)
+    ok, out = gitcommit.contribute_recipe_pr("coned", "/tmp/nope.yaml", None,
+                                             repo_url=CONTRIB_URL)
+    assert ok is False
+    assert "GITHUB_TOKEN" in out and ".env" in out
+
+
+def test_contribute_pr_rejects_a_second_concurrent_run(monkeypatch):
+    monkeypatch.setenv("GITHUB_TOKEN", TOKEN)
+    with gitcommit._CONTRIBUTE_LOCK:
+        ok, out = gitcommit.contribute_recipe_pr("coned", "/tmp/nope.yaml",
+                                                 None, repo_url=CONTRIB_URL)
+    assert ok is False
+    assert "already in progress" in out
+
+
+def test_contribute_pr_push_failure_is_redacted(monkeypatch, tmp_path):
+    e2e = _e2e(monkeypatch, tmp_path, _seed_entries())
+    # A failing push URL with the token embedded: git errors echo it.
+    monkeypatch.setattr(
+        gitcommit, "_push_url",
+        lambda repo_url, token: f"/nonexistent/remote-{token}.git")
+    recipe = _recipe_path(tmp_path, "coned")
+    ok, out = gitcommit.contribute_recipe_pr("coned", recipe, None,
+                                             repo_url=CONTRIB_URL)
+    assert ok is False
+    assert out
+    assert TOKEN not in out
+    assert list(e2e["data_dir"].glob("contribute/*/")) == []
+
+
+def test_contribute_pr_api_failure_reports_the_branch_url(monkeypatch, tmp_path):
+    e2e = _e2e(monkeypatch, tmp_path, _seed_entries(),
+               post_resp=_Resp(500, text="boom"))
+    recipe = _recipe_path(tmp_path, "coned")
+    ok, out = gitcommit.contribute_recipe_pr("coned", recipe, None,
+                                             repo_url=CONTRIB_URL)
+    assert ok is True  # the push landed: the branch URL is the result
+    branch = "recipe/coned-" + datetime.now().strftime("%Y%m%d")
+    assert f"https://github.com/acme/recipes/tree/{branch}" in out
+    assert "PR creation failed" in out
+    assert TOKEN not in out
+
+
+def test_contribute_pr_reuses_an_existing_open_pr(monkeypatch, tmp_path):
+    e2e = _e2e(
+        monkeypatch, tmp_path, _seed_entries(),
+        get_resp=_Resp(200,
+                       [{"html_url":
+                         "https://github.com/acme/recipes/pull/9"}]))
+    recipe = _recipe_path(tmp_path, "coned")
+    ok, out = gitcommit.contribute_recipe_pr("coned", recipe, None,
+                                             repo_url=CONTRIB_URL)
+    assert ok is True
+    assert out == "https://github.com/acme/recipes/pull/9"
+    assert e2e["calls"]["post"] is None  # no duplicate PR
 
 
 if __name__ == "__main__":

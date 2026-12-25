@@ -231,6 +231,26 @@ async def test_recipe_catalog_url_round_trips_and_allows_empty(user, testdb):
     assert _field(user, "recipe_catalog_url").value == ""
 
 
+async def test_contribute_repo_round_trips_and_allows_empty(user, testdb):
+    """The Contribute repo field writes its Settings row through the
+    single Save; clearing it is valid (empty = derive the PR target
+    from the catalog URL)."""
+    await _login(user, testdb)
+    await user.open("/settings")
+
+    assert _field(user, "recipe_contribute_repo").value == ""
+    _field(user, "recipe_contribute_repo").value = \
+        "https://github.com/acme/recipes"
+    user.find(marker="set-save").click()
+    assert testdb.get_setting("recipe_contribute_repo") \
+        == "https://github.com/acme/recipes"
+    assert user.notify.contains("Settings saved")
+
+    _field(user, "recipe_contribute_repo").value = "   "
+    user.find(marker="set-save").click()
+    assert testdb.get_setting("recipe_contribute_repo") == ""
+
+
 async def test_vault_fields_round_trip_and_allow_empty(user, testdb):
     """The vault fields write their Settings rows through the single
     Save; clearing one is valid (empty = environment fallback), unlike

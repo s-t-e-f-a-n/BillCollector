@@ -363,9 +363,22 @@ def test_contribution_readiness_text_override_reflects_live_fixes(tmp_path):
 
 def test_contribute_recipe_pr_transports_version_trailers(tmp_path, monkeypatch):
     from types import SimpleNamespace
+    from pathlib import Path
+
     from billcollector import gitcommit
 
     recorded = {}
+
+    def fake_git_clone(repo_url, dest, base_branch="main"):
+        dest = Path(dest)
+        dest.mkdir(parents=True, exist_ok=True)
+        (dest / "index.json").write_text(
+            json.dumps({"recipes": [{"service": "svc", "sha256": "old"}]}),
+            encoding="utf-8")
+        (dest / "tools").mkdir()
+        (dest / "tools" / "validate_catalog.py").write_text("pass\n",
+                                                           encoding="utf-8")
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
 
     def fake_git(repo, *args):
         recorded.setdefault("git", []).append(args)
@@ -375,14 +388,37 @@ def test_contribute_recipe_pr_transports_version_trailers(tmp_path, monkeypatch)
         recorded["commit_msg"] = msg
         return True, "ok"
 
-    def fake_run(cmd, **kwargs):
-        recorded["gh_cmd"] = cmd
-        return SimpleNamespace(returncode=0, stdout="https://github.com/o/r/pull/1\n", stderr="")
+    def fake_gate_run(cmd, **kwargs):
+        recorded["gate_cmd"] = cmd
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
 
+    class _Resp:
+        def __init__(self, status, payload):
+            self.status_code = status
+            self._payload = payload
+            self.text = str(payload)
+
+        def json(self):
+            return self._payload
+
+    def fake_get(url, **kwargs):
+        recorded["get"] = kwargs
+        return _Resp(404, [])
+
+    def fake_post(url, **kwargs):
+        recorded["post"] = kwargs
+        return _Resp(201, {"html_url": "https://github.com/o/r/pull/1"})
+
+    import requests as _requests
+    monkeypatch.setattr(gitcommit, "requests", SimpleNamespace(
+        get=fake_get, post=fake_post,
+        RequestException=_requests.RequestException))
+    monkeypatch.setenv("GITHUB_TOKEN", "SECRET-TOKEN")
+    monkeypatch.setattr(gitcommit.config, "DATA_DIR", tmp_path / "data")
+    monkeypatch.setattr(gitcommit, "_git_clone", fake_git_clone)
     monkeypatch.setattr(gitcommit, "_git", fake_git)
     monkeypatch.setattr(gitcommit, "git_commit", fake_commit)
-    monkeypatch.setattr(gitcommit.shutil, "which", lambda name: "/usr/bin/gh")
-    monkeypatch.setattr(gitcommit.subprocess, "run", fake_run)
+    monkeypatch.setattr(gitcommit.subprocess, "run", fake_gate_run)
 
     p = tmp_path / "recipe-pw__svc.yaml"
     p.write_text("services: []\n", encoding="utf-8")
@@ -391,15 +427,18 @@ def test_contribute_recipe_pr_transports_version_trailers(tmp_path, monkeypatch)
         verified_at="2026-12-24 10:00:00",
         bc_version="v0.9-6-g7d1f848",
         schema_version=1,
-        repo=tmp_path,
+        repo_url="https://github.com/o/r.git",
+        base_branch="main",
     )
     assert ok is True
     assert "pull/1" in out
+    assert "SECRET-TOKEN" not in out
     assert "BillCollector-Version: v0.9-6-g7d1f848" in recorded["commit_msg"]
     assert "Recipe-Schema: 1" in recorded["commit_msg"]
     assert "Verified-At: 2026-12-24 10:00:00" in recorded["commit_msg"]
-    body_idx = recorded["gh_cmd"].index("--body") + 1
-    pr_body = recorded["gh_cmd"][body_idx]
+    pr_body = recorded["post"]["json"]["body"]
     assert "BillCollector-Version: v0.9-6-g7d1f848" in pr_body
     assert "Recipe-Schema: 1" in pr_body
     assert "Verified-At: 2026-12-24 10:00:00" in pr_body
+    assert recorded["post"]["json"]["base"] == "main"
+    assert recorded["post"]["headers"]["Authorization"] == "Bearer SECRET-TOKEN"

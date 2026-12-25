@@ -104,6 +104,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- Settings page (`/settings`) is reorganized into four tabs — **General &
+  Schedule**, **Vault & Delivery**, **Catalog & Git**, and **Display &
+  System** — each with its own right-aligned **Save** that validates and
+  writes that tab's fields all-or-nothing (the Catalog tab also saves the
+  catalog switch). Saving the Vault or Catalog tab re-runs the background
+  setup check (their fields change the check targets); the other tabs do
+  not. `max_concurrency` shows an amber **Restart required** badge (it
+  takes effect on the next daemon start); every other field applies
+  without a restart.
 - Recipe YAML serialization is unified: the capture trainer, the recipe
   editor's auto-fix actions (Use candidate, mark graceful, Prepend goto)
   and the doctor step splice now all emit the catalog's canonical style -

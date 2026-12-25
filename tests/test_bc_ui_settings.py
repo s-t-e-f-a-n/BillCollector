@@ -1,20 +1,26 @@
 # -*- coding: utf-8 -*-
 """UI tests for the settings page (M2 chunk D6.3; restructured
-2026-11-17: grouped cards, one Save).
+2026-11-17: grouped cards, one Save; restructured 2026-12-25, Phase 4
+item 1: four tabs, one Save per tab).
 
 Uses ``nicegui.testing.User`` (no browser), the same pattern as the
 other UI tests: the main file builds the production wiring against a
-fresh temp DB (``BC_UI_TEST_DB``). Covers the single-Save contract:
-the fields are grouped into cards and one Save validates every field
-and writes all values all-or-nothing (round-trip: a reloaded page
-shows the values); an invalid field writes nothing and notifies the
-failing keys' names; the git auto-commit switch round-trips
-``true``/``false`` through the same Save; and the password change
-(its own action, not the single Save) validates length/match and then
-rejects the old password while accepting the new one. The W6 trigger-
-matrix hook is pinned too: a successful Save requests the setup
-check's background re-check (the re-check uses the just-saved vault
-URL, one status call, no navigation).
+fresh temp DB (``BC_UI_TEST_DB``). Covers the per-tab Save contract:
+the fields are grouped into the four tabs of ``TABS``, each with its
+own right-aligned Save (``set-save-<tab>``) that validates and writes
+the tab's fields all-or-nothing (round-trip: a reloaded page shows
+the values); an invalid field writes nothing of its tab and notifies
+the failing keys' names; the catalog switch round-trips
+``true``/``false`` through the Catalog tab's Save (read + saved
+directly, not a FIELDS entry); and the password change (its own
+action, not any tab's Save) validates length/match and then rejects
+the old password while accepting the new one. The round-2 D2b trigger
+matrix is pinned per tab: only the Vault and Catalog tab Saves request
+the setup check's background re-check (their fields change the check
+targets - the vault re-check uses the just-saved vault URL, one
+status call, no navigation); the General and System Saves do not.
+The amber ``Restart required`` badge on ``max_concurrency`` (FR-4.3)
+is pinned too.
 """
 
 import asyncio
@@ -38,7 +44,8 @@ GOOD_PASSWORD = "ui-test-pass-1"
 NEW_PASSWORD = "new-test-pass-9"
 VAULT_URL = "http://192.168.1.20:6100"
 
-# (key, value to save, value the Settings table must hold afterwards).
+# (key, value to save, value the Settings table must hold afterwards),
+# each saved through its own tab's Save (``TAB_OF``).
 TEXT_FIELDS = (
     ("ntfy_topic", "bc-topic-test", "bc-topic-test"),
     ("pause_deadline_seconds", "2700", "2700"),
@@ -49,6 +56,24 @@ TEXT_FIELDS = (
     ("ui_base_url", "http://10.0.0.5:8000", "http://10.0.0.5:8000"),
     ("vnc_password", "vnc-test-pass", "vnc-test-pass"),
 )
+
+# The tab of each field (Phase 4 item 1: the tab's Save validates +
+# writes exactly the tab's fields, so each round-trip must press the
+# owning tab's Save, not a single page-level one).
+TAB_OF = {
+    "ntfy_topic": "general",
+    "ui_base_url": "general",
+    "pause_deadline_seconds": "general",
+    "manual_session_deadline_seconds": "general",
+    "max_concurrency": "general",
+    "vault_api_url": "vault",
+    "vault_api_host": "vault",
+    "download_dir": "vault",
+    "recipe_catalog_url": "catalog",
+    "recipe_contribute_repo": "catalog",
+    "display_start": "system",
+    "vnc_password": "system",
+}
 
 
 @pytest.fixture
@@ -71,6 +96,11 @@ async def _login(user, testdb) -> None:
 def _field(user, key: str):
     (control,) = user.find(marker=f"set-{key}").elements
     return control
+
+
+def _save(user, key: str) -> None:
+    """Press the Save of the tab that owns ``key`` (per-tab Save)."""
+    user.find(marker=f"set-save-{TAB_OF[key]}").click()
 
 
 async def test_settings_page_shows_the_current_values(user, testdb):
@@ -102,16 +132,17 @@ async def test_manual_session_deadline_defaults_to_an_hour(user, testdb):
     TEXT_FIELDS,
     ids=[key for key, _v, _s in TEXT_FIELDS],
 )
-async def test_single_save_writes_all_fields_and_round_trips(
+async def test_tab_save_writes_the_field_and_round_trips(
         user, testdb, key, new_value, stored):
-    """Editing a field and pressing the one Save writes every Settings
-    row (the edited field's new value, the others' current values); a
-    reloaded page shows the new value (the single-Save contract)."""
+    """Editing a field and pressing its tab's Save writes the tab's
+    Settings rows (the edited field's new value, the tab's other
+    fields' current values); a reloaded page shows the new value (the
+    per-tab Save contract)."""
     await _login(user, testdb)
     await user.open("/settings")
 
     _field(user, key).value = new_value
-    user.find(marker="set-save").click()
+    _save(user, key)
 
     assert testdb.get_setting(key) == stored
     assert user.notify.contains("Settings saved")
@@ -121,15 +152,15 @@ async def test_single_save_writes_all_fields_and_round_trips(
 
 
 async def test_invalid_values_write_nothing_and_name_the_keys(user, testdb):
-    """Invalid fields make the whole Save write nothing (all-or-
-    nothing) and the notify lists the failing keys' names."""
+    """Invalid fields make the tab's Save write nothing of the tab
+    (all-or-nothing) and the notify lists the failing keys' names."""
     await _login(user, testdb)
     await user.open("/settings")
 
     _field(user, "ntfy_topic").value = "bc-topic-would-be"
     _field(user, "pause_deadline_seconds").value = "not-a-number"
     _field(user, "max_concurrency").value = "0"
-    user.find(marker="set-save").click()
+    user.find(marker="set-save-general").click()
 
     assert user.notify.contains(
         "invalid: pause_deadline_seconds, max_concurrency")
@@ -146,12 +177,12 @@ async def test_valid_save_after_fixing_the_field(user, testdb):
     await user.open("/settings")
 
     _field(user, "pause_deadline_seconds").value = "not-a-number"
-    user.find(marker="set-save").click()
+    user.find(marker="set-save-general").click()
     assert user.notify.contains("invalid: pause_deadline_seconds")
 
     _field(user, "pause_deadline_seconds").value = "2700"
     _field(user, "ntfy_topic").value = "bc-topic-after-fix"
-    user.find(marker="set-save").click()
+    user.find(marker="set-save-general").click()
 
     assert user.notify.contains("Settings saved")
     assert testdb.get_setting("pause_deadline_seconds") == "2700"
@@ -168,12 +199,12 @@ async def test_ntfy_topic_is_opt_in(user, testdb):
     await user.open("/settings")
 
     _field(user, "ntfy_topic").value = "my-phone-topic"
-    user.find(marker="set-save").click()
+    _save(user, "ntfy_topic")
     assert testdb.get_setting("ntfy_topic") == "my-phone-topic"
     assert user.notify.contains("Settings saved")
 
     _field(user, "ntfy_topic").value = "   "
-    user.find(marker="set-save").click()
+    _save(user, "ntfy_topic")
     assert testdb.get_setting("ntfy_topic") == ""
     assert user.notify.contains("Settings saved")
 
@@ -198,14 +229,14 @@ async def test_recipe_catalog_switch_round_trips(user, testdb):
     (switch,) = user.find(marker="set-recipe_catalog_enabled").elements
     assert switch.value is True  # the D3 default (on)
     switch.value = False
-    user.find(marker="set-save").click()
+    user.find(marker="set-save-catalog").click()
     assert testdb.get_setting("recipe_catalog_enabled") == "false"
 
     await user.open("/settings")
     (switch,) = user.find(marker="set-recipe_catalog_enabled").elements
     assert switch.value is False
     switch.value = True
-    user.find(marker="set-save").click()
+    user.find(marker="set-save-catalog").click()
     assert testdb.get_setting("recipe_catalog_enabled") == "true"
 
 
@@ -218,13 +249,13 @@ async def test_recipe_catalog_url_round_trips_and_allows_empty(user, testdb):
 
     assert _field(user, "recipe_catalog_url").value == ""
     _field(user, "recipe_catalog_url").value = "http://catalog.local/index.json"
-    user.find(marker="set-save").click()
+    _save(user, "recipe_catalog_url")
     assert testdb.get_setting("recipe_catalog_url") \
         == "http://catalog.local/index.json"
     assert user.notify.contains("Settings saved")
 
     _field(user, "recipe_catalog_url").value = "   "
-    user.find(marker="set-save").click()
+    _save(user, "recipe_catalog_url")
     assert testdb.get_setting("recipe_catalog_url") == ""
 
     await user.open("/settings")  # reload: the value comes from the table
@@ -241,13 +272,13 @@ async def test_contribute_repo_round_trips_and_allows_empty(user, testdb):
     assert _field(user, "recipe_contribute_repo").value == ""
     _field(user, "recipe_contribute_repo").value = \
         "https://github.com/acme/recipes"
-    user.find(marker="set-save").click()
+    _save(user, "recipe_contribute_repo")
     assert testdb.get_setting("recipe_contribute_repo") \
         == "https://github.com/acme/recipes"
     assert user.notify.contains("Settings saved")
 
     _field(user, "recipe_contribute_repo").value = "   "
-    user.find(marker="set-save").click()
+    _save(user, "recipe_contribute_repo")
     assert testdb.get_setting("recipe_contribute_repo") == ""
 
 
@@ -260,16 +291,16 @@ async def test_vault_fields_round_trip_and_allow_empty(user, testdb):
 
     assert _field(user, "vault_api_url").value == ""
     _field(user, "vault_api_url").value = "http://192.168.1.20:6100"
-    user.find(marker="set-save").click()
+    _save(user, "vault_api_url")
     assert testdb.get_setting("vault_api_url") == "http://192.168.1.20:6100"
     assert user.notify.contains("Settings saved")
 
     _field(user, "vault_api_url").value = "   "
-    user.find(marker="set-save").click()
+    _save(user, "vault_api_url")
     assert testdb.get_setting("vault_api_url") == ""
 
     _field(user, "vault_api_host").value = "vault.local"
-    user.find(marker="set-save").click()
+    _save(user, "vault_api_host")
     assert testdb.get_setting("vault_api_host") == "vault.local"
 
     await user.open("/settings")  # reload: the value comes from the table
@@ -361,7 +392,7 @@ async def test_save_requests_the_background_setup_recheck(
     assert status_calls == []
 
     _field(user, "vault_api_url").value = VAULT_URL
-    user.find(marker="set-save").click()
+    user.find(marker="set-save-vault").click()
     assert user.notify.contains("Settings saved")
 
     # The Save's hook requested exactly one background re-check, and
@@ -371,7 +402,78 @@ async def test_save_requests_the_background_setup_recheck(
     assert status_calls == [VAULT_URL]
 
     # No navigation: the settings page is still mounted.
-    assert user.find(marker="set-save").elements
+    assert user.find(marker="set-save-vault").elements
+
+
+async def test_the_four_tabs_render(user, testdb):
+    """The page renders the four tabs of ``TABS`` (Phase 4 item 1),
+    each with its marker, the panels mounted, and the General tab
+    active by default."""
+    await _login(user, testdb)
+    await user.open("/settings")
+
+    (tabs,) = user.find(marker="settings-tabs").elements
+    assert tabs.value == "general"
+    for key, _label, _icon in ui_settings.TABS:
+        assert user.find(marker=f"settings-tab-{key}").elements
+    assert user.find(marker="settings-panels").elements
+
+
+async def test_max_concurrency_shows_the_restart_required_badge(
+        user, testdb):
+    """FR-4.3: ``max_concurrency`` takes effect on the next daemon
+    start, so its row renders the amber ``Restart required`` pill next
+    to the input (no other field gets the badge)."""
+    await _login(user, testdb)
+    await user.open("/settings")
+
+    (badge,) = user.find(marker="set-restart-max_concurrency").elements
+    assert badge.text == "Restart required"
+    assert "bg-amber-500/10" in " ".join(badge.classes)
+
+
+async def test_recheck_is_requested_only_by_vault_and_catalog_saves(
+        user, testdb, monkeypatch):
+    """Round-2 D2b trigger matrix, per tab: only the Vault and Catalog
+    tab Saves request the setup check's background re-check (their
+    fields change the check targets); the General and System Saves do
+    not. The completed-pass count is the discriminator: the page-load
+    pass runs once, then only a re-checking tab's Save adds a pass."""
+    pass_calls = []
+
+    def fake_pass(db, service="All", status="All", deadline=None):
+        pass_calls.append(1)
+        return {"vault": "not configured",
+                "catalog": {"state": "disabled", "count": None,
+                            "error": None},
+                "tasks": []}
+
+    monkeypatch.setattr(sc, "run_setup_check", fake_pass)
+    await _login(user, testdb)
+    await user.open("/settings")
+
+    # The page-load pass (conftest-reset empty cache) settles first.
+    await _wait(lambda: len(pass_calls) == 1 and not sc.in_flight,
+                "the load-time pass did not settle")
+
+    # The General and System Saves save fine but request no re-check.
+    _field(user, "ntfy_topic").value = "bc-topic-general"
+    user.find(marker="set-save-general").click()
+    assert user.notify.contains("Settings saved")
+    _field(user, "display_start").value = "102"
+    user.find(marker="set-save-system").click()
+    assert user.notify.contains("Settings saved")
+
+    # Give a spurious re-check (there is none) time to appear.
+    for _ in range(50):
+        await asyncio.sleep(0.02)
+    assert len(pass_calls) == 1
+
+    # The Catalog tab's Save requests exactly one background pass.
+    user.find(marker="set-save-catalog").click()
+    assert user.notify.contains("Settings saved")
+    await _wait(lambda: len(pass_calls) == 2 and not sc.in_flight,
+                "the catalog save did not trigger the background recheck")
 
 
 async def test_settings_vault_card_sync_button(user, testdb, monkeypatch):

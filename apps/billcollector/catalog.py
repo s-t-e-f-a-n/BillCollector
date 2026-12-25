@@ -281,6 +281,17 @@ def index_min_contributing_version(url) -> str | None:
     return val or None
 
 
+def cached_index(url) -> dict | None:
+    """Return the cached top-level ``index.json`` payload for exactly
+    ``url``, or ``None``: no cache, a cache of another source, or a
+    non-object payload. The public accessor behind the Contribute dialog's
+    index-entry preview (the fetch layer is the only writer)."""
+    if not url:
+        return None
+    payload, _fetched_at = _read_cache(url)
+    return payload if isinstance(payload, dict) else None
+
+
 def is_entry_compatible(
     entry: dict,
     *,

@@ -191,6 +191,29 @@ def apply_contribution(index: dict, *, service: str, name: str,
     return new_index, True
 
 
+def derive_contribution_meta(recipe_bytes: bytes,
+                             service: str) -> tuple[str, str]:
+    """The ``index.json`` ``name`` / ``description`` derivation for a
+    contribution from the recipe bytes.
+
+    ``name`` is the first service block's ``serviceName`` (falling back
+    to ``service``); ``description`` is the top-level ``description``
+    or the first block's, stripped. Safe (no raise, empty derivation)
+    on unreadable or invalid YAML."""
+    try:
+        data = yaml.safe_load(recipe_bytes.decode("utf-8")) or {}
+    except (UnicodeDecodeError, yaml.YAMLError):
+        return service, ""
+    services = data.get("services") if isinstance(data, dict) else None
+    first = (services[0] if isinstance(services, list) and services
+             and isinstance(services[0], dict) else {})
+    name = str(first.get("serviceName") or service)
+    description = str(
+        (data.get("description") if isinstance(data, dict) else None)
+        or first.get("description") or "").strip()
+    return name, description
+
+
 def _run_catalog_gate(clone: Path) -> tuple[bool, str]:
     """The clone's own catalog validator (D4: run what CI runs, fail
     closed). A missing script or a non-zero exit blocks the push; the
@@ -358,16 +381,10 @@ def contribute_recipe_pr(
         except (OSError, ValueError) as e:
             return False, f"index.json unreadable in the clone: {e}"
         try:
-            data = yaml.safe_load(recipe_bytes.decode("utf-8")) or {}
+            yaml.safe_load(recipe_bytes.decode("utf-8"))
         except yaml.YAMLError as e:
             return False, f"recipe is not valid YAML: {e}"
-        services = data.get("services") if isinstance(data, dict) else None
-        first = (services[0] if isinstance(services, list) and services
-                 and isinstance(services[0], dict) else {})
-        name = str(first.get("serviceName") or service)
-        description = str(
-            (data.get("description") if isinstance(data, dict) else None)
-            or first.get("description") or "").strip()
+        name, description = derive_contribution_meta(recipe_bytes, service)
 
         sha = hashlib.sha256(recipe_bytes).hexdigest()
         new_index, is_new = apply_contribution(

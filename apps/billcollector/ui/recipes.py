@@ -101,6 +101,7 @@ import copy
 import difflib
 import json
 import re
+from datetime import datetime
 
 import yaml
 from fastapi import Request
@@ -1054,19 +1055,48 @@ def _render_contribute_section(db: Database, service: str,
                 if verified_at:
                     trailers.append(f"Verified-At: {verified_at}")
                 local_note = f" (local #{run_id})" if run_id is not None else ""
+                mode_a = gitcommit.can_contribute_push(db)
+                target = catalog.contribute_repo_for(db)
+                filename = config.recipe_filename_for(service)
+                local_sha = readiness["local_sha256"]
+                is_new = not (
+                    isinstance(entry, dict)
+                    and str(entry.get("sha256") or "").strip())
+                name, description = gitcommit.derive_contribution_meta(
+                    local_text.encode("utf-8"), service)
+                idx = (catalog.cached_index(catalog.catalog_url(db))
+                       or {"recipes": []})
+                source_url = \
+                    "https://github.com/s-t-e-f-a-n/billcollector-recipes"
+                if target is not None:
+                    parsed = gitcommit._github_owner_repo(target[0])
+                    if parsed is not None:
+                        source_url = (
+                            f"https://github.com/{parsed[0]}/{parsed[1]}/tree/"
+                            f"recipe/{gitcommit._sanitize_branch_service(service)}-"
+                            f"{datetime.now().strftime('%Y%m%d')}")
+                new_idx, _is_new_idx = gitcommit.apply_contribution(
+                    idx, service=service, name=name, description=description,
+                    sha256=local_sha or "", source=source_url)
+                idx_entry = next(
+                    (e for e in new_idx.get("recipes", [])
+                     if e.get("service") == service), None)
+                title = (f"recipe({service}): add recipe" if is_new
+                         else f"recipe({service}): update recipe")
                 pr_summary = (
-                    f"recipe({service}): update locators\n\n"
+                    f"{title}\n\n"
                     f"- Verified clean automatic run{local_note}\n"
                     "- All 5 quality gates passed (schema, semantic, sanitization, "
-                    "automatic run proof, catalog diff).\n\n"
-                    + "\n".join(trailers) + "\n"
+                    "automatic run proof, catalog diff).\n"
+                    f"- Recipe file: {filename}\n"
                 )
+                if local_sha:
+                    pr_summary += f"- Recipe sha256: {local_sha}\n"
+                pr_summary += "\n" + "\n".join(trailers) + "\n"
                 repo_url = (
                     str(entry.get("source") or "").strip()
                     if isinstance(entry, dict) else ""
                 ) or "https://github.com/s-t-e-f-a-n/billcollector-recipes"
-                mode_a = gitcommit.can_contribute_push(db)
-                target = catalog.contribute_repo_for(db)
                 min_contrib = catalog.index_min_contributing_version(
                     catalog.catalog_url(db))
                 contrib_outdated = bool(
@@ -1103,8 +1133,39 @@ def _render_contribute_section(db: Database, service: str,
                     ui.code(local_text, language="yaml").classes(
                         "w-full max-h-60 overflow-auto text-xs") \
                         .mark("recipe-contribute-preview")
+                    if local_sha and idx_entry is not None:
+                        ui.label(
+                            "index.json entry — add it, or replace the existing "
+                            f"`{service}` entry (keep valid JSON). For a manual "
+                            "PR set `source` to the URL of the branch you open."
+                        ).classes("text-xs text-slate-400")
+                        ui.code(json.dumps(idx_entry, indent=2, ensure_ascii=False),
+                                language="json").classes(
+                            "w-full max-h-40 overflow-auto text-xs") \
+                            .mark("recipe-contribute-index-entry")
                     status_lbl = ui.label("").classes("text-xs text-slate-300") \
                         .mark("recipe-contribute-status")
+                    hint_lbl = ui.label("").classes(
+                        "text-xs text-slate-400 w-full") \
+                        .mark("recipe-contribute-hint")
+                    if mode_a and target is not None:
+                        confirm_row = (ui.row().classes(
+                            "w-full items-center gap-2 text-xs text-amber-200")
+                            .mark("recipe-contribute-confirm-row"))
+                        confirm_row.visible = False
+                        with confirm_row:
+                            ui.label("Open this PR now?")
+                            ui.space()
+                            ui.button(
+                                "Cancel",
+                                on_click=lambda _e=None: setattr(
+                                    confirm_row, "visible", False),
+                            ).props("flat no-caps dense")
+                            confirm_btn = ui.button(
+                                "Confirm push", icon="upload",
+                            ).props("no-caps color=primary dense") \
+                                .mark("recipe-contribute-confirm")
+
                     with ui.row().classes("w-full justify-end gap-2 items-center"):
                         ui.link("Open repository", repo_url, new_tab=True) \
                             .classes("text-sky-400 text-sm") \
@@ -1146,23 +1207,62 @@ def _render_contribute_section(db: Database, service: str,
                                     on_progress=_on_progress,
                                 )
 
+                            def _hint_for(tail: str) -> str:
+                                low = (tail or "").lower()
+                                if ("403" in low or "access denied" in low
+                                        or "not authorized" in low
+                                        or "permission" in low):
+                                    return (
+                                        "This token lacks write access to the "
+                                        "recipes repo. Request write access "
+                                        "(see doc/RECIPE_AUTHORING.md, "
+                                        "\"Publishing a verified recipe\") or "
+                                        "use the copy-paste Mode B above.")
+                                if ("401" in low or "authentication" in low
+                                        or "bad credentials" in low):
+                                    return ("Check the GITHUB_TOKEN value in "
+                                            "the root .env.")
+                                if ("timed out" in low or "timeout" in low
+                                        or "resolve" in low
+                                        or "connection" in low):
+                                    return "Network/timeout — safe to retry."
+                                return ""
+
                             async def _do_push(_ev=None) -> None:
                                 push_btn.disable()
+                                confirm_btn.disable()
                                 status_lbl.set_text("Re-checking quality gates…")
                                 ok_p, out_p = await asyncio.to_thread(_push_worker)
                                 if ok_p:
                                     status_lbl.set_text(f"PR opened: {out_p}")
+                                    hint_lbl.set_text(
+                                        "What happens next: the repo's CI runs "
+                                        "the catalog gate; a maintainer reviews; "
+                                        "on merge the recipe ships in the next "
+                                        "catalog release with your credit "
+                                        f"preserved (origin: community). Track it: {out_p}.")
                                     ui.notify("Recipe PR created", type="positive")
                                 else:
                                     status_lbl.set_text(f"Push failed: {out_p}")
+                                    hint_lbl.set_text(_hint_for(out_p))
                                     ui.notify("Push failed", type="negative")
                                     push_btn.enable()
+                                    confirm_btn.enable()
+
+                            def _on_push_clicked(_e=None) -> None:
+                                confirm_row.visible = True
 
                             push_btn = ui.button(
                                 "Push branch & open PR", icon="upload",
-                                on_click=_do_push,
+                                on_click=_on_push_clicked,
                             ).props("no-caps color=primary") \
                                 .mark("recipe-contribute-push")
+                            push_btn.tooltip(
+                                "One-click: adds/updates the recipe + index.json, "
+                                "runs the repo's CI gate, pushes a branch and "
+                                "opens a PR. Needs a GITHUB_TOKEN with write "
+                                "access.")
+                            confirm_btn.on("click", _do_push)
                         ui.button("Close", on_click=dlg.close).props("flat no-caps")
                 dlg.open()
 

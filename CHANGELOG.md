@@ -65,6 +65,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   is enabled only when all five gates pass (schema, semantic, sanitization, a
   clean automatic run, and differs-from-catalog) and attaches the version
   trailers above.
+- Split-view recipe editor: when a repair context (`?run=`), a proposal diff
+  (`?proposal=`), or a catalog diff (local file differs from the catalog pin)
+  is active, `/recipes/<service>` shows the YAML editor side-by-side with a
+  tabbed companion pane (**Repair** / **Proposal Diff** / **Catalog Diff** -
+  the tabs that apply); plain local recipes keep the full-width editor. The
+  proposal diff refreshes live as the YAML changes; the catalog diff loads on
+  demand.
 
 ### Changed
 

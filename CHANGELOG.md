@@ -68,6 +68,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- Recipe YAML serialization is unified: the capture trainer, the recipe
+  editor's auto-fix actions (Use candidate, mark graceful, Prepend goto)
+  and the doctor step splice now all emit the catalog's canonical style -
+  plain keys and structural scalars, double-quoted argument string values
+  (nested included) - via a shared `recipe_yaml.dump_recipe` emitter, so
+  re-saved recipes no longer diverge from the catalog's formatting.
 - Recipe editor Save is now split from publishing (D4): **Save** writes the
   local recipe file only and never commits, the optional `git_commit_enabled`
   Settings toggle is retired, and the recipe catalog install no longer

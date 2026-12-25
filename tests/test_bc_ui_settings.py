@@ -75,19 +75,16 @@ def _field(user, key: str):
 
 async def test_settings_page_shows_the_current_values(user, testdb):
     """The inputs are pre-filled from the Settings table (defaults for
-    unset keys) and the switch reflects git_commit_enabled."""
+    unset keys)."""
     testdb.set_setting("ntfy_topic", "bc-topic-seeded")
     testdb.set_setting("pause_deadline_seconds", "3600")
     testdb.set_setting("manual_session_deadline_seconds", "5400")
-    testdb.set_setting("git_commit_enabled", "true")
     await _login(user, testdb)
     await user.open("/settings")
 
     assert _field(user, "ntfy_topic").value == "bc-topic-seeded"
     assert _field(user, "pause_deadline_seconds").value == "3600"
     assert _field(user, "manual_session_deadline_seconds").value == "5400"
-    (switch,) = user.find(marker="set-git_commit_enabled").elements
-    assert switch.value is True
 
 
 async def test_manual_session_deadline_defaults_to_an_hour(user, testdb):
@@ -181,29 +178,9 @@ async def test_ntfy_topic_is_opt_in(user, testdb):
     assert user.notify.contains("Settings saved")
 
 
-async def test_git_commit_switch_round_trips(user, testdb):
-    """The switch stores ``true``/``false`` via the single Save and a
-    reloaded page shows the stored state."""
-    await _login(user, testdb)
-    await user.open("/settings")
-
-    (switch,) = user.find(marker="set-git_commit_enabled").elements
-    assert switch.value is False  # the default
-    switch.value = True
-    user.find(marker="set-save").click()
-    assert testdb.get_setting("git_commit_enabled") == "true"
-
-    await user.open("/settings")
-    (switch,) = user.find(marker="set-git_commit_enabled").elements
-    assert switch.value is True
-    switch.value = False
-    user.find(marker="set-save").click()
-    assert testdb.get_setting("git_commit_enabled") == "false"
-
-
 async def test_recipe_catalog_switch_defaults_on(user, testdb):
     """The catalog switch is on by default (absent Settings row -> on,
-    the D3 default), unlike the git switch (off by default)."""
+    the D3 default)."""
     assert testdb.get_setting("recipe_catalog_enabled") is None
     await _login(user, testdb)
     await user.open("/settings")
@@ -213,7 +190,7 @@ async def test_recipe_catalog_switch_defaults_on(user, testdb):
 
 async def test_recipe_catalog_switch_round_trips(user, testdb):
     """The switch stores ``true``/``false`` via the single Save (read +
-    saved exactly like the git switch) and a reloaded page shows the
+    saved directly, not a FIELDS entry) and a reloaded page shows the
     stored state."""
     await _login(user, testdb)
     await user.open("/settings")

@@ -4,9 +4,8 @@
 Uses ``nicegui.testing.User`` (no browser), the same pattern as the
 other UI tests: the main file builds the production wiring against a
 fresh temp DB (``BC_UI_TEST_DB``). ``config.RECIPE_DIR`` is pointed at
-a per-test temp dir (so the repo's recipes are never touched) and
-``gitcommit.REPO_ROOT`` at a real temp git repo for the commit tests
-(the shared DB makes the service names unique per test).
+a per-test temp dir (so the repo's recipes are never touched); the
+shared temp DB makes the service names unique per test.
 
 M3 chunk S2.4 (the committed S2.3 tests): the editor opened with
 ``?run=<run_id>`` renders the failure panel from the run's seeded
@@ -62,7 +61,6 @@ import hashlib
 import json
 import os
 import socket
-import subprocess
 import sys
 import time
 from datetime import datetime, timedelta
@@ -73,7 +71,7 @@ import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "apps"))
 
-from billcollector import catalog, config, gitcommit  # noqa: E402
+from billcollector import catalog, config  # noqa: E402
 from billcollector.control import ControlError  # noqa: E402
 from billcollector.db import Database  # noqa: E402
 from billcollector.orchestrator import Orchestrator  # noqa: E402
@@ -219,26 +217,16 @@ async def _wait(predicate, message: str, timeout: float = 2.0) -> None:
 
 
 def _seed_recipe(tmp_path, monkeypatch, testdb, service: str,
-                 inside_repo: Path = None, template: str = RECIPE) -> dict:
-    """A real recipe file in a temp RECIPE_DIR (inside the git repo
-    when given) plus one task of the service."""
-    if inside_repo is not None:
-        recipe_dir = inside_repo / "recipes_playwright"
-    else:
-        recipe_dir = tmp_path / "recipes"
+                  template: str = RECIPE) -> dict:
+    """A real recipe file in a temp RECIPE_DIR plus one task of the
+    service."""
+    recipe_dir = tmp_path / "recipes"
     recipe_dir.mkdir(parents=True, exist_ok=True)
     monkeypatch.setattr(config, "RECIPE_DIR", recipe_dir)
     path = config.recipe_path_for(service)
     path.write_text(_recipe(service, template), encoding="utf-8")
     task = testdb.create_task(service, "user1", enabled=True, cron="0 0 1 * *")
     return {"path": path, "task": task}
-
-
-def _git(repo: Path, *args: str) -> str:
-    proc = subprocess.run(["git", "-C", str(repo), *args],
-                          capture_output=True, text=True)
-    assert proc.returncode == 0, proc.stderr
-    return proc.stdout.strip()
 
 
 # ---- M3 chunk S2.4 (the S2.3 repair flow, committed) ---------------------
@@ -329,9 +317,8 @@ def _bind_socket(path) -> None:
 
 
 def _seed_repair_run(tmp_path, monkeypatch, testdb, service: str,
-                     kind: str = "step_failed", step_number: int = 2,
-                     inside_repo: Path = None, locator_probe=None,
-                     live: bool = False) -> dict:
+                      kind: str = "step_failed", step_number: int = 2,
+                      locator_probe=None, live: bool = False) -> dict:
     """The repair recipe (the 3-step template) plus an ended run whose
     ``pause_context`` survived (the editor's ``?run=`` failure panel,
     M3 S2.3): the screenshot lives in the real runfiles tree so the
@@ -340,7 +327,7 @@ def _seed_repair_run(tmp_path, monkeypatch, testdb, service: str,
     ``live=True`` keeps the run open in ``waiting`` with a bound control
     socket (the D5 liveness line and the D1 Test buttons)."""
     seed = _seed_recipe(tmp_path, monkeypatch, testdb, service,
-                        inside_repo=inside_repo, template=REPAIR_RECIPE)
+                        template=REPAIR_RECIPE)
     run = testdb.create_run(seed["task"])
     run_dir = config.RUN_DIR / str(run)
     run_dir.mkdir(parents=True, exist_ok=True)
@@ -421,13 +408,12 @@ async def test_invalid_edit_shows_the_error_and_keeps_the_file(
     assert seed["path"].read_text(encoding="utf-8") == _recipe(service)
 
 
-async def test_valid_edit_writes_the_file_without_commit_when_toggle_off(
+async def test_valid_edit_writes_the_file_without_commit(
         user, testdb, tmp_path, monkeypatch):
-    """With git_commit_enabled off (the default): the file is written,
-    no commit is attempted (D5.3, locked decision 13)."""
+    """Save writes the local recipe file and never commits - publishing
+    is the explicit, quality-gated Contribute / Push action (D4)."""
     service = "svc-recc"
     seed = _seed_recipe(tmp_path, monkeypatch, testdb, service)
-    testdb.set_setting("git_commit_enabled", "false")
     await _login(user, testdb)
     await user.open(f"/recipes/{service}")
     await user.should_see(marker="recipe-editor", retries=10)
@@ -440,39 +426,6 @@ async def test_valid_edit_writes_the_file_without_commit_when_toggle_off(
     (result,) = user.find(marker="recipe-result").elements
     assert "Saved" in result.text
     assert "committed" not in result.text
-
-
-async def test_valid_edit_writes_the_file_and_commits(
-        user, testdb, tmp_path, monkeypatch):
-    """With git_commit_enabled on: the file is written and the commit
-    lands in the repo with the message ``recipe(<service>): <summary>``
-    (summary = the first changed service description, D5.2/D5.3)."""
-    service = "svc-recd"
-    repo = tmp_path / "repo"
-    repo.mkdir()
-    _git(repo, "init")
-    _git(repo, "config", "user.email", "ui@test.local")
-    _git(repo, "config", "user.name", "UI Test")
-    monkeypatch.setattr(gitcommit, "REPO_ROOT", repo)
-    seed = _seed_recipe(tmp_path, monkeypatch, testdb, service,
-                        inside_repo=repo)
-    _git(repo, "add", "--", "recipes_playwright")
-    _git(repo, "commit", "-m", "initial recipe")
-    testdb.set_setting("git_commit_enabled", "true")
-    await _login(user, testdb)
-    await user.open(f"/recipes/{service}")
-    await user.should_see(marker="recipe-editor", retries=10)
-
-    (editor,) = user.find(marker="recipe-editor").elements
-    editor.value = _edited(service)
-    user.find(marker="recipe-save").click()
-
-    assert seed["path"].read_text(encoding="utf-8") == _edited(service)
-    (result,) = user.find(marker="recipe-result").elements
-    assert "committed" in result.text
-    assert _git(repo, "log", "-1", "--pretty=%s") == \
-        f"recipe({service}): Edited happy path."
-    assert _git(repo, "status", "--porcelain") == ""
 
 
 async def test_run_now_buttons_appear_after_a_successful_save(
@@ -717,25 +670,13 @@ async def test_use_rewrites_the_step_chain_in_the_editor(user, testdb,
     assert result.text == "Updated Step 2 — click Save."
 
 
-async def test_use_then_save_writes_the_file_and_commits(user, testdb,
-                                                         tmp_path,
-                                                         monkeypatch):
+async def test_use_then_save_writes_the_file(user, testdb, tmp_path,
+                                              monkeypatch):
     """The rewritten editor content runs through the existing Validate
-    -> Save flow (the D5.4 pattern): the file is written and, with
-    ``git_commit_enabled`` on, the ``recipe(<service>): ...`` commit
-    lands in the repo."""
+    -> Save flow (the D5.4 pattern): the file is written (and never
+    committed - D4)."""
     service = "svc-repc"
-    repo = tmp_path / "repo"
-    repo.mkdir()
-    _git(repo, "init")
-    _git(repo, "config", "user.email", "ui@test.local")
-    _git(repo, "config", "user.name", "UI Test")
-    monkeypatch.setattr(gitcommit, "REPO_ROOT", repo)
-    seed = _seed_repair_run(tmp_path, monkeypatch, testdb, service,
-                            inside_repo=repo)
-    _git(repo, "add", "--", "recipes_playwright")
-    _git(repo, "commit", "-m", "initial recipe")
-    testdb.set_setting("git_commit_enabled", "true")
+    seed = _seed_repair_run(tmp_path, monkeypatch, testdb, service)
     await _open_repair(user, testdb, service, seed["run"])
 
     user.find(marker="recipe-use-1").click()
@@ -744,14 +685,11 @@ async def test_use_then_save_writes_the_file_and_commits(user, testdb,
     (editor,) = user.find(marker="recipe-editor").elements
     assert seed["path"].read_text(encoding="utf-8") == editor.value
     (result,) = user.find(marker="recipe-result").elements
-    assert "Saved and committed" in result.text
-    assert _git(repo, "log", "-1", "--pretty=%s") == \
-        f"recipe({service}): edited via UI"
-    assert _git(repo, "status", "--porcelain") == ""
-    # The committed file carries the candidate's locator.
-    committed = yaml.safe_load(_git(
-        repo, "show", f"HEAD:recipes_playwright/{seed['path'].name}"))
-    assert committed["services"][0]["steps"][1]["methods"][0] == {
+    assert "Saved" in result.text
+    assert "committed" not in result.text
+    # The written file carries the candidate's locator.
+    written = yaml.safe_load(seed["path"].read_text(encoding="utf-8"))
+    assert written["services"][0]["steps"][1]["methods"][0] == {
         "method": "get_by_role",
         "arguments": [{"role": "button"}, {"name": "Sign in"},
                       {"exact": True}],
@@ -978,7 +916,6 @@ async def test_saving_a_preloaded_proposal_goes_through_the_existing_gate(
     recipe file, the success result shows, and the post-save Run now
     section is built."""
     service = "svc-prod"
-    testdb.set_setting("git_commit_enabled", "false")
     seed = _seed_proposal_run(tmp_path, monkeypatch, testdb, service,
                               with_proposal=True)
     await _login(user, testdb)
@@ -1180,7 +1117,6 @@ async def test_train_then_save_goes_through_the_existing_gate(
     activates the login-block proposal (the file is written, the Run now
     section is built)."""
     service = "svc-logg"
-    testdb.set_setting("git_commit_enabled", "false")
     seed = _seed_proposal_run(tmp_path, monkeypatch, testdb, service,
                               with_proposal=True, trace=_login_trace(1))
     await _login(user, testdb)
@@ -1290,7 +1226,6 @@ async def test_goto_repair_save_writes_the_repaired_recipe(
     """The repaired editor content goes through the existing Save gate
     (the file is written with the goto step at the top)."""
     service = "svc-gotd"
-    testdb.set_setting("git_commit_enabled", "false")
     seed = _seed_recipe(tmp_path, monkeypatch, testdb, service,
                         template=GOTOLESS_RECIPE)
     await _login(user, testdb)

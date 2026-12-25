@@ -19,7 +19,7 @@ import requests
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "apps"))
 
-from billcollector import catalog, config, gitcommit  # noqa: E402
+from billcollector import catalog, config  # noqa: E402
 from billcollector.db import Database  # noqa: E402
 
 # The editor suite's proven-valid recipe (full gate: schema + the
@@ -400,52 +400,6 @@ def test_install_invalid_recipe_writes_nothing(db, dirs, monkeypatch):
     assert not ok
     assert "validation failed" in error
     assert not (dirs / config.recipe_filename_for("svc-a")).exists()
-
-
-def test_install_git_failure_is_partial_success(db, dirs, monkeypatch):
-    db.set_setting("git_commit_enabled", "true")
-    _stub_get(monkeypatch,
-              lambda u: _Resp(200, _recipe_text("svc-a").encode("utf-8")))
-
-    def commit(paths, message, repo=None):
-        return False, "boom"
-
-    monkeypatch.setattr(gitcommit, "git_commit", commit)
-    ok, error = catalog.install(db, _entry("svc-a"))
-    assert ok
-    assert "git commit failed" in error
-    assert (dirs / config.recipe_filename_for("svc-a")).exists()
-
-
-def test_install_git_disabled_does_not_commit(db, dirs, monkeypatch):
-    calls = []
-
-    def commit(paths, message, repo=None):
-        calls.append(message)
-        return True, "ok"
-
-    _stub_get(monkeypatch,
-              lambda u: _Resp(200, _recipe_text("svc-a").encode("utf-8")))
-    monkeypatch.setattr(gitcommit, "git_commit", commit)
-    ok, error = catalog.install(db, _entry("svc-a"))
-    assert ok and error is None
-    assert calls == []
-
-
-def test_install_commit_message_follows_decision_13(db, dirs, monkeypatch):
-    db.set_setting("git_commit_enabled", "on")
-    calls = []
-
-    def commit(paths, message, repo=None):
-        calls.append(message)
-        return True, "ok"
-
-    _stub_get(monkeypatch,
-              lambda u: _Resp(200, _recipe_text("svc-a").encode("utf-8")))
-    monkeypatch.setattr(gitcommit, "git_commit", commit)
-    ok, error = catalog.install(db, _entry("svc-a"))
-    assert ok and error is None
-    assert calls == ["recipe(svc-a): installed from catalog"]
 
 
 def test_install_disabled_catalog_fetches_nothing(db, dirs, monkeypatch):

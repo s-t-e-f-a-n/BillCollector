@@ -812,6 +812,7 @@ def contribution_readiness(db, service: str, path, *,
         str(catalog_entry.get("sha256") or "").strip().lower()
         if isinstance(catalog_entry, dict) else ""
     )
+    diff_neutral = False
     if local_sha is None:
         diff_ok = False
         diff_detail = "Recipe file unreadable"
@@ -823,11 +824,13 @@ def contribution_readiness(db, service: str, path, *,
         diff_detail = "Differs from upstream catalog"
     else:
         diff_ok = False
-        diff_detail = "Identical to upstream catalog (no changes to contribute)"
+        diff_neutral = True
+        diff_detail = "Up to date with catalog (no changes to contribute)"
     checks.append({
         "id": "differs_from_catalog",
         "label": "Differs from upstream catalog",
         "ok": diff_ok,
+        "neutral": diff_neutral,
         "detail": diff_detail,
     })
 

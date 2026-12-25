@@ -1161,14 +1161,23 @@ def _render_contribute_section(db: Database, service: str,
                     "w-full grid grid-cols-1 md:grid-cols-2 gap-x-4 gap-y-0.5") \
                     .mark("recipe-contribute-checklist"):
                 for chk in readiness["checks"]:
-                    icon = "check_circle" if chk["ok"] else "cancel"
-                    color = "text-emerald-400" if chk["ok"] else "text-rose-400"
+                    if chk["ok"]:
+                        icon = "check_circle"
+                        color = "text-emerald-400"
+                        text_color = "text-slate-300"
+                    elif chk.get("neutral"):
+                        icon = "info"
+                        color = "text-slate-400"
+                        text_color = "text-slate-400"
+                    else:
+                        icon = "cancel"
+                        color = "text-rose-400"
+                        text_color = "text-rose-300"
                     full_text = f"{chk['label']}: {chk['detail']}"
                     with ui.row().classes("items-center gap-1.5 text-xs flex-nowrap min-w-0") \
                             .mark(f"recipe-contribute-check-{chk['id']}"):
                         ui.icon(icon).classes(f"{color} shrink-0 text-sm")
-                        lbl = ui.label(full_text).classes(
-                            "truncate " + ("text-slate-300" if chk["ok"] else "text-rose-300"))
+                        lbl = ui.label(full_text).classes(f"truncate {text_color}")
                         lbl.tooltip(full_text)
 
     refresh(None)

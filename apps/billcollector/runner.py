@@ -77,7 +77,7 @@ from .pause import (make_capture_action_handlers, pause_loop,
                     scan_elements)
 from .redaction import (failure_category, failure_record,
                         launch_failure_record, sanitize_url)
-from .recipes import _locator_prefix_len, load_recipe
+from .recipes import _locator_prefix_len, load_recipe, recipe_file_sha256
 from .trainer import train_recipe
 from .variables import DateContext, expand_argument, validate_variable_recipe
 from .vault import (
@@ -2497,6 +2497,7 @@ def _run_task(task_id: int, debug: bool = False, *, date_from=None,
         # auto-only.
         is_manual = manual or task["mode"] == "manual"
         recipe = None
+        recipe_sha256 = None
         if not is_manual:
             recipe_file = config.resolve_recipe_path(
                 task["recipe_file"], task["service"])
@@ -2504,6 +2505,10 @@ def _run_task(task_id: int, debug: bool = False, *, date_from=None,
             if not ok:
                 print(f"runner: {error}", file=sys.stderr)
                 return 1
+            # Stamp the recipe content the run will execute (D3): the
+            # content-strict commissioning key, compared by the lifecycle
+            # states against the local file and the catalog pin.
+            recipe_sha256 = recipe_file_sha256(recipe_file)
             try:
                 validate_login_recipe(recipe)
             except ValueError as e:
@@ -2565,7 +2570,8 @@ def _run_task(task_id: int, debug: bool = False, *, date_from=None,
             # still releases the display and finalizes the row.
             run_id = db.create_run(task_id, pid=os.getpid(),
                                    display=display_number,
-                                   novnc_port=websockify_port)
+                                   novnc_port=websockify_port,
+                                   recipe_sha256=recipe_sha256)
             db.set_task_status(task_id, "running")
             try:
                 children = _start_display_stack(db, run_id, display_number)

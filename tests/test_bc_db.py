@@ -128,6 +128,9 @@ class RunOutcomeColumnsTests(unittest.TestCase):
         cols = self.run_columns(self.db.conn)
         self.assertIn("collection_outcome", cols)
         self.assertIn("date_from", cols)
+        # The content-strict commissioning stamp (D3): the recipe digest a
+        # run executed.
+        self.assertIn("recipe_sha256", cols)
 
     def test_migration_adds_the_columns_to_a_pre_existing_db(self):
         # A DB file created with the pre-C4 Run schema (no
@@ -160,12 +163,15 @@ class RunOutcomeColumnsTests(unittest.TestCase):
             cols = self.run_columns(db2.conn)
             self.assertIn("collection_outcome", cols)
             self.assertIn("date_from", cols)
+            self.assertIn("recipe_sha256", cols)
             # The migration is additive: the pre-existing row survives with
-            # NULL outcome and window values.
+            # NULL outcome, window and stamp values (a legacy run has no
+            # content stamp, so it is never evidence for the current file).
             row = db2.get_run(1)
             self.assertEqual(row["result"], "success")
             self.assertIsNone(row["collection_outcome"])
             self.assertIsNone(row["date_from"])
+            self.assertIsNone(row["recipe_sha256"])
         finally:
             db2.close()
 
@@ -179,6 +185,7 @@ class RunOutcomeColumnsTests(unittest.TestCase):
                     db2.conn.execute("PRAGMA table_info(Run)").fetchall()]
             self.assertEqual(cols.count("collection_outcome"), 1)
             self.assertEqual(cols.count("date_from"), 1)
+            self.assertEqual(cols.count("recipe_sha256"), 1)
         finally:
             db2.close()
 
@@ -500,12 +507,16 @@ class DatabaseTests(unittest.TestCase):
 
     def test_run_and_page_status_roundtrip(self):
         tid = self.db.create_task("svc", "u1")
-        rid = self.db.create_run(tid, display=99, control_sock="/tmp/x.sock")
+        rid = self.db.create_run(tid, display=99, control_sock="/tmp/x.sock",
+                                 recipe_sha256="a" * 64)
         run = self.db.get_run(rid)
         self.assertEqual(run["display"], 99)
         self.assertEqual(run["control_sock"], "/tmp/x.sock")
-        self.db.update_run(rid, result="success", ended_at="now")
+        self.assertEqual(run["recipe_sha256"], "a" * 64)
+        self.db.update_run(rid, result="success", ended_at="now",
+                           recipe_sha256="b" * 64)
         self.assertEqual(self.db.get_run(rid)["result"], "success")
+        self.assertEqual(self.db.get_run(rid)["recipe_sha256"], "b" * 64)
 
         self.db.insert_page_status(rid, 3, locator_action={"actions": []},
                                    error={"error": [{"method": "click", "message": "nope"}]})

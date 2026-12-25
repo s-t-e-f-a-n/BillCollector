@@ -119,29 +119,49 @@ def _seed_files(tmp_path, monkeypatch, broken=()) -> Path:
     return recipe_dir
 
 
-def _seed_tasks(testdb) -> dict:
+def _seed_tasks(testdb, recipe_dir=None, stamps=None) -> dict:
     """One task per service key plus the file-less svc-e. The evidence
     states come from fixed started_at stamps: svc-a's newest conclusive
     run is a success (the older failure must not win), svc-b a failure,
-    svc-c only an interrupted run, svc-d none, svc-e a success."""
+    svc-c only an interrupted run, svc-d none, svc-e a success.
+
+    Content-strict evidence (D3): each run is stamped with the
+    ``recipe_sha256`` of the content it executed - the digest of the
+    recipe file (``recipe_dir``) or an explicit ``stamps`` override (the
+    overlay test). A run whose stamp no longer matches the current file
+    (or that has none) is not evidence for the current content."""
+    def _stamp(key):
+        if stamps and key in stamps:
+            return stamps[key]
+        if recipe_dir is not None:
+            p = recipe_dir / config.recipe_filename_for(key)
+            if p.exists():
+                return hashlib.sha256(p.read_bytes()).hexdigest()
+        return None
+
     ids = {}
     for key in ("svc-a", "svc-b", "svc-c", "svc-d", "svc-e"):
         ids[key] = testdb.create_task(key, "user1", enabled=True)
     run_a1 = testdb.create_run(ids["svc-a"])
     testdb.update_run(run_a1, started_at="2026-10-09 08:00:00",
-                      ended_at="2026-10-09 08:04:00", result="failure")
+                      ended_at="2026-10-09 08:04:00", result="failure",
+                      recipe_sha256=_stamp("svc-a"))
     run_a2 = testdb.create_run(ids["svc-a"])
     testdb.update_run(run_a2, started_at="2026-10-11 08:00:00",
-                      ended_at="2026-10-11 08:04:00", result="success")
+                      ended_at="2026-10-11 08:04:00", result="success",
+                      recipe_sha256=_stamp("svc-a"))
     run_b = testdb.create_run(ids["svc-b"])
     testdb.update_run(run_b, started_at="2026-10-10 09:00:00",
-                      ended_at="2026-10-10 09:05:00", result="failure")
+                      ended_at="2026-10-10 09:05:00", result="failure",
+                      recipe_sha256=_stamp("svc-b"))
     run_c = testdb.create_run(ids["svc-c"])
     testdb.update_run(run_c, started_at="2026-10-10 10:00:00",
-                      ended_at="2026-10-10 10:02:00", result="interrupted")
+                      ended_at="2026-10-10 10:02:00", result="interrupted",
+                      recipe_sha256=_stamp("svc-c"))
     run_e = testdb.create_run(ids["svc-e"])
     testdb.update_run(run_e, started_at="2026-10-12 08:00:00",
-                      ended_at="2026-10-12 08:03:00", result="success")
+                      ended_at="2026-10-12 08:03:00", result="success",
+                      recipe_sha256=_stamp("svc-e"))
     return {"ids": ids, "run_a1": run_a1, "run_a2": run_a2,
             "run_b": run_b, "run_c": run_c, "run_e": run_e}
 
@@ -245,10 +265,11 @@ async def test_rows_badges_and_evidence(user, testdb, tmp_path, monkeypatch):
     the valid/invalid badges with the first error line, the evidence
     badges (verified / failing / unverified with the run date and the
     ``/runs/<id>`` row target), and the no-recipe-file row."""
-    _seed_files(tmp_path, monkeypatch, broken={"svc-b"})
-    seed = _seed_tasks(testdb)
+    recipe_dir = _seed_files(tmp_path, monkeypatch, broken={"svc-b"})
+    seed = _seed_tasks(testdb, recipe_dir)
     await _login(user, testdb)
     await user.open("/recipes")
+    await user.should_see(kind=ui.table, retries=10)
 
     rows = _table_rows(user)
     # Files first (sorted by key), then the no-recipe-file service.
@@ -262,6 +283,12 @@ async def test_rows_badges_and_evidence(user, testdb, tmp_path, monkeypatch):
     assert row_a["tasks"] == 1
     assert row_a["overlay"] is False
     assert row_a["valid"] is True
+    # Content-strict lifecycle: a content-matched clean success run of a
+    # local-only recipe (no catalog pin) is "verified".
+    assert row_a["life_state"] == "verified"
+    assert row_a["life_label"] == "Verified"
+    assert row_a["life_color"] == "sky"
+    assert row_a["life_matches"] is True
     # The newest conclusive run wins: the success over the older failure.
     assert row_a["evidence"] == "verified"
     assert row_a["evidence_color"] == "green"
@@ -271,24 +298,32 @@ async def test_rows_badges_and_evidence(user, testdb, tmp_path, monkeypatch):
     row_b = by_key["svc-b"]
     assert row_b["valid"] is False
     assert row_b["valid_error"].startswith("invalid YAML")
+    assert row_b["life_state"] == "failing"
+    assert row_b["life_label"] == "Failing"
+    assert row_b["life_color"] == "red"
     assert row_b["evidence"] == "failing"
     assert row_b["evidence_color"] == "red"
     assert row_b["evidence_date"] == "2026-10-10"
     assert row_b["evidence_run_id"] == seed["run_b"]
 
-    # An interrupted run is never evidence; svc-d never ran.
+    # An interrupted run is never evidence; svc-d never ran. Both are
+    # local-only recipes with no content-matched passing run -> "draft".
     assert by_key["svc-c"]["valid"] is True
+    assert by_key["svc-c"]["life_state"] == "draft"
+    assert by_key["svc-c"]["life_matches"] is False
     assert by_key["svc-c"]["evidence"] == "unverified"
     assert by_key["svc-c"]["evidence_run_id"] is None
+    assert by_key["svc-d"]["life_state"] == "draft"
     assert by_key["svc-d"]["evidence"] == "unverified"
 
-    # The file-less service: the flagged row (no link, no validation)
-    # still carries its evidence from the task's runs.
+    # The file-less service: the flagged row (no link, no validation, no
+    # lifecycle state) still carries its evidence from the task's runs.
     row_e = by_key["svc-e"]
     assert row_e["link"] is None
     assert row_e["tasks"] == 1
     assert row_e["valid"] is None
     assert row_e["overlay"] is False
+    assert row_e["life_state"] is None
     assert row_e["evidence"] == "verified"
     assert row_e["evidence_run_id"] == seed["run_e"]
 
@@ -302,8 +337,11 @@ async def test_overlay_file_shadows_the_builtin(user, testdb, tmp_path,
     import os
     from datetime import datetime
 
-    _seed_files(tmp_path, monkeypatch, broken={"svc-a"})
-    _seed_tasks(testdb)
+    recipe_dir = _seed_files(tmp_path, monkeypatch, broken={"svc-a"})
+    # The run executed the overlay content (the valid recipe), not the
+    # broken built-in: stamp it with the overlay's digest.
+    _seed_tasks(testdb, recipe_dir,
+                stamps={"svc-a": _sha(_recipe("svc-a"))})
     extra = tmp_path / "recipes-extra"
     extra.mkdir()
     overlay_file = extra / config.recipe_filename_for("svc-a")
@@ -314,6 +352,7 @@ async def test_overlay_file_shadows_the_builtin(user, testdb, tmp_path,
 
     await _login(user, testdb)
     await user.open("/recipes")
+    await user.should_see(kind=ui.table, retries=10)
 
     rows = _table_rows(user)
     assert [r["key"] for r in rows] == \
@@ -321,6 +360,7 @@ async def test_overlay_file_shadows_the_builtin(user, testdb, tmp_path,
     (row_a,) = (r for r in rows if r["key"] == "svc-a")
     assert row_a["overlay"] is True
     assert row_a["valid"] is True
+    assert row_a["life_state"] == "verified"
     assert row_a["evidence"] == "verified"
 
 
@@ -334,6 +374,7 @@ async def test_empty_table_when_no_files_or_tasks(user, testdb, tmp_path,
 
     await _login(user, testdb)
     await user.open("/recipes")
+    await user.should_see(kind=ui.table, retries=10)
     assert _table_rows(user) == []
 
 
@@ -357,6 +398,7 @@ async def test_catalog_key_without_local_file_offers_install(
 
     await _login(user, testdb)
     await user.open("/recipes")
+    await user.should_see(kind=ui.table, retries=10)
 
     assert _state_line(user) == \
         f"Catalog: 1 recipes — updated {FETCHED_AT[:10]}"
@@ -388,6 +430,7 @@ async def test_catalog_key_without_local_file_offers_install(
     # client-side navigation, so the reload is simulated by re-opening
     # the page): the key is now a local-file row in the installed state.
     await user.open("/recipes")
+    await user.should_see(kind=ui.table, retries=10)
     (row_f,) = (r for r in _table_rows(user) if r["key"] == "svc-f")
     assert row_f["link"] == "svc-f"
     assert row_f["valid"] is True
@@ -412,6 +455,7 @@ async def test_update_confirmation_replaces_the_local_file(
 
     await _login(user, testdb)
     await user.open("/recipes")
+    await user.should_see(kind=ui.table, retries=10)
 
     (row_a,) = (r for r in _table_rows(user) if r["key"] == "svc-a")
     assert row_a["origin"] == "community"
@@ -437,6 +481,7 @@ async def test_update_confirmation_replaces_the_local_file(
     # still match the marker in the simulation): Replace overwrites,
     # and the row reads installed after the reload.
     await user.open("/recipes")
+    await user.should_see(kind=ui.table, retries=10)
     user.find(kind=ui.table).trigger(
         "rowaction", {"action": "update", "key": "svc-a", "name": "svc-a"})
     await user.should_see(marker="recipe-update-confirm")
@@ -448,6 +493,7 @@ async def test_update_confirmation_replaces_the_local_file(
     assert len(file_calls) == 1
 
     await user.open("/recipes")
+    await user.should_see(kind=ui.table, retries=10)
     (row_a,) = (r for r in _table_rows(user) if r["key"] == "svc-a")
     assert row_a["state"] == "installed"
 
@@ -462,6 +508,7 @@ async def test_disabled_catalog_hides_the_catalog_columns_and_never_fetches(
 
     await _login(user, testdb)
     await user.open("/recipes")
+    await user.should_see(kind=ui.table, retries=10)
 
     from billcollector.ui.recipe_list import BASE_COLUMNS
     (table,) = user.find(kind=ui.table).elements
@@ -485,6 +532,7 @@ async def test_fetch_failure_keeps_the_local_table(
 
     await _login(user, testdb)
     await user.open("/recipes")
+    await user.should_see(kind=ui.table, retries=10)
 
     assert degraded_catalog == [catalog.DEFAULT_CATALOG_URL]
     assert _state_line(user) == \
@@ -513,6 +561,7 @@ async def test_stale_cache_is_served_with_the_note(user, testdb, tmp_path,
 
     await _login(user, testdb)
     await user.open("/recipes")
+    await user.should_see(kind=ui.table, retries=10)
 
     assert _state_line(user) == \
         "Catalog: 1 recipes (stale cache — fetch failed: HTTP 500)"
@@ -534,6 +583,7 @@ async def test_test_services_are_hidden_from_the_table(user, testdb,
 
     await _login(user, testdb)
     await user.open("/recipes")
+    await user.should_see(kind=ui.table, retries=10)
 
     assert [r["key"] for r in _table_rows(user)] == \
         ["svc-a", "svc-b", "svc-c", "svc-d", "svc-e"]
@@ -548,6 +598,7 @@ async def test_no_refresh_control_on_the_page(user, testdb, tmp_path,
 
     await _login(user, testdb)
     await user.open("/recipes")
+    await user.should_see(kind=ui.table, retries=10)
     await user.should_not_see(content="Refresh")
 
 
@@ -571,17 +622,25 @@ def test_row_links_use_native_anchors():
 
 async def test_modified_recipe_clears_verified_badge(user, testdb, tmp_path,
                                                      monkeypatch):
-    """Updating a recipe file after its last conclusive run invalidates
-    the stale verified badge and shows unverified until it is run again."""
+    """Editing a recipe file after its last conclusive run changes its
+    content, so the run's ``recipe_sha256`` stamp no longer matches the
+    current file: the stale verified badge drops and the row shows
+    unverified until the new content is run again (content-strict, D3)."""
     recipe_dir = _seed_files(tmp_path, monkeypatch)
-    _seed_tasks(testdb)
+    # Stamps run_a2 with the original svc-a digest; editing the file below
+    # changes the digest, so the run is no longer evidence for it.
+    _seed_tasks(testdb, recipe_dir)
     (recipe_dir / config.recipe_filename_for("svc-a")).write_text(
         _recipe("svc-a") + "\n", encoding="utf-8")
     await _login(user, testdb)
     await user.open("/recipes")
+    await user.should_see(kind=ui.table, retries=10)
 
     rows = _table_rows(user)
     (row_a,) = (r for r in rows if r["key"] == "svc-a")
+    assert row_a["valid"] is True
+    assert row_a["life_state"] == "draft"
+    assert row_a["life_matches"] is False
     assert row_a["evidence"] == "unverified"
     assert row_a["evidence_date"] == ""
 

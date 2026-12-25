@@ -262,10 +262,8 @@ def test_warm_session_login_warning_and_graceful_helper():
 
 
 def test_contribution_readiness_enforces_all_five_gates(tmp_path):
-    import os
-    from datetime import datetime
     from billcollector.db import Database
-    from billcollector.recipes import contribution_readiness
+    from billcollector.recipes import contribution_readiness, recipe_file_sha256
 
     db = Database(tmp_path / "bc.db")
     tid = db.create_task("svc", "alice", "recipe-pw__svc.yaml")
@@ -294,9 +292,10 @@ def test_contribution_readiness_enforces_all_five_gates(tmp_path):
     assert r1["ready"] is False
     assert {c["id"]: c["ok"] for c in r1["checks"]}["verified_run"] is False
 
-    past = datetime.now().timestamp() - 10
-    os.utime(p, (past, past))
-    rid2 = db.create_run(tid)
+    # D3 content-strict model: the runner stamps the recipe digest it
+    # executes onto the run; a clean success is evidence only for that
+    # exact content (mtime is no longer evidence).
+    rid2 = db.create_run(tid, recipe_sha256=recipe_file_sha256(p))
     db.update_run(rid2, result="success")
     r2 = contribution_readiness(db, "svc", p)
     assert r2["ready"] is True
@@ -307,7 +306,6 @@ def test_contribution_readiness_enforces_all_five_gates(tmp_path):
     assert {c["id"]: c["ok"] for c in r3["checks"]}["differs_from_catalog"] is False
 
     p.write_text(clean_yaml + "# contact: alice@realdomain.de\n", encoding="utf-8")
-    os.utime(p, (past, past))
     r4 = contribution_readiness(db, "svc", p)
     assert r4["ready"] is False
     assert {c["id"]: c["ok"] for c in r4["checks"]}["sanitization"] is False

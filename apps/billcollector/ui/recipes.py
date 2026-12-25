@@ -1265,11 +1265,33 @@ def register_recipe_editor(db: Database, orchestrator: Orchestrator) -> None:
                     "session trace had no download event to train "
                     "from); the recipe below is the current one.")
 
+        # The catalog entry for this recipe - used by the content-strict
+        # lifecycle State badge (D3) below and the catalog card further
+        # down: one bounded index fetch on page load (the same trade-off as
+        # the /recipes table). No local file => no lifecycle (the missing
+        # file renders the empty state; the preview branch returned early).
+        entry = None
+        if path.exists():
+            _url = catalog.catalog_url(db)
+            if _url is not None:
+                _entries, _index_error = await asyncio.to_thread(
+                    catalog.fetch_index, _url)
+                _key = service.lower().replace(" ", "_")
+                entry = next((e for e in _entries
+                              if str(e["service"]) == _key), None)
+
         with ui.row().classes("w-full items-center gap-3"):
             ui.label(f"Recipe: {service}").classes("text-h6")
+            if path.exists():
+                _lc = recipe_mod.recipe_lifecycle(
+                    db, service,
+                    local_sha=recipe_mod.recipe_file_sha256(path),
+                    valid=_ok, catalog_entry=entry)
+                ui.badge(_lc["label"], color=_lc["color"]) \
+                    .props("outline").mark("recipe-state-badge")
             ui.label(f"{path.name}{state}").classes("text-slate-400")
         ui.label("The recipe is shared by all tasks of this service."
-                 ).classes("text-slate-400")
+                  ).classes("text-slate-400")
         if tasks:
             task_list = ", ".join(
                 f"{t['service']} / {t['user'] or '—'}" for t in tasks)
@@ -1290,14 +1312,6 @@ def register_recipe_editor(db: Database, orchestrator: Orchestrator) -> None:
 
         refresh_contribute = _noop_refresh
         if path.exists():
-            entry = None
-            url = catalog.catalog_url(db)
-            if url is not None:
-                entries, _index_error = await asyncio.to_thread(
-                    catalog.fetch_index, url)
-                key = service.lower().replace(" ", "_")
-                entry = next((e for e in entries
-                              if str(e["service"]) == key), None)
             if entry is not None:
                 refresh_contribute = _render_catalog_card(
                     db, entry, service, system_pill)

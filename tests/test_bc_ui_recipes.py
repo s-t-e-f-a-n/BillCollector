@@ -374,9 +374,12 @@ def _seed_repair_run(tmp_path, monkeypatch, testdb, service: str,
 
 async def _open_repair(user, testdb, service: str, run: int) -> None:
     """Login + open the editor with the run's failure context
-    preloaded (the session page's **Repair recipe** link target)."""
+    preloaded (the session page's **Repair recipe** link target).
+    Waits for the editor to settle: user.open() can return while the
+    async page handler is still suspended at its first await."""
     await _login(user, testdb)
     await user.open(f"/recipes/{service}?run={run}")
+    await user.should_see(marker="recipe-editor", retries=10)
 
 
 async def test_editor_loads_the_current_yaml(user, testdb, tmp_path,
@@ -387,6 +390,7 @@ async def test_editor_loads_the_current_yaml(user, testdb, tmp_path,
     _seed_recipe(tmp_path, monkeypatch, testdb, service)
     await _login(user, testdb)
     await user.open(f"/recipes/{service}")
+    await user.should_see(marker="recipe-editor", retries=10)
 
     (editor,) = user.find(marker="recipe-editor").elements
     assert editor.value == _recipe(service)
@@ -402,6 +406,7 @@ async def test_invalid_edit_shows_the_error_and_keeps_the_file(
     seed = _seed_recipe(tmp_path, monkeypatch, testdb, service)
     await _login(user, testdb)
     await user.open(f"/recipes/{service}")
+    await user.should_see(marker="recipe-editor", retries=10)
 
     (editor,) = user.find(marker="recipe-editor").elements
     editor.value = "services: [broken"
@@ -425,6 +430,7 @@ async def test_valid_edit_writes_the_file_without_commit_when_toggle_off(
     testdb.set_setting("git_commit_enabled", "false")
     await _login(user, testdb)
     await user.open(f"/recipes/{service}")
+    await user.should_see(marker="recipe-editor", retries=10)
 
     (editor,) = user.find(marker="recipe-editor").elements
     editor.value = _edited(service)
@@ -455,6 +461,7 @@ async def test_valid_edit_writes_the_file_and_commits(
     testdb.set_setting("git_commit_enabled", "true")
     await _login(user, testdb)
     await user.open(f"/recipes/{service}")
+    await user.should_see(marker="recipe-editor", retries=10)
 
     (editor,) = user.find(marker="recipe-editor").elements
     editor.value = _edited(service)
@@ -478,6 +485,7 @@ async def test_run_now_buttons_appear_after_a_successful_save(
     _stub_orchestrator(monkeypatch, started, stopped)
     await _login(user, testdb)
     await user.open(f"/recipes/{service}")
+    await user.should_see(marker="recipe-editor", retries=10)
 
     await user.should_not_see(marker="recipe-run-now")
     (editor,) = user.find(marker="recipe-editor").elements
@@ -911,6 +919,7 @@ async def test_proposal_preload_loads_the_proposal_with_the_banner(
                               with_proposal=True)
     await _login(user, testdb)
     await user.open(f"/recipes/{service}?proposal={seed['run']}")
+    await user.should_see(marker="recipe-proposal-banner", retries=10)
 
     (banner,) = user.find(marker="recipe-proposal-banner").elements
     assert banner.text == (f"Generated from run {seed['run']} — review, "
@@ -933,6 +942,7 @@ async def test_proposal_hint_for_an_unknown_run_id(user, testdb, tmp_path,
     _seed_recipe(tmp_path, monkeypatch, testdb, service)
     await _login(user, testdb)
     await user.open(f"/recipes/{service}?proposal=99999")
+    await user.should_see(marker="recipe-proposal-hint", retries=10)
 
     (hint,) = user.find(marker="recipe-proposal-hint").elements
     assert "No run with id 99999 exists" in hint.text
@@ -952,6 +962,7 @@ async def test_proposal_hint_for_a_run_without_the_file(user, testdb,
                               with_proposal=False)
     await _login(user, testdb)
     await user.open(f"/recipes/{service}?proposal={seed['run']}")
+    await user.should_see(marker="recipe-proposal-hint", retries=10)
 
     (hint,) = user.find(marker="recipe-proposal-hint").elements
     assert "No generated recipe proposal for this run" in hint.text
@@ -972,6 +983,7 @@ async def test_saving_a_preloaded_proposal_goes_through_the_existing_gate(
                               with_proposal=True)
     await _login(user, testdb)
     await user.open(f"/recipes/{service}?proposal={seed['run']}")
+    await user.should_see(marker="recipe-save", retries=10)
 
     user.find(marker="recipe-save").click()
 
@@ -991,6 +1003,7 @@ async def test_saving_a_broken_preloaded_proposal_writes_nothing(
                               with_proposal=True)
     await _login(user, testdb)
     await user.open(f"/recipes/{service}?proposal={seed['run']}")
+    await user.should_see(marker="recipe-editor", retries=10)
 
     (editor,) = user.find(marker="recipe-editor").elements
     editor.value = "services: [broken"
@@ -1019,6 +1032,7 @@ async def test_login_panel_shown_when_the_trace_has_a_login_section(
                               with_proposal=True, trace=_login_trace(1))
     await _login(user, testdb)
     await user.open(f"/recipes/{service}?proposal={seed['run']}")
+    await user.should_see(marker="recipe-login-panel-title", retries=10)
 
     (title,) = user.find(marker="recipe-login-panel-title").elements
     assert title.text == f"Protected login (run {seed['run']})"
@@ -1042,6 +1056,7 @@ async def test_login_panel_hidden_without_a_login_section(user, testdb,
                               trace=_proposal_trace(1))
     await _login(user, testdb)
     await user.open(f"/recipes/{service}?proposal={seed['run']}")
+    await user.should_see(marker="recipe-editor", retries=10)
 
     await user.should_not_see(marker="recipe-login-panel")
     (editor,) = user.find(marker="recipe-editor").elements
@@ -1059,6 +1074,7 @@ async def test_login_panel_absent_without_a_trace_file(user, testdb,
                               with_proposal=True)
     await _login(user, testdb)
     await user.open(f"/recipes/{service}?proposal={seed['run']}")
+    await user.should_see(marker="recipe-editor", retries=10)
 
     await user.should_not_see(marker="recipe-login-panel")
     (editor,) = user.find(marker="recipe-editor").elements
@@ -1077,6 +1093,7 @@ async def test_train_action_produces_the_login_block_proposal(
                               with_proposal=True, trace=_login_trace(1))
     await _login(user, testdb)
     await user.open(f"/recipes/{service}?proposal={seed['run']}")
+    await user.should_see(marker="recipe-login-marker", retries=10)
 
     (marker,) = user.find(marker="recipe-login-marker").elements
     marker.value = "#account-menu"
@@ -1112,6 +1129,7 @@ async def test_train_action_with_a_role_marker_and_max_failures(
                               with_proposal=True, trace=_login_trace(1))
     await _login(user, testdb)
     await user.open(f"/recipes/{service}?proposal={seed['run']}")
+    await user.should_see(marker="recipe-login-marker", retries=10)
 
     (marker,) = user.find(marker="recipe-login-marker").elements
     marker.value = "role:link:Mein Account"
@@ -1137,6 +1155,7 @@ async def test_train_action_rejects_an_invalid_marker(user, testdb, tmp_path,
                               with_proposal=True, trace=_login_trace(1))
     await _login(user, testdb)
     await user.open(f"/recipes/{service}?proposal={seed['run']}")
+    await user.should_see(marker="recipe-login-train", retries=10)
 
     user.find(marker="recipe-login-train").click()
     (result,) = user.find(marker="recipe-result").elements
@@ -1166,6 +1185,7 @@ async def test_train_then_save_goes_through_the_existing_gate(
                               with_proposal=True, trace=_login_trace(1))
     await _login(user, testdb)
     await user.open(f"/recipes/{service}?proposal={seed['run']}")
+    await user.should_see(marker="recipe-login-marker", retries=10)
 
     (marker,) = user.find(marker="recipe-login-marker").elements
     marker.value = "#account-menu"
@@ -1192,6 +1212,7 @@ async def test_goto_contract_failure_shows_the_repair_offer(
                         template=GOTOLESS_RECIPE)
     await _login(user, testdb)
     await user.open(f"/recipes/{service}")
+    await user.should_see(marker="recipe-editor", retries=10)
 
     # The offer is hidden until the gate fails with the contract error.
     await user.should_not_see(marker="recipe-goto-repair")
@@ -1220,6 +1241,7 @@ async def test_goto_repair_prefills_the_vault_login_uri(
         lambda db, svc, tasks: "https://portal.example/login")
     await _login(user, testdb)
     await user.open(f"/recipes/{service}")
+    await user.should_see(marker="recipe-validate", retries=10)
 
     user.find(marker="recipe-validate").click()
     (url_input,) = user.find(marker="recipe-goto-url").elements
@@ -1237,6 +1259,7 @@ async def test_goto_repair_prepends_the_goto_and_revalidates(
                  template=GOTOLESS_RECIPE)
     await _login(user, testdb)
     await user.open(f"/recipes/{service}")
+    await user.should_see(marker="recipe-validate", retries=10)
     user.find(marker="recipe-validate").click()
 
     # No URL yet: the action is an inline error, the editor unchanged.
@@ -1272,6 +1295,7 @@ async def test_goto_repair_save_writes_the_repaired_recipe(
                         template=GOTOLESS_RECIPE)
     await _login(user, testdb)
     await user.open(f"/recipes/{service}")
+    await user.should_see(marker="recipe-validate", retries=10)
     user.find(marker="recipe-validate").click()
     (url_input,) = user.find(marker="recipe-goto-url").elements
     url_input.value = "http://127.0.0.1:8787/happy/login"
@@ -1368,6 +1392,7 @@ async def test_preview_renders_and_install_writes_the_file(
 
     await _login(user, testdb)
     await user.open(f"/recipes/{service}?proposal=99999")
+    await user.should_see(marker="recipe-preview-name", retries=10)
 
     (name,) = user.find(marker="recipe-preview-name").elements
     assert name.text == "svc prev"
@@ -1406,6 +1431,7 @@ async def test_preview_renders_and_install_writes_the_file(
     # it): re-open the page - the file exists now, so the editor renders
     # with the installed content and the preview is gone.
     await user.open(f"/recipes/{service}")
+    await user.should_see(marker="recipe-editor", retries=10)
     (editor,) = user.find(marker="recipe-editor").elements
     assert editor.value == text
     await user.should_not_see(marker="recipe-preview")
@@ -1422,6 +1448,7 @@ async def test_preview_fetch_failure_keeps_the_empty_editor_state(
 
     await _login(user, testdb)
     await user.open(f"/recipes/{service}")
+    await user.should_see(marker="recipe-preview-error", retries=10)
 
     (error,) = user.find(marker="recipe-preview-error").elements
     assert error.text == \
@@ -1446,6 +1473,7 @@ async def test_preview_without_a_catalog_entry_keeps_the_empty_state(
 
     await _login(user, testdb)
     await user.open(f"/recipes/{service}")
+    await user.should_see(marker="recipe-editor", retries=10)
 
     await user.should_not_see(marker="recipe-preview")
     await user.should_not_see(marker="recipe-preview-error")
@@ -1467,6 +1495,7 @@ async def test_preview_disabled_catalog_keeps_the_empty_state(
 
     await _login(user, testdb)
     await user.open(f"/recipes/{service}")
+    await user.should_see(marker="recipe-editor", retries=10)
 
     await user.should_not_see(marker="recipe-preview")
     await user.should_not_see(marker="recipe-preview-error")
@@ -1506,6 +1535,7 @@ async def test_card_offers_update_when_the_local_file_differs(
     file_calls = _stub_file(monkeypatch, text=updated_text)
     await _login(user, testdb)
     await user.open(f"/recipes/{service}")
+    await user.should_see(marker="recipe-catalog-origin", retries=10)
 
     (origin,) = user.find(marker="recipe-catalog-origin").elements
     assert origin.text == "community"
@@ -1537,6 +1567,7 @@ async def test_card_offers_update_when_the_local_file_differs(
     # Re-offer from a fresh page (the closed dialog's buttons would
     # still match the marker in the simulation): Replace overwrites.
     await user.open(f"/recipes/{service}")
+    await user.should_see(marker="recipe-catalog-update", retries=10)
     user.find(marker="recipe-catalog-update").click()
     user.find(marker="recipe-catalog-update-confirm").click()
     await _wait(
@@ -1548,6 +1579,7 @@ async def test_card_offers_update_when_the_local_file_differs(
     # it): re-open the page - the editor shows the updated content and
     # the card now reads installed (no Update).
     await user.open(f"/recipes/{service}")
+    await user.should_see(marker="recipe-editor", retries=10)
     (editor,) = user.find(marker="recipe-editor").elements
     assert editor.value == updated_text
     (state,) = user.find(marker="recipe-catalog-state").elements
@@ -1566,6 +1598,7 @@ async def test_card_without_update_when_the_local_file_matches(
     _stub_index(monkeypatch, entries=[entry])
     await _login(user, testdb)
     await user.open(f"/recipes/{service}")
+    await user.should_see(marker="recipe-catalog-origin", retries=10)
 
     (origin,) = user.find(marker="recipe-catalog-origin").elements
     assert origin.text == "community"
@@ -1588,6 +1621,7 @@ async def test_card_absent_without_a_catalog_entry(user, testdb, tmp_path,
                               entries=[_cat_entry("other-svc")])
     await _login(user, testdb)
     await user.open(f"/recipes/{service}")
+    await user.should_see(marker="recipe-editor", retries=10)
 
     await user.should_not_see(marker="recipe-catalog-card")
     (editor,) = user.find(marker="recipe-editor").elements
@@ -1606,6 +1640,7 @@ async def test_card_absent_when_the_catalog_is_disabled(user, testdb,
     index_calls = _stub_index(monkeypatch, entries=[_cat_entry(service)])
     await _login(user, testdb)
     await user.open(f"/recipes/{service}")
+    await user.should_see(marker="recipe-editor", retries=10)
 
     await user.should_not_see(marker="recipe-catalog-card")
     (editor,) = user.find(marker="recipe-editor").elements
@@ -1622,6 +1657,7 @@ async def test_card_absent_on_a_failed_index_fetch(user, testdb, tmp_path,
     _seed_recipe(tmp_path, monkeypatch, testdb, service)
     await _login(user, testdb)
     await user.open(f"/recipes/{service}")
+    await user.should_see(marker="recipe-editor", retries=10)
 
     await user.should_not_see(marker="recipe-catalog-card")
     (editor,) = user.find(marker="recipe-editor").elements
@@ -1631,24 +1667,25 @@ async def test_card_absent_on_a_failed_index_fetch(user, testdb, tmp_path,
 async def test_contribute_button_gates_on_clean_automatic_run(
         user, testdb, tmp_path, monkeypatch):
     """Contribute / Push is disabled until all 5 quality gates pass,
-    including a clean automatic success run after file mtime."""
-    import os
-    from datetime import datetime
-
+    including a content-matched clean automatic success run (a
+    ``recipe_sha256`` stamp equal to the file's current digest)."""
     service = "svc-contrib"
     seed = _seed_recipe(tmp_path, monkeypatch, testdb, service)
     await _login(user, testdb)
     await user.open(f"/recipes/{service}")
+    await user.should_see(marker="recipe-contribute-btn", retries=10)
 
     (btn,) = user.find(marker="recipe-contribute-btn").elements
     assert btn.enabled is False
 
-    past = datetime.now().timestamp() - 10
-    os.utime(seed["path"], (past, past))
+    # A run is evidence only for the exact content it executed: stamp it
+    # with the file's current digest so the verified-run gate passes.
+    file_sha = hashlib.sha256(seed["path"].read_bytes()).hexdigest()
     rid = testdb.create_run(seed["task"])
-    testdb.update_run(rid, result="success")
+    testdb.update_run(rid, result="success", recipe_sha256=file_sha)
 
     await user.open(f"/recipes/{service}")
+    await user.should_see(marker="recipe-contribute-btn", retries=10)
     (btn2,) = user.find(marker="recipe-contribute-btn").elements
     assert btn2.enabled is True
 
@@ -1727,20 +1764,19 @@ async def test_contribute_dialog_includes_version_and_verified_at_trailers(
         user, testdb, tmp_path, monkeypatch):
     """The Contribute dialog PR summary includes BillCollector-Version,
     Recipe-Schema, and Verified-At."""
-    import os
-    from datetime import datetime
     from billcollector import version as bc_version
 
     service = "svc-contrib-ver"
     seed = _seed_recipe(tmp_path, monkeypatch, testdb, service)
-    past = datetime.now().timestamp() - 10
-    os.utime(seed["path"], (past, past))
+    # A clean content-matched success run unlocks the Contribute gate.
+    file_sha = hashlib.sha256(seed["path"].read_bytes()).hexdigest()
     rid = testdb.create_run(seed["task"])
-    testdb.update_run(rid, result="success")
+    testdb.update_run(rid, result="success", recipe_sha256=file_sha)
     monkeypatch.setattr(bc_version, "resolve_version", lambda: "v0.9-6-g7d1f848")
 
     await _login(user, testdb)
     await user.open(f"/recipes/{service}")
+    await user.should_see(marker="recipe-contribute-btn", retries=10)
 
     user.find(marker="recipe-contribute-btn").click()
     (summary,) = user.find(marker="recipe-contribute-summary").elements
@@ -1784,6 +1820,7 @@ async def test_recipe_test_run_rerecord_and_catalog_preview_diff(
 
     await _login(user, testdb)
     await user.open(f"/recipes/{service}")
+    await user.should_see(marker="recipe-catalog-update", retries=10)
 
     user.find(marker="recipe-catalog-update").click()
     await user.should_see(marker="recipe-catalog-update-preview")

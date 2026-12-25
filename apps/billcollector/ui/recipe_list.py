@@ -4,14 +4,19 @@
 One row per recipe file: the service name (link to the recipe editor),
 the task count, an amber **overlay** badge when the file comes from the
 recipe overlay dir (``BC_RECIPE_EXTRA_DIR``), a **valid**/**invalid**
-badge (the tooltip carries the first error line), and the **Last
-evidence** badge: the newest *conclusive* run of any task of the service
-(``success``/``failure``/``needs_attention`` - ``interrupted`` and
+badge (the tooltip carries the first error line), a **State** badge - the
+content-strict commissioning lifecycle (D3): grey **Draft**, amber
+**Modified**, sky **Verified**, green **Published** or red **Failing**,
+derived from the local recipe's SHA-256 against the newest conclusive
+run's ``recipe_sha256`` stamp and the catalog's sha256 pin - and the
+**Last evidence** badge: the newest *conclusive* run of any task of the
+service (``success``/``failure``/``needs_attention`` - ``interrupted`` and
 ``cancelled`` are never evidence) as green **verified** or red
 **failing** with the run date, linked to the run's session page
-(``/runs/<run_id>``); a service without a conclusive run shows grey
-**unverified**. Services that have tasks but no recipe file get a
-flagged row (red **no recipe file** badge, task count, no link).
+(``/runs/<run_id>``) only when that run executed the current content (a
+matching ``recipe_sha256`` stamp); otherwise grey **unverified**. Services
+that have tasks but no recipe file get a flagged row (red **no recipe
+file** badge, task count, no link).
 
 The community catalog (Recipe Library W4) merges into the same table -
 no new page, no new nav item: the catalog index is fetched once per
@@ -34,21 +39,22 @@ failed fetch adds the degraded state line
 hidden from the table; the editor routes ``/recipes/test*`` keep
 working by direct URL.
 
-Polling trade-off: the ~2 s refresh re-reads only the evidence column.
-The file list, the validation state and the catalog index are computed
-once on page load - recipe files change through the editor (which
-revalidates on save) or git, and a page refresh revalidates.
+Polling trade-off: the ~2 s refresh re-reads the State and Last evidence
+columns (content-strict, D3). The file list, the validation state and the
+catalog index are computed once on page load - recipe files change through
+the editor (which revalidates on save) or git, and a page refresh
+revalidates.
 """
 
 import asyncio
-from datetime import datetime
 
 from fastapi import Request
 from nicegui import ui
 
 from .. import catalog
 from ..db import Database
-from ..recipes import list_recipe_files, load_recipe
+from ..recipes import (CONCLUSIVE_RESULTS, list_recipe_files, load_recipe,
+                       recipe_file_sha256, recipe_lifecycle)
 from .auth import require_auth
 from .format import table_column
 from .layout import build_layout
@@ -56,14 +62,12 @@ from .layout import build_layout
 # The DB poll interval of the page refresh (the dashboard's ~2 s).
 REFRESH_INTERVAL = 2.0
 
-# Run results that are conclusive evidence about a recipe.
-CONCLUSIVE_RESULTS = ("success", "failure", "needs_attention")
-
 BASE_COLUMNS = [
     table_column("recipe", "Recipe"),
     table_column("tasks", "Tasks", align="right", mono=True),
     table_column("overlay", "Overlay"),
     table_column("valid", "Valid"),
+    table_column("state", "State"),
     table_column("evidence", "Last evidence"),
 ]
 
@@ -110,6 +114,12 @@ ROW_BODY = """
         {{ props.row.valid ? 'valid' : 'invalid' }}
         <q-tooltip v-if="!props.row.valid">{{ props.row.valid_error }}</q-tooltip>
       </q-badge>
+    </template>
+    <template v-else-if="col.name === 'state'">
+      <q-badge v-if="props.row.life_label" :color="props.row.life_color" outline>
+        {{ props.row.life_label }}
+      </q-badge>
+      <span v-else class="text-slate-400">—</span>
     </template>
     <template v-else-if="col.name === 'evidence'">
       <a v-if="props.row.evidence_run_id"
@@ -184,6 +194,14 @@ def _row(key: str, name: str, link, tasks: int, overlay: bool, valid,
         "overlay": overlay,
         "valid": valid,
         "valid_error": valid_error,
+        "life_label": None,
+        "life_color": None,
+        "life_state": None,
+        "life_matches": False,
+        "evidence": "unverified",
+        "evidence_color": "grey",
+        "evidence_date": "",
+        "evidence_run_id": None,
         "origin": None,
         "version": None,
         "state": None,
@@ -203,48 +221,6 @@ def _validate(path) -> tuple[bool, str]:
     full gate (``load_recipe`` with ``check_methods=True``)."""
     ok, error, _text, _data = load_recipe(path)
     return (ok, (error or "").split("\n")[0])
-
-
-def _recipe_mtime_sec(path) -> int | None:
-    if path is None:
-        return None
-    try:
-        return int(path.stat().st_mtime)
-    except OSError:
-        return None
-
-
-def _run_started_sec(started_at: str | None) -> int | None:
-    if not started_at:
-        return None
-    try:
-        return int(datetime.strptime(
-            started_at[:19], "%Y-%m-%d %H:%M:%S").timestamp())
-    except ValueError:
-        return None
-
-
-def _evidence(
-    db: Database,
-    task_ids: set[int],
-    recipe_path=None,
-) -> tuple[str, str, str, int | None]:
-    """The service's newest conclusive run as
-    ``(label, color, date, run_id)``; ``('unverified', 'grey', '', None)``
-    when there is none or when ``recipe_path`` was modified after that run
-    started. ``db.list_runs`` is id-DESC, so the first match is the newest."""
-    mtime_sec = _recipe_mtime_sec(recipe_path)
-    for run in db.list_runs():
-        if run["task_id"] in task_ids and run["result"] in CONCLUSIVE_RESULTS:
-            started_sec = _run_started_sec(run["started_at"])
-            if (mtime_sec is not None and started_sec is not None
-                    and mtime_sec > started_sec):
-                return ("unverified", "grey", "", None)
-            label = "verified" if run["result"] == "success" else "failing"
-            color = "green" if run["result"] == "success" else "red"
-            date = (run["started_at"] or "")[:10]
-            return (label, color, date, run["id"])
-    return ("unverified", "grey", "", None)
 
 
 def register_recipe_index(db: Database) -> None:
@@ -322,13 +298,63 @@ def register_recipe_index(db: Database) -> None:
 
         paths_by_key = {key: path for key, path, _o in files}
 
+        def _newest_by_key(keys: set[str]) -> dict[str, dict]:
+            """The newest conclusive run per service key, in one pass over
+            the task and run tables (``list_runs`` is id-DESC, so the first
+            hit per key wins)."""
+            key_to_ids: dict[str, set[int]] = {}
+            for t in db.list_tasks():
+                k = str(t["service"]).lower().replace(" ", "_")
+                if k in keys:
+                    key_to_ids.setdefault(k, set()).add(t["id"])
+            found: dict[str, dict] = {}
+            for run in db.list_runs():
+                if run["result"] not in CONCLUSIVE_RESULTS:
+                    continue
+                for k, ids in key_to_ids.items():
+                    if k not in found and run["task_id"] in ids:
+                        found[k] = run
+            return found
+
         def refresh_evidence() -> None:
-            """DB poll (~2 s): re-read only the Last evidence column."""
+            """DB poll (~2 s): re-read the State and Last evidence columns
+            (content-strict, D3)."""
+            newest_by_key = _newest_by_key({row["key"] for row in rows})
             for row in rows:
-                task_ids = {t["id"] for t in grouped.get(row["key"], [])}
-                row["evidence"], row["evidence_color"], row["evidence_date"], \
-                    row["evidence_run_id"] = _evidence(
-                        db, task_ids, paths_by_key.get(row["key"]))
+                path = paths_by_key.get(row["key"])
+                newest = newest_by_key.get(row["key"])
+                if path is not None:
+                    lc = recipe_lifecycle(
+                        db, row["name"],
+                        local_sha=recipe_file_sha256(path),
+                        valid=row["valid"],
+                        catalog_entry=by_key.get(row["key"]),
+                        newest_run=newest)
+                    row["life_label"] = lc["label"]
+                    row["life_color"] = lc["color"]
+                    row["life_state"] = lc["state"]
+                    row["life_matches"] = lc["run_matches"]
+                    if lc["run_matches"]:
+                        ok = lc["run_result"] == "success"
+                        row["evidence"] = "verified" if ok else "failing"
+                        row["evidence_color"] = "green" if ok else "red"
+                        row["evidence_date"] = lc["run_date"]
+                        row["evidence_run_id"] = lc["run_id"]
+                    else:
+                        row["evidence"] = "unverified"
+                        row["evidence_color"] = "grey"
+                        row["evidence_date"] = ""
+                        row["evidence_run_id"] = None
+                elif newest is not None:
+                    # No local recipe file (flagged-task / catalog-only
+                    # row): the commissioning lifecycle is undefined, but
+                    # the service's run is still its evidence - there is no
+                    # local content to gate it against.
+                    ok = newest["result"] == "success"
+                    row["evidence"] = "verified" if ok else "failing"
+                    row["evidence_color"] = "green" if ok else "red"
+                    row["evidence_date"] = (newest["started_at"] or "")[:10]
+                    row["evidence_run_id"] = newest["id"]
             table.rows = rows
 
         columns = BASE_COLUMNS + (CATALOG_COLUMNS if url is not None else [])

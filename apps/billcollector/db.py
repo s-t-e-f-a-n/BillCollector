@@ -92,7 +92,8 @@ CREATE TABLE IF NOT EXISTS Run (
     pause_deadline_at TEXT,
     notes TEXT,
     collection_outcome TEXT,
-    date_from TEXT
+    date_from TEXT,
+    recipe_sha256 TEXT
 );
 CREATE TABLE IF NOT EXISTS PageStatus (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -210,6 +211,7 @@ class Database:
             for name, definition in {
                 "collection_outcome": "TEXT",
                 "date_from": "TEXT",
+                "recipe_sha256": "TEXT",
             }.items():
                 if name not in run_cols:
                     self.conn.execute(
@@ -486,14 +488,14 @@ class Database:
 
     # ---- Run --------------------------------------------------------------
     def create_run(self, task_id, pid=None, display=None, novnc_port=None,
-                   log_path=None, control_sock=None):
+                   log_path=None, control_sock=None, recipe_sha256=None):
         with self._lock:
             cur = self.conn.execute(
                 """INSERT INTO Run (task_id, pid, display, novnc_port, log_path,
-                                    control_sock, started_at)
-                   VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                                    control_sock, started_at, recipe_sha256)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
                 (task_id, pid, display, novnc_port, log_path, control_sock,
-                 now()))
+                 now(), recipe_sha256))
             lastrowid = cur.lastrowid
             self.conn.commit()
         return lastrowid

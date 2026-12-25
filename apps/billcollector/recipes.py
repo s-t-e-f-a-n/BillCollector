@@ -18,7 +18,6 @@ import hashlib
 import os
 import re
 import tempfile
-from datetime import datetime
 from pathlib import Path
 
 import jsonschema
@@ -34,6 +33,20 @@ from .variables import validate_variable_recipe
 #: Integer recipe contract version; bump only when a recipe uses runner
 #: capabilities that older BillCollector instances cannot execute.
 RECIPE_SCHEMA_VERSION = 1
+
+
+def recipe_file_sha256(path) -> str | None:
+    """SHA-256 (hex) of the recipe file's raw bytes, or ``None`` when the
+    file is missing or unreadable. The content-strict commissioning key
+    (D3): the runner stamps this onto ``Run.recipe_sha256`` when a run
+    executes the recipe, and the lifecycle states compare the local
+    file's digest against the newest conclusive run's stamp and the
+    catalog entry's ``sha256`` pin (superseding the old ``st_mtime``
+    heuristic)."""
+    try:
+        return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+    except OSError:
+        return None
 
 
 def _error_location(data, path):
@@ -709,13 +722,111 @@ def sanitization_issues(text: str, data=None) -> list[str]:
     return issues
 
 
-def _run_started_sec(value) -> int | None:
-    if not value:
-        return None
-    try:
-        return int(datetime.strptime(str(value)[:19], "%Y-%m-%d %H:%M:%S").timestamp())
-    except (TypeError, ValueError):
-        return None
+#: Run results that are conclusive evidence about a recipe's content
+#: (``interrupted`` and ``cancelled`` are never evidence).
+CONCLUSIVE_RESULTS = ("success", "failure", "needs_attention")
+
+
+def _newest_conclusive_run(db, service):
+    """The newest conclusive run of any task of ``service`` (None when there
+    is none). ``db.list_runs`` is id-DESC, so the first match is the newest.
+    ``service`` is matched by its normalized recipe key (lowercase, spaces
+    to underscores - the same normalization as ``recipe_path_for``), so case
+    or whitespace variants of the same service resolve to its tasks."""
+    key = str(service).lower().replace(" ", "_")
+    task_ids = {t["id"] for t in db.list_tasks()
+                if str(t["service"]).lower().replace(" ", "_") == key}
+    for run in db.list_runs():
+        if run["task_id"] in task_ids and run["result"] in CONCLUSIVE_RESULTS:
+            return run
+    return None
+
+
+def recipe_lifecycle(db, service, *, local_sha, valid,
+                     catalog_entry=None, newest_run=None) -> dict:
+    """Content-strict commissioning lifecycle for one recipe (D3).
+
+    Compares the local recipe's SHA-256 (``local_sha``) against the newest
+    conclusive run's ``recipe_sha256`` stamp and the catalog entry's
+    ``sha256`` pin, superseding the old ``st_mtime`` heuristic. Returns a
+    dict with the lifecycle state, its badge label/color, and the newest
+    conclusive run as the evidence link. ``newest_run`` may be passed as a
+    precomputed run row (``None`` = query the DB) so a caller refreshing
+    many recipes can scan the run table once. Precedence (highest first):
+
+    - ``failing``   (rose)   - the local content fails validation, or the
+                               newest conclusive run executed exactly this
+                               content and did not succeed.
+    - ``published`` (green)  - the local content matches the catalog pin
+                               (a content-matched clean success run, when
+                               present, is the passing evidence).
+    - ``verified``  (sky)    - a content-matched clean success run passed
+                               the latest edit, but the content differs from
+                               the catalog pin (a verified local change).
+    - ``modified``  (amber)  - the local content differs from the catalog
+                               pin and has no content-matched passing run.
+    - ``draft``     (grey)   - a local-only recipe (no catalog pin) with no
+                               content-matched passing run.
+
+    ``valid`` must be the local file's schema-validation bool (the
+    no-file case is handled by the callers, which do not invoke this)."""
+    cat_sha = None
+    if isinstance(catalog_entry, dict):
+        cat_sha = str(catalog_entry.get("sha256") or "").strip().lower()
+        if not cat_sha:
+            cat_sha = None
+
+    newest = (newest_run if newest_run is not None
+              else _newest_conclusive_run(db, service))
+    run_stamp = newest["recipe_sha256"] if newest is not None else None
+    run_matches = (local_sha is not None and run_stamp is not None
+                   and local_sha == run_stamp)
+    run_is_success = newest is not None and newest["result"] == "success"
+
+    # Passing evidence is content-strict and "clean" (matches the
+    # contribution gate): the newest conclusive run executed exactly the
+    # current local content and succeeded without a pause.
+    verified_run_id = None
+    if (run_matches and run_is_success
+            and newest["pause_reason"] is None):
+        verified_run_id = newest["id"]
+
+    matches_pin = (cat_sha is not None and local_sha is not None
+                   and local_sha == cat_sha)
+
+    if not valid:
+        state = "failing"
+    elif run_matches and not run_is_success:
+        state = "failing"
+    elif verified_run_id is not None:
+        state = "published" if matches_pin else "verified"
+    elif matches_pin:
+        state = "published"
+    elif cat_sha is not None:
+        state = "modified"
+    else:
+        state = "draft"
+
+    labels = {
+        "draft": ("Draft", "grey"),
+        "modified": ("Modified", "amber"),
+        "verified": ("Verified", "sky"),
+        "published": ("Published", "green"),
+        "failing": ("Failing", "red"),
+    }
+    label, color = labels[state]
+    run_date = (newest["started_at"] or "")[:10] if newest is not None else ""
+    return {
+        "state": state,
+        "label": label,
+        "color": color,
+        "matches_pin": matches_pin,
+        "run_matches": run_matches,
+        "verified_run_id": verified_run_id,
+        "run_id": newest["id"] if newest is not None else None,
+        "run_date": run_date,
+        "run_result": newest["result"] if newest is not None else None,
+    }
 
 
 def contribution_readiness(db, service: str, path, *,
@@ -775,31 +886,21 @@ def contribution_readiness(db, service: str, path, *,
     if has_unsaved:
         verified_detail = "Unsaved edits — click Save and run a test to verify"
     else:
-        verified_detail = "No clean automatic success run after the latest edit"
-        try:
-            recipe_mtime = int(path.stat().st_mtime)
-        except OSError:
-            recipe_mtime = None
-        if db is not None and recipe_mtime is not None:
-            task_ids = [t["id"] for t in db.list_tasks() if t["service"] == service]
-            best_run = None
-            best_ts = -1
-            for tid in task_ids:
-                for run in db.list_runs(tid):
-                    if run["result"] != "success":
-                        continue
-                    if run["pause_reason"] is not None:
-                        continue
-                    started = _run_started_sec(run["started_at"])
-                    if started is None or started < recipe_mtime:
-                        continue
-                    if started > best_ts:
-                        best_ts = started
-                        best_run = run
-            if best_run is not None:
+        verified_detail = ("No clean automatic success run of this exact "
+                           "content yet")
+        if db is not None and local_sha is not None:
+            # Content-strict (D3): the newest conclusive run must have
+            # executed exactly the current on-disk content (its
+            # recipe_sha256 stamp equals local_sha) and succeeded without a
+            # pause. Legacy runs (no stamp) are never evidence.
+            run = _newest_conclusive_run(db, service)
+            if (run is not None and run["result"] == "success"
+                    and run["pause_reason"] is None
+                    and run["recipe_sha256"] is not None
+                    and run["recipe_sha256"] == local_sha):
                 verified_ok = True
-                verified_run_id = best_run["id"]
-                verified_at = str(best_run["started_at"]) if best_run["started_at"] is not None else None
+                verified_run_id = run["id"]
+                verified_at = str(run["started_at"]) if run["started_at"] is not None else None
                 verified_detail = f"Verified by clean automatic run #{verified_run_id}"
     checks.append({
         "id": "verified_run",

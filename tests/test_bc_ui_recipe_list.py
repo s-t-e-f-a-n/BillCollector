@@ -49,6 +49,12 @@ from billcollector.ui import auth  # noqa: E402
 
 GOOD_PASSWORD = "ui-test-pass-1"
 
+def _el(user, marker: str):
+    """The single element carrying ``marker`` (the test's find idiom)."""
+    (element,) = user.find(marker=marker).elements
+    return element
+
+
 # The editor suite's proven-valid recipe (full gate: schema + the
 # login/variable/method/notice contracts).
 RECIPE = """\
@@ -643,6 +649,233 @@ async def test_modified_recipe_clears_verified_badge(user, testdb, tmp_path,
     assert row_a["life_matches"] is False
     assert row_a["evidence"] == "unverified"
     assert row_a["evidence_date"] == ""
+
+
+# --- Phase 3 item 4 (filter bar + inspector drawer) ------------------
+
+async def test_filter_bar_narrows_the_rows(user, testdb, tmp_path,
+                                           monkeypatch):
+    """The filter bar narrows the displayed rows: a case-insensitive
+    name/key search, the lifecycle state select, and the file-origin
+    select (no catalog here: the file rows read ``local``, the file-less
+    flagged row has neither an origin nor a state and drops out of every
+    specific filter)."""
+    recipe_dir = _seed_files(tmp_path, monkeypatch)
+    _seed_tasks(testdb, recipe_dir)
+    await _login(user, testdb)
+    await user.open("/recipes")
+    await user.should_see(kind=ui.table, retries=10)
+
+    search = _el(user, "recipe-filter-search")
+    origin = _el(user, "recipe-filter-origin")
+    state = _el(user, "recipe-filter-state")
+
+    assert [r["file_origin"] for r in _table_rows(user)] == \
+        ["local", "local", "local", "local", None]
+
+    search.set_value("svc-c")
+    assert [r["key"] for r in _table_rows(user)] == ["svc-c"]
+    search.set_value("")
+
+    state.set_value("failing")
+    assert [r["key"] for r in _table_rows(user)] == ["svc-b"]
+    state.set_value("draft")
+    assert [r["key"] for r in _table_rows(user)] == ["svc-c", "svc-d"]
+
+    origin.set_value("local")
+    assert [r["key"] for r in _table_rows(user)] == \
+        ["svc-c", "svc-d"]
+    state.set_value("all")
+    assert [r["key"] for r in _table_rows(user)] == \
+        ["svc-a", "svc-b", "svc-c", "svc-d"]
+
+    origin.set_value("pinned")
+    assert _table_rows(user) == []
+
+    origin.set_value("all")
+    state.set_value("all")
+    assert [r["key"] for r in _table_rows(user)] == \
+        ["svc-a", "svc-b", "svc-c", "svc-d", "svc-e"]
+
+
+async def test_filter_origin_pinned_needs_the_catalog_pin(
+        user, testdb, tmp_path, monkeypatch):
+    """A local file whose content matches the catalog's sha256 pin reads
+    ``pinned`` file origin and the Published lifecycle state, and both
+    filters narrow the table to exactly that row."""
+    text = _recipe("svc-a")
+    _stub_fetch(monkeypatch, entries=[_entry("svc-a", sha=_sha(text))])
+    recipe_dir = _seed_files(tmp_path, monkeypatch)
+    _seed_tasks(testdb, recipe_dir)
+
+    await _login(user, testdb)
+    await user.open("/recipes")
+    await user.should_see(kind=ui.table, retries=10)
+
+    rows = {r["key"]: r for r in _table_rows(user)}
+    assert rows["svc-a"]["file_origin"] == "pinned"
+    assert rows["svc-a"]["life_state"] == "published"
+    assert rows["svc-b"]["file_origin"] == "local"
+
+    origin = _el(user, "recipe-filter-origin")
+    origin.set_value("pinned")
+    assert [r["key"] for r in _table_rows(user)] == ["svc-a"]
+
+    origin.set_value("all")
+    state = _el(user, "recipe-filter-state")
+    state.set_value("published")
+    assert [r["key"] for r in _table_rows(user)] == ["svc-a"]
+
+
+def test_row_body_dispatches_rowclick_and_guards_links():
+    """The row body must dispatch a bubbling rowclick CustomEvent (the
+    row key in ``detail``) for the inspector drawer, and must not
+    dispatch it for clicks on the row's <a> links (a link click
+    navigates; it must not also open the inspector). The selected row is
+    highlighted through the row's ``selected`` flag."""
+    from billcollector.ui.recipe_list import ROW_BODY
+
+    assert "CustomEvent('rowclick'" in ROW_BODY
+    assert "detail: {key: props.row.key}" in ROW_BODY
+    assert "$event.target.closest('a')" in ROW_BODY
+    assert "props.row.selected" in ROW_BODY
+
+
+async def test_row_click_opens_the_inspector_drawer(
+        user, testdb, tmp_path, monkeypatch):
+    """A row click opens the inspector drawer: the row's name, its
+    lifecycle state with the one-line explanation, the last evidence
+    (the /runs/<id> link for a content-matched run), the service's
+    tasks, the validation result and the local file. Switching rows
+    re-renders the drawer; clicking the open row again closes it."""
+    from billcollector.ui.recipe_list import LIFECYCLE_EXPLANATIONS
+
+    recipe_dir = _seed_files(tmp_path, monkeypatch, broken={"svc-b"})
+    seed = _seed_tasks(testdb, recipe_dir)
+    await _login(user, testdb)
+    await user.open("/recipes")
+    await user.should_see(kind=ui.table, retries=10)
+
+    table = user.find(kind=ui.table)
+    drawer = _el(user, "recipe-inspector")
+    assert drawer.value is False
+
+    table.trigger("rowclick", {"key": "svc-a"})
+    await user.should_see(marker="recipe-inspector-title")
+    assert drawer.value is True
+    assert _el(user, "recipe-inspector-title").text == "svc-a"
+    assert _el(user, "recipe-inspector-state").text == "Verified"
+    assert _el(user, "recipe-inspector-expl").text == \
+        LIFECYCLE_EXPLANATIONS["verified"]
+    assert _el(user, "recipe-inspector-editor")._props["href"] == \
+        "/recipes/svc-a"
+    assert _el(user, "recipe-inspector-evidence")._props["href"] == \
+        f"/runs/{seed['run_a2']}"
+    assert _el(user, "recipe-inspector-task").text == \
+        "user1 · cron — · enabled"
+    assert _el(user, "recipe-inspector-validation").text == "valid"
+    assert _el(user, "recipe-inspector-file").text == \
+        config.recipe_filename_for("svc-a")
+    (row_a,) = (r for r in _table_rows(user) if r["key"] == "svc-a")
+    assert row_a["selected"] is True
+
+    # A different row re-renders the drawer (svc-b: invalid + failing).
+    table.trigger("rowclick", {"key": "svc-b"})
+    assert _el(user, "recipe-inspector-title").text == "svc-b"
+    assert _el(user, "recipe-inspector-state").text == "Failing"
+    assert _el(user, "recipe-inspector-validation").text.startswith(
+        "invalid: ")
+
+    # Clicking the open row again closes the drawer and clears the
+    # selection highlight.
+    table.trigger("rowclick", {"key": "svc-b"})
+    assert drawer.value is False
+    for row in _table_rows(user):
+        assert row["selected"] is False
+
+
+async def test_inspector_close_button_and_escape(
+        user, testdb, tmp_path, monkeypatch):
+    """The drawer's close button and the Escape key both close it."""
+    _seed_files(tmp_path, monkeypatch)
+    _seed_tasks(testdb)
+    await _login(user, testdb)
+    await user.open("/recipes")
+    await user.should_see(kind=ui.table, retries=10)
+
+    table = user.find(kind=ui.table)
+    drawer = _el(user, "recipe-inspector")
+
+    table.trigger("rowclick", {"key": "svc-a"})
+    assert drawer.value is True
+    user.find(marker="recipe-inspector-close").click()
+    assert drawer.value is False
+
+    table.trigger("rowclick", {"key": "svc-a"})
+    assert drawer.value is True
+    user.find(kind=ui.keyboard).trigger("key", {
+        "action": "keydown", "repeat": False, "altKey": False,
+        "ctrlKey": False, "metaKey": False, "shiftKey": False,
+        "key": "Escape", "code": "Escape", "location": 0})
+    assert drawer.value is False
+
+
+async def test_inspector_fileless_row_shows_the_no_file_note(
+        user, testdb, tmp_path, monkeypatch):
+    """The flagged file-less row's inspector: no lifecycle state, no
+    validation, no editor link - the undefined-state note and the
+    no-local-file note instead, with the service's run as its evidence."""
+    _seed_files(tmp_path, monkeypatch)
+    seed = _seed_tasks(testdb)
+    await _login(user, testdb)
+    await user.open("/recipes")
+    await user.should_see(kind=ui.table, retries=10)
+
+    user.find(kind=ui.table).trigger("rowclick", {"key": "svc-e"})
+    await user.should_see(marker="recipe-inspector-title")
+    assert _el(user, "recipe-inspector-title").text == "svc-e"
+    assert _el(user, "recipe-inspector-expl").text.startswith(
+        "No local recipe file")
+    assert _el(user, "recipe-inspector-file").text == \
+        "no local recipe file"
+    assert _el(user, "recipe-inspector-evidence")._props["href"] == \
+        f"/runs/{seed['run_e']}"
+    await user.should_not_see(marker="recipe-inspector-state")
+    await user.should_not_see(marker="recipe-inspector-editor")
+    await user.should_not_see(marker="recipe-inspector-validation")
+
+
+async def test_inspector_re_renders_when_the_row_changes(
+        user, testdb, tmp_path, monkeypatch):
+    """With the drawer open, the ~2 s poll re-renders it when the row's
+    state changes (the sig guard): a content-matched clean success run
+    flips the draft row to Verified and adds the evidence link."""
+    recipe_dir = _seed_files(tmp_path, monkeypatch)
+    ids = _seed_tasks(testdb, recipe_dir)
+    await _login(user, testdb)
+    await user.open("/recipes")
+    await user.should_see(kind=ui.table, retries=10)
+
+    table = user.find(kind=ui.table)
+    table.trigger("rowclick", {"key": "svc-d"})
+    await user.should_see(marker="recipe-inspector-title")
+    assert _el(user, "recipe-inspector-state").text == "Draft"
+    await user.should_not_see(marker="recipe-inspector-evidence")
+
+    # A clean success run of the current content lands while the drawer
+    # is open; the next ~2 s poll re-renders it.
+    run = testdb.create_run(ids["ids"]["svc-d"])
+    digest = hashlib.sha256(
+        (recipe_dir / config.recipe_filename_for("svc-d")).read_bytes()
+    ).hexdigest()
+    testdb.update_run(run, started_at="2026-10-13 08:00:00",
+                      ended_at="2026-10-13 08:03:00", result="success",
+                      recipe_sha256=digest)
+    await _wait(lambda: _el(user, "recipe-inspector-state").text
+                == "Verified", "the inspector did not re-render on the "
+           "poll", timeout=6.0)
+    assert _el(user, "recipe-inspector-evidence")._props["href"] == \
+        f"/runs/{run}"
 
 
 if __name__ == "__main__":

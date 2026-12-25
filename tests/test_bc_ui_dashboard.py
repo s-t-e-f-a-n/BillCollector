@@ -594,6 +594,15 @@ def test_classify_level_uses_the_content_markers():
     assert classify_level("WARNING: retrying in 5s") == "warning"
     assert classify_level("warning: an error occurred") == "error"
     assert classify_level("daemon boot") == "info"
+    assert classify_level(
+        "2026-12-25 11:38:21,808 billcollector.vault WARNING Client error: 400"
+    ) == "warning"
+    assert classify_level(
+        "2026-12-25 11:38:21,809 billcollector.runner INFO Completed with 0 errors"
+    ) == "info"
+    assert classify_level(
+        "2026-12-25 11:38:21,810 billcollector.runner CRITICAL Fatal crash"
+    ) == "error"
 
 
 async def test_log_section_shows_level_tabs_counts_and_copy(
@@ -2652,6 +2661,46 @@ async def test_quick_detail_test_navigates_to_run_and_rerecord_and_repair(
     assert calls[-1] == (t, False)
     newest = testdb.list_runs(t)[0]["id"]
     await user.should_see(f"Run {newest}", retries=10)
+
+
+async def test_technical_log_shows_source_and_follows_clicked_task_row(
+        user, testdb, tmp_path):
+    """Technical log header names the task and run producing the log, and
+    clicking a task row switches the log pane to that task's latest run."""
+    t_a = testdb.create_task("svc-a", "alice", enabled=True)
+    log_a = tmp_path / "run_a.log"
+    log_a.write_text("2026-12-25 ERROR alpha boom\n", encoding="utf-8")
+    r_a = testdb.create_run(t_a, log_path=str(log_a))
+    testdb.update_run(r_a, result="failure")
+
+    t_b = testdb.create_task("svc-b", "bob", enabled=True)
+    log_b = tmp_path / "run_b.log"
+    log_b.write_text("2026-12-25 WARNING beta heads up\n", encoding="utf-8")
+    r_b = testdb.create_run(t_b, log_path=str(log_b))
+    testdb.update_run(r_b, result="success")
+
+    t_c = testdb.create_task("svc-c", "", enabled=True)
+
+    await _login(user, testdb)
+    await user.open("/")
+
+    (source_lbl,) = user.find(marker="log-source").elements
+    assert source_lbl.text == f"svc-b / bob · Run #{r_b}"
+    await user.should_see("beta heads up")
+
+    user.find(kind=ui.table).trigger("rowclick", {"id": t_a})
+    assert source_lbl.text == f"svc-a / alice · Run #{r_a}"
+    await user.should_see("alpha boom")
+    (counts_lbl,) = user.find(marker="log-counts").elements
+    assert counts_lbl.text == "1 errors · 0 warnings"
+
+    user.find(kind=ui.table).trigger("rowclick", {"id": t_a})
+    assert source_lbl.text == f"svc-a / alice · Run #{r_a}"
+    assert counts_lbl.text == "1 errors · 0 warnings"
+
+    user.find(kind=ui.table).trigger("rowclick", {"id": t_c})
+    assert source_lbl.text == "svc-c / — · no runs yet"
+    assert counts_lbl.text == "0 errors · 0 warnings"
 
 
 if __name__ == "__main__":

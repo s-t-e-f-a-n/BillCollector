@@ -530,6 +530,27 @@ def _default_run(db: Database):
     return None
 
 
+def _task_latest_run(db: Database, task_id: int):
+    """Most recent active run for ``task_id``, else its newest run."""
+    runs = db.list_runs(task_id)
+    if not runs:
+        return None
+    active = next((r for r in runs if r["result"] is None), None)
+    return active if active is not None else runs[0]
+
+
+def _log_source_label(task, run) -> str:
+    """Format the task + run provenance label for the Technical log header."""
+    if task is not None:
+        task_name = f"{task['service']} / {task['user'] or '—'}"
+        if run is not None:
+            return f"{task_name} · Run #{run['id']}"
+        return f"{task_name} · no runs yet"
+    if run is not None:
+        return f"Run #{run['id']}"
+    return "No runs yet"
+
+
 def register_dashboard(db: Database, orchestrator: Orchestrator,
                        scheduler: TaskScheduler) -> None:
     """Register the dashboard (``/``) and the ntfy deep-link route
@@ -703,6 +724,7 @@ def register_dashboard(db: Database, orchestrator: Orchestrator,
             .classes("bg-slate-900 border-l border-slate-800 p-4") \
             .mark("quicktask-drawer")
         quick_state = {"task_id": None, "sig": None}
+        log_state = {"task_id": None}
 
         def close_quick_drawer() -> None:
             quick_state["task_id"] = None
@@ -1036,7 +1058,9 @@ def register_dashboard(db: Database, orchestrator: Orchestrator,
         with ui.row().classes("w-full items-center gap-3"):
             log_toggle_btn = ui.button(icon="chevron_right") \
                 .props("flat dense").mark("log-toggle")
-            ui.label("Logs").classes("text-h6").mark("log-title")
+            ui.label("Technical log").classes("text-h6").mark("log-title")
+            log_source = ui.label("").classes(
+                "text-xs text-slate-300 font-medium").mark("log-source")
             log_counts = ui.label("").classes(
                 "text-xs text-slate-400").mark("log-counts")
             log_tab_all = ui.button("All", color="primary") \
@@ -1103,14 +1127,24 @@ def register_dashboard(db: Database, orchestrator: Orchestrator,
         copy_btn.on("click", on_copy)
 
         def refresh_log() -> None:
-            """Follow the run the pane should show (D2.2/D2.3 live log):
-            the most recent active run, else the most recent finished run
-            (the dashboard has no run selector, so a run started via Run now
-            is picked up on the next poll and streams live from there - the
-            pane loads the log file on follow, then receives live lines)."""
-            run = _default_run(db)
-            if run is not None and pane.selected_run_id != run["id"]:
+            """Follow the last clicked task's latest run when a task row
+            was selected, else the most recent active/finished run overall."""
+            sel_id = log_state["task_id"]
+            if sel_id is not None:
+                task = db.get_task(sel_id)
+                run = _task_latest_run(db, sel_id)
+            else:
+                run = _default_run(db)
+                task = db.get_task(run["task_id"]) if run is not None else None
+            target_id = run["id"] if run is not None else None
+            if pane.selected_run_id != target_id:
                 pane.follow(run)
+            log_source.set_text(_log_source_label(task, run))
+            log_counts.set_text(
+                f"{pane.error_count} errors · "
+                f"{pane.warning_count} warnings")
+            log_tab_err.set_text(f"Errors ({pane.error_count})")
+            log_tab_warn.set_text(f"Warnings ({pane.warning_count})")
 
         refresh_log()
 
@@ -1142,11 +1176,6 @@ def register_dashboard(db: Database, orchestrator: Orchestrator,
             if quick_state["task_id"] is not None and quick_drawer.value:
                 render_quick_drawer()
             refresh_log()
-            log_counts.set_text(
-                f"{pane.error_count} errors · "
-                f"{pane.warning_count} warnings")
-            log_tab_err.set_text(f"Errors ({pane.error_count})")
-            log_tab_warn.set_text(f"Warnings ({pane.warning_count})")
             system_pill.refresh_local()
 
         service_select.on_value_change(lambda _e: refresh())
@@ -1163,6 +1192,7 @@ def register_dashboard(db: Database, orchestrator: Orchestrator,
             if quick_drawer.value and quick_state["task_id"] == task_id:
                 close_quick_drawer()
                 return
+            log_state["task_id"] = task_id
             quick_state["task_id"] = task_id
             quick_state["sig"] = None
             render_quick_drawer(force=True)
@@ -1170,6 +1200,7 @@ def register_dashboard(db: Database, orchestrator: Orchestrator,
             for r in table.rows:
                 r["selected"] = (r["id"] == task_id)
             table.update()
+            refresh_log()
 
         # The js_handler emits the CustomEvent's bare ``detail`` payload
         # (the rowaction contract; the User simulation's

@@ -152,10 +152,13 @@ async def test_detail_page_shows_header_history_steps_and_downloads(
     # label prop, readable server-side as ``text``) carries the result
     # and the duration. ``get_computed_prop`` is a client-side JS
     # round-trip the User simulation cannot answer.
-    (exp,) = user.find(kind=ui.expansion).elements
+    (exp,) = [e for e in user.find(kind=ui.expansion).elements
+              if f"Run {seed['run']}" in e.text]
     header = exp.text
     assert f"Run {seed['run']}" in header
     assert "success · 4m 5s" in header
+    (tech_log,) = user.find(marker="detail-technical-log").elements
+    assert tech_log.value is False
 
     # Step rows: the screenshot URLs map into the real runfiles tree
     # (the tables are marked; ``find(kind=...).elements`` is an
@@ -190,7 +193,8 @@ async def test_run_history_header_appends_the_collection_outcome(
     await _login(user, testdb)
     await user.open(f"/tasks/{seed['task']}")
 
-    (exp,) = user.find(kind=ui.expansion).elements
+    (exp,) = [e for e in user.find(kind=ui.expansion).elements
+              if f"Run {seed['run']}" in e.text]
     assert "success · 4m 5s · new_documents" in exp.text
 
 

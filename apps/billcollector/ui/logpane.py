@@ -16,6 +16,7 @@ line. The default single-view behavior is unchanged, so the task
 detail page is unaffected.
 """
 
+import re
 from pathlib import Path
 
 from nicegui import ui
@@ -25,16 +26,30 @@ from ..orchestrator import Orchestrator
 # The log pane keeps at most this many lines (spec: ~2000).
 LOG_MAX_LINES = 2000
 
-# Level markers (content-based, case-insensitive; error wins over
-# warning). The runner logs with ``%(asctime)s %(name)s %(levelname)s
-# %(message)s``, so logger lines carry their level token, and plain
-# stdout lines fall back to keyword matching.
+# Structured Python logger prefix: ``%(asctime)s %(name)s %(levelname)s ...``
+# When present, the explicit level token is authoritative so a WARNING
+# message containing "Client error: 400" is not misclassified as an error.
+_STRUCTURED_LEVEL_RE = re.compile(
+    r"^\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}(?:[.,]\d+)?\s+\S+\s+"
+    r"(CRITICAL|ERROR|WARNING|WARN|INFO|DEBUG)\b"
+)
+
+# Fallback content markers for unstructured stdout lines (case-insensitive;
+# error wins over warning).
 ERROR_MARKERS = ("error", "traceback", "exception")
 WARNING_MARKERS = ("warning",)
 
 
 def classify_level(line: str) -> str:
     """The level of one log line: ``error`` / ``warning`` / ``info``."""
+    match = _STRUCTURED_LEVEL_RE.match(line)
+    if match:
+        level = match.group(1)
+        if level in ("CRITICAL", "ERROR"):
+            return "error"
+        if level in ("WARNING", "WARN"):
+            return "warning"
+        return "info"
     low = line.lower()
     if any(marker in low for marker in ERROR_MARKERS):
         return "error"

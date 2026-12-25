@@ -561,9 +561,15 @@ def register_task_detail(db: Database, orchestrator: Orchestrator,
         render_downloads()
 
         # ---- Live log (the shared D2.3 pane) -----------------------------
-        ui.label("Log").classes("text-h6")
-        pane = LogPane(orchestrator)
         log_choice = {"label": None}
+
+        with ui.expansion(
+            "Technical log", icon="terminal", value=False
+        ).classes(
+            "w-full border border-slate-800 rounded-lg bg-slate-900/60"
+        ).mark("detail-technical-log"):
+            pane = LogPane(orchestrator)
+            select = ui.select(options={}, value=None, label="Run")
 
         def on_log_select(e) -> None:
             log_choice["label"] = e.value
@@ -596,7 +602,6 @@ def register_task_detail(db: Database, orchestrator: Orchestrator,
             if follow_id is not None and pane.selected_run_id != follow_id:
                 pane.follow(db.get_run(follow_id))
 
-        select = ui.select(options={}, value=None, label="Run")
         select.on_value_change(on_log_select)
         refresh_log()
 

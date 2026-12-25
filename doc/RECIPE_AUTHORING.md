@@ -52,6 +52,35 @@ recipe, without a rebuild:
   inside the overlay is ignored - validation always uses the built-in
   `recipe-pw-schema.yaml`.
 
+## Publishing a verified recipe
+
+The recipe editor's **Contribute / Push** action publishes a verified
+recipe to the recipes repo as a pull request. The button stays disabled
+until all five quality gates pass: schema validation, semantic checks,
+sanitization (no secrets or contact data), a clean automatic run whose
+content matches the saved file, and a diff against the current catalog
+entry.
+
+- **Mode A - one-click PR** (shown when a `GITHUB_TOKEN` is available
+  and the target repo is resolvable): one click clones the repo, writes
+  the recipe file plus the `index.json` update, runs the repo's own
+  catalog validation, commits `recipe(<service>): add|update recipe`
+  with `BillCollector-Version` / `Recipe-Schema` / `Verified-At`
+  trailers, pushes the branch `recipe/<service>-<YYYYMMDD>`, and opens
+  the PR against the catalog's base branch (an open PR for that branch
+  is reused, so a retry is safe).
+- **Mode B - copy-paste** (always available): the redacted PR summary
+  and the sanitized recipe YAML, ready to paste into a manual PR.
+
+One-time setup for Mode A: create a fine-grained GitHub personal access
+token with *Contents: Write* and *Pull requests: Write* on the recipes
+repo, add `GITHUB_TOKEN=...` to the root `.env`, and recreate the
+container (`docker compose up -d billcollector`). Without a token the
+push button stays hidden and Mode B remains available. The optional
+**Contribute repo** setting (`recipe_contribute_repo`) points Mode A at
+a different HTTPS GitHub repo URL; empty derives the target from the
+catalog URL.
+
 ## Chain locators and actions
 
 Each step starts from the Page. Methods run in order. A returned locator or

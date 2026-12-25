@@ -213,7 +213,7 @@ Both paths share the same host setup: the data folders the container writes to a
 
    and set `BW_API_URL` to the HTTP URL of your local `bw serve` API (e.g., `http://<local-ip>:8087`; it must resolve only to loopback/private addresses, HTTPS is refused). See [Vaultwarden and Bitwarden](#vaultwarden-and-bitwarden).
 
-3. Optionally, create a root `.env` with the compose variables - all of them have defaults, the file is optional: `TZ` (daemon calendar dates and cron schedules, default `UTC`), `BC_UI_PORT` (published UI port, default `8766`), `NTFY_HOST` (push server for the ntfy notifications, default `https://ntfy.sh`), `NTFY_BASE_URL` (LAN-absolute deep links, with the bundled ntfy), `NTFY_TOKEN` (optional access token for an authenticated push server), `APP_UID`/`APP_GID` (container user).
+3. Optionally, create a root `.env` with the compose variables - all of them have defaults, the file is optional: `TZ` (daemon calendar dates and cron schedules, default `UTC`), `BC_UI_PORT` (published UI port, default `8766`), `NTFY_HOST` (push server for the ntfy notifications, default `https://ntfy.sh`), `NTFY_BASE_URL` (LAN-absolute deep links, with the bundled ntfy), `NTFY_TOKEN` (optional access token for an authenticated push server), `GITHUB_TOKEN` (optional fine-grained PAT that unlocks the recipe editor's Contribute / Push one-click PR flow), `APP_UID`/`APP_GID` (container user).
 
    Set `TZ=Europe/Zurich`, for example, to use local dates and schedules.
    Compose reads `TZ` from the shell first, then the root `.env`; an unset
@@ -264,9 +264,10 @@ The manual steps are what it runs, for when you want each step visible:
        environment:
          TZ: ${TZ:-UTC}
          BC_UI_HOST: "0.0.0.0"
-         NTFY_HOST: ${NTFY_HOST:-https://ntfy.sh}
-         NTFY_TOKEN: ${NTFY_TOKEN:-}
-         BC_RECIPE_EXTRA_DIR: /apps/recipes
+          NTFY_HOST: ${NTFY_HOST:-https://ntfy.sh}
+          NTFY_TOKEN: ${NTFY_TOKEN:-}
+          GITHUB_TOKEN: ${GITHUB_TOKEN:-}
+          BC_RECIPE_EXTRA_DIR: /apps/recipes
         ports:
           - "${BC_UI_PORT:-8766}:8000"
         volumes:
@@ -336,13 +337,14 @@ On the first start (while the task list is still empty), the `[Playwright]` sect
 
 ### Environment Variables
 
-`apps/.env` (mounted read-only at `/apps/.env`) is the app configuration; the compose service additionally sets `BC_UI_HOST`, `NTFY_HOST` and `NTFY_TOKEN` itself (these win over the file):
+`apps/.env` (mounted read-only at `/apps/.env`) is the app configuration; the compose service additionally sets `BC_UI_HOST`, `NTFY_HOST`, `NTFY_TOKEN` and `GITHUB_TOKEN` itself (these win over the file):
 
 - `BW_API_URL=<http-URL of your local bw serve API, e.g., http://<local-ip>:8087>`; it must resolve only to loopback/private addresses, HTTPS is refused
 - `BW_API_HOST=127.0.0.1:8087` (optional): Host header for a `bw serve` in another container
 - `BC_UI_HOST`: daemon UI bind host (default `127.0.0.1`; set `0.0.0.0` inside the container)
 - `BC_UI_PASSWORD` (optional): seeds the UI password hash on the first start (a hash set via the UI is never overwritten)
 - `NTFY_HOST`: push server for the ntfy notifications (default `https://ntfy.sh`)
+- `GITHUB_TOKEN` (optional, compose only): a fine-grained GitHub PAT (contents: write + pull requests: write on the recipes repo) that unlocks the recipe editor's one-click Contribute / Push PR flow; unset or empty keeps the button hidden (the copy-paste PR summary stays available)
 - `BC_CHROMIUM_ARGS=--disable-software-rasterizer`: dev-host launch workaround only; leave unset for stock behavior
 - `BC_BROWSER_CHANNEL=chrome`: launch the installed browser binary (e.g. `google-chrome-stable`) instead of the bundled Chromium build; leave unset for stock behavior. The Docker image ships Google Chrome, so the `chrome` channel is available out of the box; on a bare host the channel binary must be installed first. Useful for bot-challenged portals (e.g. freenet's Cloudflare) that flag the bundled Chromium build
 - `VAULT_HOST` is no longer used, see [doc/vault_transport.md](doc/vault_transport.md)

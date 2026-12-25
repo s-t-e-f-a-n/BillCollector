@@ -11,6 +11,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- Recipe **Contribute / Push** now opens a PR against the recipes repo
+  (quality-gated, verified-run trailers): with a `GITHUB_TOKEN` set, one
+  click clones the repo, writes the recipe file plus the `index.json`
+  update, runs the repo's own catalog validation, and commits
+  `BillCollector-Version` / `Recipe-Schema` / `Verified-At` trailers
+  before pushing `recipe/<service>-<YYYYMMDD>` and opening (or reusing)
+  the PR. The copy-paste PR summary stays available without a token.
 - v1 UI (Phases 1-2): a consolidated dark-theme UI restyled onto a WCAG-AA
   token set with a single canonical action-icon set. The dashboard
   consolidates task rows with a Quick-Detail drawer, an `Included / Omitted

@@ -228,6 +228,46 @@ def test_apply_contribution_new_entry_is_alphabetical_with_key_order():
     assert entry["updated"] == datetime.now().strftime("%Y-%m-%d")
 
 
+# -- derive_contribution_meta (pure) ------------------------------------------
+
+def test_derive_contribution_meta_from_first_block_and_top_level():
+    recipe = (
+        "$schema: 'recipe-pw-schema.yaml'\n"
+        "description: 'Top-level description.'\n"
+        "services:\n"
+        "- serviceName: 'coned'\n"
+        "  description: 'Block description.'\n"
+        "  steps: []\n"
+    )
+    name, description = gitcommit.derive_contribution_meta(
+        recipe.encode("utf-8"), "coned")
+    assert name == "coned"
+    # The top-level description wins over the block's.
+    assert description == "Top-level description."
+
+
+def test_derive_contribution_meta_falls_back_to_block_description():
+    recipe = (
+        "$schema: 'recipe-pw-schema.yaml'\n"
+        "services:\n"
+        "- serviceName: 'coned'\n"
+        "  description: '  Block description. '\n"
+        "  steps: []\n"
+    )
+    name, description = gitcommit.derive_contribution_meta(
+        recipe.encode("utf-8"), "coned")
+    assert name == "coned"
+    assert description == "Block description."  # stripped
+
+
+def test_derive_contribution_meta_falls_back_to_service_for_bad_yaml():
+    # Invalid YAML: no raise, the service name and an empty description.
+    name, description = gitcommit.derive_contribution_meta(
+        b"not: [valid yaml", "svc-x")
+    assert name == "svc-x"
+    assert description == ""
+
+
 # -- end-to-end against a local bare remote -----------------------------------
 
 def _seed_bare(tmp_path, entries):
@@ -473,8 +513,8 @@ def test_contribute_pr_push_failure_is_redacted(monkeypatch, tmp_path):
 
 
 def test_contribute_pr_api_failure_reports_the_branch_url(monkeypatch, tmp_path):
-    e2e = _e2e(monkeypatch, tmp_path, _seed_entries(),
-               post_resp=_Resp(500, text="boom"))
+    _e2e(monkeypatch, tmp_path, _seed_entries(),
+         post_resp=_Resp(500, text="boom"))
     recipe = _recipe_path(tmp_path, "coned")
     ok, out = gitcommit.contribute_recipe_pr("coned", recipe, None,
                                              repo_url=CONTRIB_URL)

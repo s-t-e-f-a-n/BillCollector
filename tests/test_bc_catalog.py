@@ -349,6 +349,32 @@ def test_fetch_index_corrupt_cache_is_ignored(db, dirs, monkeypatch):
     assert stale is False
 
 
+# ---- cached_index ------------------------------------------------------
+
+def test_cached_index_returns_the_cached_payload(db, dirs):
+    url = "https://h/index.json"
+    payload = {"recipes": [{"service": "svc-a"}]}
+    catalog._write_cache(url, payload, "2026-12-25T00:00:00Z")
+    assert catalog.cached_index(url) == payload
+
+
+def test_cached_index_is_url_scoped(db, dirs):
+    catalog._write_cache("https://h/a.json", {"recipes": []}, "now")
+    assert catalog.cached_index("https://h/b.json") is None
+
+
+def test_cached_index_rejects_a_non_object_payload(db, dirs):
+    url = "https://h/index.json"
+    catalog._write_cache(url, [1, 2, 3], "now")
+    assert catalog.cached_index(url) is None
+
+
+def test_cached_index_no_cache_or_empty_url_is_none(db, dirs):
+    assert catalog.cached_index("https://h/none.json") is None
+    assert catalog.cached_index(None) is None
+    assert catalog.cached_index("") is None
+
+
 # ---- raw_url -----------------------------------------------------------
 
 def test_raw_url_strips_index_json_and_uses_convention():

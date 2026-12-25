@@ -1699,11 +1699,134 @@ async def test_contribute_push_reverifies_gates_before_pushing(
     await user.should_see(marker="recipe-contribute-push")
 
     # The dialog is open; the file then stops validating (a gate is
-    # stale at click time).
+    # stale at click time). The push click only reveals the confirm row;
+    # the worker re-checks the gates when Confirm push is clicked.
     seed["path"].write_text("not: [valid yaml", encoding="utf-8")
     user.find(marker="recipe-contribute-push").click()
+    await user.should_see(marker="recipe-contribute-confirm")
+    user.find(marker="recipe-contribute-confirm").click()
     await user.should_see(content="quality gates no longer pass", retries=10)
     assert pushed == []
+
+
+async def test_contribute_summary_enriched_with_filename_sha_and_index_entry(
+        user, testdb, tmp_path, monkeypatch):
+    """The Contribute dialog PR summary names the recipe file and its
+    sha256, and renders the ready-to-paste index.json entry for a new
+    recipe (no catalog entry, empty cache)."""
+    service = "svc-sumnew"
+    seed = _seed_recipe(tmp_path, monkeypatch, testdb, service)
+    _verified_run(testdb, seed)
+    monkeypatch.setenv("GITHUB_TOKEN", "test-token")
+    local_sha = hashlib.sha256(seed["path"].read_bytes()).hexdigest()
+
+    await _login(user, testdb)
+    await user.open(f"/recipes/{service}")
+    await user.should_see(marker="recipe-contribute-btn", retries=10)
+    user.find(marker="recipe-contribute-btn").click()
+    await user.should_see(marker="recipe-contribute-summary")
+
+    (summary,) = user.find(marker="recipe-contribute-summary").elements
+    assert f"recipe({service}): add recipe" in summary.value
+    assert f"- Recipe file: {config.RECIPE_PREFIX}{service}.yaml" in summary.value
+    assert f"- Recipe sha256: {local_sha}" in summary.value
+
+    (code,) = user.find(marker="recipe-contribute-index-entry").elements
+    assert f'"service": "{service}"' in code.content
+    assert '"origin": "community"' in code.content
+    assert local_sha in code.content
+
+
+async def test_contribute_summary_update_title_when_catalog_entry_exists(
+        user, testdb, tmp_path, monkeypatch):
+    """When the catalog already carries an entry for the service (a
+    non-empty sha256 pin), the PR summary titles the contribution as an
+    update, not an add."""
+    service = "svc-sumupd"
+    seed = _seed_recipe(tmp_path, monkeypatch, testdb, service)
+    _verified_run(testdb, seed)
+    monkeypatch.setenv("GITHUB_TOKEN", "test-token")
+    entry = _cat_entry(service, text=_edited(service))
+    _stub_index(monkeypatch, entries=[entry])
+
+    await _login(user, testdb)
+    await user.open(f"/recipes/{service}")
+    await user.should_see(marker="recipe-contribute-btn", retries=10)
+    user.find(marker="recipe-contribute-btn").click()
+    await user.should_see(marker="recipe-contribute-summary")
+
+    (summary,) = user.find(marker="recipe-contribute-summary").elements
+    assert f"recipe({service}): update recipe" in summary.value
+
+
+async def test_contribute_push_reveals_confirm_before_pushing(
+        user, testdb, tmp_path, monkeypatch):
+    """The Push button only reveals the confirmation row; the push
+    worker runs only when Confirm push is clicked."""
+    from billcollector import gitcommit
+
+    service = "svc-confirm"
+    seed = _seed_recipe(tmp_path, monkeypatch, testdb, service)
+    _verified_run(testdb, seed)
+    monkeypatch.setenv("GITHUB_TOKEN", "test-token")
+
+    pushed = []
+
+    def fake_contribute(*args, **kwargs):
+        pushed.append(1)
+        return True, "https://github.com/s-t-e-f-a-n/billcollector-recipes/pull/2"
+
+    monkeypatch.setattr(gitcommit, "contribute_recipe_pr", fake_contribute)
+
+    await _login(user, testdb)
+    await user.open(f"/recipes/{service}")
+    await user.should_see(marker="recipe-contribute-btn", retries=10)
+    user.find(marker="recipe-contribute-btn").click()
+    await user.should_see(marker="recipe-contribute-push")
+
+    # The confirm row is hidden until the Push click; the push does not
+    # run on the Push click.
+    await user.should_not_see(marker="recipe-contribute-confirm")
+    user.find(marker="recipe-contribute-push").click()
+    await user.should_see(marker="recipe-contribute-confirm")
+    assert pushed == []
+
+    # Confirm push runs the worker; the success hint explains the
+    # next steps and tracks the PR.
+    user.find(marker="recipe-contribute-confirm").click()
+    await user.should_see(content="PR opened:", retries=10)
+    await user.should_see(content="What happens next:")
+    assert len(pushed) == 1
+
+
+async def test_contribute_push_failure_shows_write_access_hint(
+        user, testdb, tmp_path, monkeypatch):
+    """A failed push whose redacted tail signals a missing write
+    permission shows the write-access hint (referencing the docs and
+    the copy-paste Mode B)."""
+    from billcollector import gitcommit
+
+    service = "svc-denied"
+    seed = _seed_recipe(tmp_path, monkeypatch, testdb, service)
+    _verified_run(testdb, seed)
+    monkeypatch.setenv("GITHUB_TOKEN", "test-token")
+
+    def fake_contribute(*args, **kwargs):
+        return False, ("remote rejected: 403 - access denied (the token "
+                       "lacks write access)")
+
+    monkeypatch.setattr(gitcommit, "contribute_recipe_pr", fake_contribute)
+
+    await _login(user, testdb)
+    await user.open(f"/recipes/{service}")
+    await user.should_see(marker="recipe-contribute-btn", retries=10)
+    user.find(marker="recipe-contribute-btn").click()
+    user.find(marker="recipe-contribute-push").click()
+    await user.should_see(marker="recipe-contribute-confirm")
+    user.find(marker="recipe-contribute-confirm").click()
+    await user.should_see(content="Push failed:", retries=10)
+    await user.should_see(content="lacks write access")
+    await user.should_see(content="doc/RECIPE_AUTHORING.md")
 
 
 async def test_mark_login_graceful_immediately_refreshes_quality_checker(

@@ -2,7 +2,8 @@
 """Version chip resolution and note rendering (v0.7 cycle).
 
 The chip must reflect the git state the build was made from (locked rules
-R1-R8 in ``.kilo/plans/1796416554661-version-chip-git-tag.md``): the
+R1-R8 in
+``.kilo/plans/completed/1796416554661-version-chip-git-tag.md``): the
 ``BILLCOLLECTOR_VERSION`` env var wins, then a best-effort ``git describe``
 of the working tree, then ``dev`` - and the note renders exactly one of the
 five locked tooltip shapes.
@@ -56,6 +57,7 @@ class TestVersionNote:
         ("version", "note"),
         [
             ("v0.7", "Release v0.7"),
+            ("v1.2.3", "Release v1.2.3"),
             ("v0.7-13-g3bed43b", "13 commits ahead of v0.7"),
             ("g3bed43b", "Commit 3bed43b - no release tag in history"),
             ("3bed43b", "Commit 3bed43b - no release tag in history"),
@@ -69,14 +71,17 @@ class TestVersionNote:
 
 
 class TestReleaseShape:
-    @pytest.mark.parametrize("version", ["v0.7", "v1.2", "v10.20"])
+    @pytest.mark.parametrize(
+        "version", ["v0.7", "v1.2", "v10.20", "v1.2.3", "v10.20.30"]
+    )
     def test_release(self, version):
         assert RELEASE_RE.match(version)
 
     @pytest.mark.parametrize(
         "version",
         [
-            "v1.2.3",
+            "v1.2.3.4",
+            "v1.2.3-rc1",
             "v0.7-13-g3bed43b",
             "g3bed43b",
             "3bed43b",

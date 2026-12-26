@@ -525,3 +525,28 @@ def test_download_all_before_the_bind_does_not_resolve_the_dangling_bind():
     assert not ok
     assert 'dangling bind' in error
     assert 'step 3' in error
+
+
+def test_get_by_id_and_locator_method_forms_validate():
+    for methods in (
+        [{'method': 'get_by_id', 'arguments': [{'id': 'invoice-download'}]},
+         {'method': 'click'}],
+        [{'method': 'locator', 'arguments': [{'selector': "a[href='/bills/1.pdf']"}]},
+         {'method': 'click'}],
+    ):
+        ok, error, data = validate_recipe(yaml.safe_dump(document(methods)))
+        assert ok, f'{methods}: {error}'
+        assert data is not None
+
+
+def test_chain_step_get_by_role_filter_first_validates():
+    methods = [
+        {'method': 'get_by_role',
+         'arguments': [{'role': 'link'}, {'name': 'PDF'}, {'exact': True}]},
+        {'method': 'filter', 'arguments': [{'has_text': 'Rechnung Juli'}]},
+        {'method': 'first'},
+        {'method': 'click'},
+    ]
+    ok, error, data = validate_recipe(yaml.safe_dump(document(methods)))
+    assert ok, error
+    assert data is not None

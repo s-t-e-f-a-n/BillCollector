@@ -452,3 +452,34 @@ def test_run_doctor_missing_recipe(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(config, "RECIPE_DIR", tmp_path)
     rc = doctor.run_doctor("ghost", pause=str(_pause_file(tmp_path)))
     assert rc == 3
+
+
+def test_build_prompt_vocabulary_includes_get_by_id_and_filter():
+    pause = {"step": {}, "elements": [], "page_text": "", "error": {}}
+    system, _user = doctor.build_prompt("buhl", pause, BUHL_TEXT)
+    assert "get_by_id" in system
+    assert "filter" in system
+
+
+def test_build_prompt_renders_methods_chain_locator():
+    chain_loc = {"methods": [
+        {"method": "get_by_role",
+         "arguments": [{"role": "link"}, {"name": "PDF"}, {"exact": True}]},
+        {"method": "filter", "arguments": [{"has_text": "Rechnung Juli"}]},
+        {"method": "first"},
+    ]}
+    summary = doctor._format_locator_summary(chain_loc)
+    assert summary == (
+        "get_by_role(role='link', name='PDF', exact=True) "
+        "|> filter(has_text='Rechnung Juli') |> first"
+    )
+    pause_with_chain = {
+        "step": {}, "page_text": "", "error": {},
+        "elements": [{
+            "n": 1, "role": "link", "name": "PDF",
+            "rect": {"x": 10, "y": 20, "w": 50, "h": 18},
+            "locator": chain_loc,
+        }],
+    }
+    _system, user = doctor.build_prompt("buhl", pause_with_chain, BUHL_TEXT)
+    assert summary in user

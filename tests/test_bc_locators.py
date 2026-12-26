@@ -208,5 +208,131 @@ class ProbeTests(unittest.TestCase):
                          "arguments": {"role": "link"}})
 
 
+class _ChainLocator:
+    def __init__(self, calls, matches=1, visible=True):
+        self.calls = calls
+        self._matches = matches
+        self._visible = visible
+
+    def filter(self, **kwargs):
+        self.calls.append(("filter", kwargs))
+        return self
+
+    @property
+    def first(self):
+        self.calls.append(("first", None))
+        return self
+
+    @property
+    def last(self):
+        self.calls.append(("last", None))
+        return self
+
+    def nth(self, index):
+        self.calls.append(("nth", index))
+        return self
+
+    def count(self):
+        return self._matches
+
+    def is_visible(self, timeout=None):
+        return self._visible
+
+
+class _ChainPage:
+    def __init__(self, matches=1, visible=True, with_get_by_id=True):
+        self.calls = []
+        self._matches = matches
+        self._visible = visible
+        if with_get_by_id:
+            self.get_by_id = self._get_by_id
+
+    def _get_by_id(self, **kwargs):
+        self.calls.append(("get_by_id", kwargs))
+        return _ChainLocator(self.calls, self._matches, self._visible)
+
+    def get_by_role(self, **kwargs):
+        self.calls.append(("get_by_role", kwargs))
+        return _ChainLocator(self.calls, self._matches, self._visible)
+
+    def locator(self, selector):
+        self.calls.append(("locator", selector))
+        return _ChainLocator(self.calls, self._matches, self._visible)
+
+
+class ChainCandidateTests(unittest.TestCase):
+    def test_chain_role_filter_first_resolves_and_probes(self):
+        page = _ChainPage(matches=1, visible=True)
+        cand = {"methods": [
+            {"method": "get_by_role",
+             "arguments": [{"role": "link"}, {"name": "PDF"}, {"exact": True}]},
+            {"method": "filter", "arguments": [{"has_text": "Rechnung Juli"}]},
+            {"method": "first"},
+        ]}
+        result = probe(page, cand)
+        self.assertEqual(result, {"matches": 1, "visible": True})
+        self.assertEqual(page.calls, [
+            ("get_by_role", {"role": "link", "name": "PDF", "exact": True}),
+            ("filter", {"has_text": "Rechnung Juli"}),
+            ("first", None),
+            ("first", None),
+        ])
+
+    def test_property_entries_and_nth_int_arg(self):
+        page = _ChainPage(matches=2, visible=True)
+        cand = {"methods": [
+            {"method": "get_by_role", "arguments": [{"role": "link"}]},
+            {"method": "nth", "arguments": [1]},
+            {"method": "last"},
+        ]}
+        loc = locator_from_candidate(page, cand)
+        self.assertEqual(loc.count(), 2)
+        self.assertEqual(page.calls, [
+            ("get_by_role", {"role": "link"}),
+            ("nth", 1),
+            ("last", None),
+        ])
+
+    def test_get_by_id_direct_and_css_fallback(self):
+        page = _ChainPage(with_get_by_id=True)
+        locator_from_candidate(page, {"methods": [
+            {"method": "get_by_id", "arguments": [{"id": "dl-btn"}]},
+        ]})
+        self.assertEqual(page.calls, [("get_by_id", {"id": "dl-btn"})])
+
+        fallback_page = _ChainPage(with_get_by_id=False)
+        locator_from_candidate(fallback_page, {"methods": [
+            {"method": "get_by_id", "arguments": [{"id": "a'b\\c"}]},
+        ]})
+        self.assertEqual(fallback_page.calls, [
+            ("locator", "[id='a\\'b\\\\c']"),
+        ])
+
+    def test_unknown_method_raises_value_error(self):
+        page = _ChainPage()
+        with self.assertRaises(ValueError):
+            locator_from_candidate(page, {"methods": [
+                {"method": "get_by_role", "arguments": [{"role": "link"}]},
+                {"method": "not_a_method"},
+            ]})
+
+    def test_both_locator_type_and_methods_raises_value_error(self):
+        page = _ChainPage()
+        with self.assertRaises(ValueError):
+            locator_from_candidate(page, {
+                "locatorType": "get_by_role",
+                "arguments": {"role": "link"},
+                "methods": [{"method": "get_by_role", "arguments": [{"role": "link"}]}],
+            })
+
+    def test_failing_chain_yields_null_probe_results(self):
+        page = _ChainPage()
+        result = probe(page, {"methods": [
+            {"method": "get_by_role", "arguments": [{"role": "link"}]},
+            {"method": "not_a_method"},
+        ]})
+        self.assertEqual(result, {"matches": None, "visible": None})
+
+
 if __name__ == "__main__":
     unittest.main()

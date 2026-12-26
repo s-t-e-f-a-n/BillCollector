@@ -346,6 +346,8 @@ class StubControlClient:
         if action == "capture_start":
             self.status_payload["capture"] = True
             return {"capture": True}
+        if action == "locator_test":
+            return {"matches": 1, "visible": True}
         return {}
 
 
@@ -1341,6 +1343,134 @@ async def test_running_pause_and_stop_buttons_call_orchestrator(
     user.find(marker="session-running-stop").click()
     await asyncio.sleep(0.05)
     assert stopped == [task]
+
+
+async def test_manual_view_shows_review_button_only_when_trainable(
+        user, testdb, tmp_path, monkeypatch):
+    client = _stub_control(
+        monkeypatch, ELEMENTS, SHOT_B64,
+        status_payload={"downloads": 0, "capture": True,
+                        "trainable": False, "credentials": False},
+    )
+    _task, run, _sock = _seed_manual_waiting(testdb, tmp_path, novnc_port=6082)
+    await _login(user, testdb)
+    await user.open(f"/runs/{run}")
+
+    await _wait(
+        lambda: any(a == "status" for a, _ in client.calls),
+        "initial status poll did not run",
+    )
+    await user.should_not_see(marker="session-review-proposal")
+
+    client.status_payload["trainable"] = True
+    await user.should_see(marker="session-review-proposal", retries=60)
+    user.find(marker="session-review-proposal").click()
+    await _wait(
+        lambda: any(a == "review_proposal" for a, _ in client.calls),
+        "clicking Review proposal did not send review_proposal",
+    )
+
+
+async def test_proposal_review_view_renders_tests_and_writes_evidence_sidecar(
+        user, testdb, tmp_path, monkeypatch):
+    monkeypatch.setattr(config, "RUN_DIR", tmp_path / "runs")
+    client = _stub_control(monkeypatch, ELEMENTS, SHOT_B64)
+    cands = [
+        {
+            "step": 4,
+            "rung": "structural_id",
+            "source": "trainer",
+            "methods": [{"method": "get_by_id", "arguments": [{"id": "dl-1"}]}],
+            "el": {"tag": "a", "role": "link", "name": "PDF",
+                   "label": None, "text": "Rechnung Juli"},
+        },
+        {
+            "step": 4,
+            "rung": "disambiguation",
+            "source": "trainer",
+            "methods": [
+                {"method": "get_by_role",
+                 "arguments": [{"role": "link"}, {"name": "PDF"}, {"exact": True}]},
+                {"method": "filter", "arguments": [{"has_text": "Rechnung Juli"}]},
+                {"method": "first"},
+            ],
+            "el": {"tag": "a", "role": "link", "name": "PDF",
+                   "label": None, "text": "Rechnung Juli"},
+        },
+    ]
+    ctx_payload = {
+        "candidates": cands,
+        "elements": [{"n": 1, "role": "link", "name": "PDF"}],
+    }
+    _task, run, _sock = _seed_waiting(
+        testdb, tmp_path, novnc_port=6082, pause_reason="proposal_review",
+    )
+    testdb.update_run(run, pause_context=json.dumps(ctx_payload))
+
+    await _login(user, testdb)
+    await user.open(f"/runs/{run}")
+
+    await user.should_see(marker="session-proposal-review")
+    (rung0,) = user.find(marker="session-review-rung-4-0").elements
+    assert rung0.text == "structural_id"
+    (chain1,) = user.find(marker="session-review-chain-4-1").elements
+    assert "filter(" in chain1.text and "|>" in chain1.text
+    await user.should_see("Step 4 · tag=a, role=link, name=PDF, text=Rechnung Juli")
+
+    user.find(marker="session-review-test-4-1").click()
+    await _wait(
+        lambda: any(a == "locator_test" for a, _ in client.calls),
+        "Test button did not send locator_test",
+    )
+    loc_calls = [args for a, args in client.calls if a == "locator_test"]
+    assert loc_calls[0] == {"locator": {"methods": cands[1]["methods"]}}
+
+    evidence_path = config.RUN_DIR / str(run) / session.REVIEW_EVIDENCE_FILENAME
+    await _wait(
+        lambda: evidence_path.exists(),
+        "review_evidence.json was not written after Test",
+    )
+    entries = json.loads(evidence_path.read_text(encoding="utf-8"))
+    assert entries[-1]["type"] == "test"
+    assert entries[-1]["rung"] == "disambiguation"
+    assert entries[-1]["matches"] == 1
+
+    # Best-effort sidecar: a failing write must not break Finish or the hold.
+    monkeypatch.setattr(
+        session, "append_review_evidence",
+        lambda *_a, **_kw: None,
+    )
+    user.find(marker="session-review-finish").click()
+    await _wait(
+        lambda: any(a == "resume" for a, _ in client.calls),
+        "Finish run did not send resume",
+    )
+
+
+async def test_waiting_reason_flip_manual_to_proposal_review_rerenders(
+        user, testdb, tmp_path, monkeypatch):
+    _stub_control(monkeypatch, ELEMENTS, SHOT_B64)
+    _task, run, _sock = _seed_manual_waiting(testdb, tmp_path, novnc_port=6082)
+    await _login(user, testdb)
+    await user.open(f"/runs/{run}")
+
+    await user.should_see(marker="session-finish")
+    testdb.update_run(
+        run,
+        pause_reason="proposal_review",
+        pause_context=json.dumps({"candidates": [], "elements": []}),
+    )
+    await user.should_see(marker="session-proposal-review", retries=60)
+
+
+def test_append_review_evidence_swallows_write_error(tmp_path, monkeypatch, caplog):
+    bad_root = tmp_path / "not_a_dir"
+    bad_root.write_text("file", encoding="utf-8")
+    monkeypatch.setattr(config, "RUN_DIR", bad_root)
+    with caplog.at_level("WARNING"):
+        session.append_review_evidence(99, {"type": "test", "step": 1})
+    assert any("review_evidence" in rec.message or "evidence" in rec.message.lower()
+               for rec in caplog.records)
 
 
 if __name__ == "__main__":

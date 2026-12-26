@@ -20,7 +20,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "apps"))
 
 from billcollector.recipes import GOTO_CONTRACT_ERROR  # noqa: E402
 from billcollector.recipes import validate_recipe  # noqa: E402
-from billcollector.trainer import train_recipe  # noqa: E402
+from billcollector.trainer import (  # noqa: E402
+    _map_events,
+    train_recipe,
+    train_recipe_candidates,
+)
 
 START = "https://portal.example/login"
 PAGE = "https://portal.example/konto"
@@ -28,14 +32,20 @@ LIST = "https://portal.example/rechnungen"
 LOGIN_PROMPT = "testmanual: log in manually (pass any challenge), then resume"
 
 
-def nav(url, ts=1.0):
+def nav(url, ts=1.0, elements=None):
     return {"type": "navigation", "url": url, "title": None, "ts": ts,
-            "elements": []}
+            "elements": [] if elements is None else elements}
 
 
-def el(tag="a", role=None, name=None, label=None, text="", url=PAGE):
-    return {"tag": tag, "role": role, "name": name, "label": label,
-            "text": text, "url": url, "rect": None}
+def el(tag="a", role=None, name=None, label=None, text="", url=PAGE,
+       id=None, href=None):
+    out = {"tag": tag, "role": role, "name": name, "label": label,
+           "text": text, "url": url, "rect": None}
+    if id is not None:
+        out["id"] = id
+    if href is not None:
+        out["href"] = href
+    return out
 
 
 def click(**kwargs):
@@ -497,6 +507,165 @@ class TrainerLoginTests(unittest.TestCase):
         doc = yaml.safe_load(text)
         self.assertNotIn("Verify", str(doc))
         self.assertIsNotNone(login_step_of(doc))
+
+
+class TrainerStructuralLadderTests(unittest.TestCase):
+    def test_click_with_id_prefers_get_by_id_over_role_and_text(self):
+        events = [
+            nav(START),
+            click(tag="button", role="button", name="Download", text="Download",
+                  id="dl-btn", url=LIST),
+            download(),
+        ]
+        ok, error, text = train_recipe(payload(events), "svc", START)
+        self.assertTrue(ok, error)
+        doc = yaml.safe_load(text)
+        wrapped = [s for s in doc["services"][0]["steps"]
+                   if any(m["method"] == "expect_download" for m in s["methods"])][0]
+        self.assertEqual(wrapped["steps"][0]["methods"][0], {
+            "method": "get_by_id", "arguments": [{"id": "dl-btn"}],
+        })
+
+    def test_link_href_uses_raw_relative_and_strips_query_and_fragment(self):
+        events = [
+            nav(START),
+            click(tag="a", role="link", name="PDF", text="PDF",
+                  href="/bills/2026-07.pdf?token=secret#top", url=LIST),
+            download(),
+        ]
+        ok, error, text = train_recipe(payload(events), "svc", START)
+        self.assertTrue(ok, error)
+        doc = yaml.safe_load(text)
+        wrapped = [s for s in doc["services"][0]["steps"]
+                   if any(m["method"] == "expect_download" for m in s["methods"])][0]
+        self.assertEqual(wrapped["steps"][0]["methods"][0], {
+            "method": "locator",
+            "arguments": [{"selector": "a[href='/bills/2026-07.pdf']"}],
+        })
+        self.assertNotIn("secret", text)
+        self.assertNotIn("#top", text)
+
+    def test_non_link_skips_href_rung(self):
+        events = [
+            nav(START),
+            click(tag="button", role="button", name="Download", text="Download",
+                  href="/ignored.pdf", url=LIST),
+            download(),
+        ]
+        ok, error, candidates = train_recipe_candidates(payload(events), "svc", START)
+        self.assertTrue(ok, error)
+        rungs = [c["rung"] for c in candidates]
+        self.assertNotIn("structural_href", rungs)
+        self.assertEqual(rungs[0], "role")
+
+    def test_fill_with_id_prefers_get_by_id(self):
+        events = [
+            nav(START),
+            change(tag="input", label="E-Mail-Adresse", name="email",
+                   id="user-email", url=START),
+            click(tag="a", text="Rechnung", url=LIST),
+            download(),
+        ]
+        ok, error, text = train_recipe(payload(events), "svc", START)
+        self.assertTrue(ok, error)
+        doc = yaml.safe_load(text)
+        fill_steps = [s for s in doc["services"][0]["steps"]
+                      if any(m["method"] == "fill" for m in s["methods"])]
+        self.assertEqual(len(fill_steps), 1)
+        self.assertEqual(fill_steps[0]["methods"][0], {
+            "method": "get_by_id", "arguments": [{"id": "user-email"}],
+        })
+
+    def test_same_role_links_disambiguate_with_filter_and_first(self):
+        scan = [
+            {"role": "link", "name": "PDF"},
+            {"role": "link", "name": "PDF"},
+        ]
+        events = [
+            nav(START, elements=[{"role": "link", "name": "OnlyOne"}]),
+            nav(LIST, elements=scan),
+            click(tag="a", role="link", name="PDF", text="Rechnung Juli",
+                  url=LIST),
+            download(),
+        ]
+        ok, error, text = train_recipe(payload(events), "svc", START)
+        self.assertTrue(ok, error)
+        doc = yaml.safe_load(text)
+        wrapped = [s for s in doc["services"][0]["steps"]
+                   if any(m["method"] == "expect_download" for m in s["methods"])][0]
+        self.assertEqual(wrapped["steps"][0]["methods"][:3], [
+            {"method": "get_by_role",
+             "arguments": [{"role": "link"}, {"name": "PDF"}, {"exact": True}]},
+            {"method": "filter", "arguments": [{"has_text": "Rechnung Juli"}]},
+            {"method": "first"},
+        ])
+
+    def test_unique_role_stays_plain_role_rung(self):
+        events = [
+            nav(LIST, elements=[{"role": "link", "name": "PDF"}]),
+            click(tag="a", role="link", name="PDF", text="Rechnung Juli",
+                  url=LIST),
+            download(),
+        ]
+        ok, error, candidates = train_recipe_candidates(payload(events), "svc", START)
+        self.assertTrue(ok, error)
+        self.assertEqual(candidates[0]["rung"], "role")
+        self.assertEqual(len(candidates[0]["methods"]), 1)
+
+    def test_alternatives_hold_full_ladder_and_candidates_align_with_proposal(self):
+        scan = [{"role": "link", "name": "PDF"}, {"role": "link", "name": "PDF"}]
+        events = [
+            nav(START, elements=[]),
+            change(tag="input", label="E-Mail-Adresse", name="user",
+                   id="email-id", url=START),
+            nav(LIST, elements=scan),
+            click(tag="a", role="link", name="PDF", label="PDF label",
+                  text="Rechnung Juli", id="pdf-1",
+                  href="/bills/july.pdf?x=1", url=LIST),
+            download(),
+        ]
+        items, _notes = _map_events(events, "svc")
+        click_item = [it for it in items if it["kind"] == "click"][0]
+        self.assertEqual(
+            [tag for tag, _ in click_item["ladder"]],
+            ["structural_id", "structural_href", "disambiguation", "label", "text"],
+        )
+        self.assertEqual(
+            click_item["alternatives"],
+            [methods for _tag, methods in click_item["ladder"]],
+        )
+        fill_item = [it for it in items if it["kind"] == "fill"][0]
+        self.assertEqual(
+            [tag for tag, _ in fill_item["ladder"]],
+            ["structural_id", "label", "textbox"],
+        )
+        self.assertEqual(
+            fill_item["alternatives"],
+            [methods for _tag, methods in fill_item["ladder"]],
+        )
+
+        ok_r, err_r, text = train_recipe(payload(events), "svc", START)
+        self.assertTrue(ok_r, err_r)
+        ok_c, err_c, candidates = train_recipe_candidates(payload(events), "svc", START)
+        self.assertTrue(ok_c, err_c)
+        self.assertTrue(all(c["source"] == "trainer" for c in candidates))
+
+        doc = yaml.safe_load(text)
+        steps_by_num = {}
+        for s in doc["services"][0]["steps"]:
+            steps_by_num[s["step"]] = s
+            for sub in s.get("steps") or []:
+                steps_by_num[sub["step"]] = sub
+        by_step = {}
+        for row in candidates:
+            by_step.setdefault(row["step"], []).append(row)
+
+        self.assertEqual(len(by_step), 2)
+        for step_num, rows in by_step.items():
+            step_methods = steps_by_num[step_num]["methods"]
+            loc_methods = [m for m in step_methods
+                           if m["method"] not in ("click", "fill")]
+            self.assertEqual(rows[0]["methods"], loc_methods)
 
 
 if __name__ == "__main__":

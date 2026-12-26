@@ -1589,7 +1589,7 @@ class CaptureSessionTests(unittest.TestCase):
                               "capture": True})
         self.assertEqual(status, {"v": PROTOCOL_VERSION, "ok": True,
                                   "downloads": 0, "capture": True,
-                                  "credentials": False})
+                                  "trainable": False, "credentials": False})
         self.assertIsInstance(again, ControlError)
         self.assertIn("already started", str(again))
         self.assertIsInstance(resume, dict)
@@ -1636,7 +1636,7 @@ class CaptureSessionTests(unittest.TestCase):
         self.assertNotIn("boom", message)
         self.assertEqual(status, {"v": PROTOCOL_VERSION, "ok": True,
                                   "downloads": 0, "capture": False,
-                                  "credentials": False})
+                                  "trainable": False, "credentials": False})
         self.assertIsInstance(resume, dict)
         # The half-started playwright instance was stopped, the trace
         # written as uncaptured (an empty phase B record).
@@ -1671,7 +1671,7 @@ class CaptureSessionTests(unittest.TestCase):
         status, resume = self.results
         self.assertEqual(status, {"v": PROTOCOL_VERSION, "ok": True,
                                   "downloads": 1, "capture": False,
-                                  "credentials": False})
+                                  "trainable": False, "credentials": False})
         self.assertIsInstance(resume, dict)
 
 
@@ -2123,6 +2123,214 @@ class TrainerHookTests(unittest.TestCase):
             .exists())
         self.assertEqual(
             json.loads(path.read_text(encoding="utf-8"))["events"], events)
+
+
+class CaptureFreezeAndReviewFlowTests(unittest.TestCase):
+    """Task 10: _ManualCapture freeze/flush/trainable/sanitization and the
+    manual -> proposal_review hold flow."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.tmp = Path(self._tmp.name)
+        self._old_db_file = config.DB_FILE
+        self._old_run_dir = config.RUN_DIR
+        self._old_profile_root = config.PROFILE_ROOT
+        self._old_display_dir = config.DISPLAY_DIR
+        config.DB_FILE = self.tmp / "bc.db"
+        config.RUN_DIR = self.tmp / "runs"
+        config.PROFILE_ROOT = self.tmp / "profiles"
+        config.DISPLAY_DIR = self.tmp / "displays"
+        config.DISPLAY_DIR.mkdir(parents=True)
+        self.db = Database(self.tmp / "bc.db")
+        self.task_id = self.db.create_task("svc", "u1", mode="manual")
+        self.db.set_setting("ntfy_topic", "")
+        self.db.set_setting("manual_session_deadline_seconds", "30")
+        self.fake_proc = None
+        self.xclip_calls = []
+
+    def tearDown(self):
+        config.DB_FILE = self._old_db_file
+        config.RUN_DIR = self._old_run_dir
+        config.PROFILE_ROOT = self._old_profile_root
+        config.DISPLAY_DIR = self._old_display_dir
+        self.db.close()
+        self._tmp.cleanup()
+
+    def _fake_popen(self, args, **kwargs):
+        if Path(args[0]).name == "xclip":
+            proc = _FakeXclipProc(args)
+            self.xclip_calls.append(proc)
+            return proc
+        return self.fake_proc
+
+    @staticmethod
+    def _console_msg(payload):
+        msg = mock.Mock()
+        msg.type = "debug"
+        msg.text = runner._CAPTURE_CONSOLE_PREFIX + json.dumps(payload)
+        return msg
+
+    def test_on_console_sanitizes_href_and_url(self):
+        cap = runner._ManualCapture(run_id=5, start_url="https://portal.example/")
+        msg = self._console_msg({
+            "type": "click",
+            "el": {
+                "tag": "a", "role": "link", "name": "PDF", "text": "PDF",
+                "id": "dl-1",
+                "href": "/bills/2026.pdf?token=secret#frag",
+                "url": "https://portal.example/list?sid=xyz#top",
+                "rect": None,
+            },
+        })
+        cap._on_console(msg)
+        self.assertEqual(len(cap._events), 1)
+        el = cap._events[0]["el"]
+        self.assertEqual(el["href"], "/bills/2026.pdf")
+        self.assertEqual(el["url"], "https://portal.example/list")
+
+    def test_freeze_stops_console_download_and_pump_appends_and_flush_is_idempotent(self):
+        cap = runner._ManualCapture(run_id=6, start_url="https://portal.example/")
+        cap._pw = object()
+        self.assertFalse(cap.trainable)
+        cap._record_download("https://portal.example/a.pdf?t=1", "a.pdf")
+        self.assertTrue(cap.trainable)
+        self.assertEqual(len(cap._events), 1)
+
+        cap.freeze()
+        cap._on_console(self._console_msg({
+            "type": "click",
+            "el": {"tag": "button", "role": "button", "name": "X",
+                   "text": "X", "url": "https://portal.example/"},
+        }))
+        cap._record_download("https://portal.example/b.pdf", "b.pdf")
+        cap._pages.append(_FakeCdpPage(url="https://portal.example/next"))
+        cap.pump()
+        self.assertEqual(len(cap._events), 1)
+
+        cap.flush_trace()
+        trace_path = config.RUN_DIR / "6" / "capture_trace.json"
+        first = trace_path.read_text(encoding="utf-8")
+        cap.flush_trace()
+        second = trace_path.read_text(encoding="utf-8")
+        self.assertEqual(first, second)
+
+    def _run_review_scenario(self, review_action, *, review_deadline="30",
+                             close_browser_on_review=False):
+        self.db.set_setting("pause_deadline_seconds", review_deadline)
+        self.fake_proc = _FakeChromeProc()
+        page = _FakeCdpPage(url="https://portal.example/bills")
+        context = _FakeCdpContext(pages=[page])
+        fake_pw = _FakeCdpPlaywright(context=context)
+        trace_scan = [
+            {"role": "link", "name": "PDF", "id": "dl-btn",
+             "rect": {"x": 10, "y": 20, "w": 40, "h": 15},
+             "locator": {"locatorType": "get_by_role",
+                         "arguments": {"role": "link", "name": "PDF"}},
+             "actionTypes": ["click"]},
+        ]
+        captured_ctx = {}
+        notify_calls = []
+
+        def fake_notify(db, run, task):
+            notify_calls.append((run["id"], run["pause_reason"]))
+
+        click_msg = self._console_msg({
+            "type": "click",
+            "ts": 2.0,
+            "el": {"tag": "a", "role": "link", "name": "PDF",
+                   "text": "Rechnung Juli", "id": "dl-btn",
+                   "href": "/bills/july.pdf?tok=1",
+                   "url": "https://portal.example/bills"},
+        })
+
+        orig_start = runner._ManualCapture.start
+
+        def start_with_events(cap_self, port):
+            orig_start(cap_self, port)
+            cap_self.pump()
+            cap_self._on_console(click_msg)
+            cap_self._record_download("https://portal.example/july.pdf", "july.pdf")
+
+        def driver():
+            sock_path = pause.control_sock_path(1)
+            deadline = time.time() + 30
+            while not sock_path.exists():
+                if time.time() > deadline:
+                    return
+                time.sleep(0.02)
+            client = ControlClient(sock_path)
+            client.request("capture_start")
+            captured_ctx["before_review_status"] = client.request("status")
+            client.request("review_proposal")
+
+            deadline2 = time.time() + 30
+            while time.time() < deadline2:
+                r = self.db.get_run(1)
+                if r and r["pause_reason"] == "proposal_review" and sock_path.exists():
+                    captured_ctx["review_run"] = dict(r)
+                    break
+                time.sleep(0.02)
+            if close_browser_on_review:
+                self.fake_proc.poll = lambda: 0
+                return
+            if review_action is not None:
+                client.request(review_action)
+
+        thread = threading.Thread(target=driver)
+        thread.start()
+        try:
+            with mock.patch.object(runner, "_vault_preflight", return_value=None), \
+                    mock.patch.object(runner, "_manual_browser_binary", return_value="/fake/chrome"), \
+                    mock.patch.object(runner.subprocess, "Popen", side_effect=self._fake_popen), \
+                    mock.patch.object(runner, "_x11_clipboard_readback",
+                                      side_effect=_fake_readback(self.xclip_calls)), \
+                    mock.patch.object(display, "start_display_stack", return_value=[]), \
+                    mock.patch.object(runner, "sync_playwright", side_effect=lambda: fake_pw), \
+                    mock.patch.object(runner, "scan_elements", return_value=trace_scan), \
+                    mock.patch.object(runner.notify, "notify_manual_ready", side_effect=fake_notify), \
+                    mock.patch.object(runner._ManualCapture, "start", start_with_events):
+                exit_code = runner.run_task(self.task_id)
+        finally:
+            thread.join(timeout=40)
+            self.assertFalse(thread.is_alive())
+        return exit_code, captured_ctx, notify_calls
+
+    def test_review_hold_resume_persists_candidates_elements_and_completes(self):
+        exit_code, info, notify_calls = self._run_review_scenario("resume")
+        self.assertEqual(exit_code, 0)
+        run = self.db.get_run(1)
+        self.assertEqual(run["result"], "success")
+        self.assertTrue(info["before_review_status"]["trainable"])
+        self.assertEqual(len(notify_calls), 1)
+        review_run = info["review_run"]
+        self.assertEqual(review_run["pause_reason"], "proposal_review")
+        ctx = json.loads(review_run["pause_context"])
+        self.assertTrue(ctx["candidates"])
+        self.assertEqual(ctx["candidates"][0]["source"], "trainer")
+        self.assertIn("methods", ctx["candidates"][0])
+        self.assertEqual(len(ctx["elements"]), 1)
+        self.assertEqual(ctx["elements"][0]["n"], 1)
+        self.assertTrue((config.RUN_DIR / "1" / runner.MANUAL_PROPOSAL_FILENAME).exists())
+
+    def test_review_hold_timeout_maps_to_completed(self):
+        exit_code, _info, _notify = self._run_review_scenario(
+            None, review_deadline="1")
+        self.assertEqual(exit_code, 0)
+        run = self.db.get_run(1)
+        self.assertEqual(run["result"], "success")
+
+    def test_review_hold_cancel_maps_to_cancelled(self):
+        exit_code, _info, _notify = self._run_review_scenario("cancel")
+        self.assertEqual(exit_code, 1)
+        run = self.db.get_run(1)
+        self.assertEqual(run["result"], "cancelled")
+
+    def test_review_hold_browser_closed_maps_to_needs_attention(self):
+        exit_code, _info, _notify = self._run_review_scenario(
+            None, close_browser_on_review=True)
+        self.assertEqual(exit_code, 1)
+        run = self.db.get_run(1)
+        self.assertEqual(run["result"], "needs_attention")
 
 
 if __name__ == "__main__":

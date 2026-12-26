@@ -90,7 +90,8 @@ def scan_elements(page):
 
 
 def build_pause_context(ctx, reason, prompt, step_action_json, error, deadline_at,
-                        step_number=None, *, locator_probe=None):
+                        step_number=None, *, locator_probe=None,
+                        candidates=None, elements=None):
     """Build the machine-readable pause payload (the intervention context).
 
     ``step_action_json`` is the failing step's locator-action JSON (the
@@ -161,12 +162,14 @@ def build_pause_context(ctx, reason, prompt, step_action_json, error, deadline_a
         "step_number": step_number,
         "step": step,
         "screenshot": {"path": screenshot_path, "data": screenshot_data},
-        "elements": _number_elements(scan_elements(page)),
+        "elements": _number_elements(elements if elements is not None else scan_elements(page)),
         "page_text": page_text,
         "deadline_at": deadline_at,
     }
     if locator_probe is not None:
         context["locator_probe"] = locator_probe
+    if candidates is not None:
+        context["candidates"] = candidates
     return context
 
 
@@ -331,15 +334,16 @@ def make_capture_action_handlers(capture):
 def pause_loop(ctx, reason, prompt, step_action_json, error, step_number=None,
                *, deadline_setting="pause_deadline_seconds",
                deadline_default=1800, notify_fn=None, handlers=None,
-               tick=None, locator_probe=None):
+               tick=None, locator_probe=None, candidates=None, elements=None):
     """One pause: persist the context, push ntfy, serve the control socket.
 
     ``step_number`` is the failing step's recipe number, forwarded to the
     pause context (M3 decision 8); None for pauses without a step.
     ``locator_probe`` is forwarded to the pause context as the additive
-    ``locator_probe`` key when present. Blocks in the waiting loop (main
+    ``locator_probe`` key when present. ``candidates`` and ``elements`` are
+    forwarded to ``build_pause_context``. Blocks in the waiting loop (main
     thread, between steps, so sync Playwright calls from the action
-    handlers are safe). Returns ``"resume"``, ``"cancel"`` or
+    handlers are safe). Returns ``"resume"``, ``"cancel"``, ``"review"`` or
     ``"timeout"`` (or the terminal outcome string a ``tick`` callback
     returns).
 
@@ -361,7 +365,7 @@ def pause_loop(ctx, reason, prompt, step_action_json, error, step_number=None,
 
     context = build_pause_context(
         ctx, reason, prompt, step_action_json, error, deadline_at, step_number,
-        locator_probe=locator_probe)
+        locator_probe=locator_probe, candidates=candidates, elements=elements)
     ctx.last_pause_context = context
     persist_pause(db, ctx.run_id, ctx.task["id"], reason, prompt, context, deadline_at)
     (notify_fn or notify.notify_pause)(db, db.get_run(ctx.run_id), ctx.task)
@@ -388,6 +392,8 @@ def pause_loop(ctx, reason, prompt, step_action_json, error, step_number=None,
                 return "resume"
             if server.cancel_requested:
                 return "cancel"
+            if server.review_requested:
+                return "review"
             if tick is not None:
                 outcome = tick()
                 if outcome:

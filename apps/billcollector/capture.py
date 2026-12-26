@@ -41,8 +41,16 @@ _CAPTURE_INSTALLER_JS = r"""
   const meta = (el) => {
     if (!el || !el.tagName) { return null; }
     const m = { tag: el.tagName.toLowerCase(), role: null, name: null,
-                label: null, text: "", url: "", rect: null };
+                label: null, text: "", url: "", rect: null,
+                id: null, href: null };
     try { m.url = location.href; } catch (e) {}
+    try { if (el.id) { m.id = clean(el.id, 120) || null; } } catch (e) {}
+    try {
+      if (el.tagName === "A" && el.getAttribute) {
+        const h = el.getAttribute("href");
+        if (h) { m.href = clean(h, 240) || null; }
+      }
+    } catch (e) {}
     try {
       const role = el.getAttribute("role");
       if (role) { m.role = clean(role, 60); }

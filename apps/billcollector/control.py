@@ -6,10 +6,10 @@ client (the web UI's Copilot view, or a test harness) and the runner's
 waiting loop. The first field of every message is ``v`` (starts at 1);
 protocol changes need a version bump and a doc update.
 
-Protocol (v3):
-    request  {"v": 3, "action": <name>, "args": {...}}
-    response {"v": 3, "ok": true, ...payload}
-             {"v": 3, "ok": false, "error": "..."}
+Protocol (v4):
+    request  {"v": 4, "action": <name>, "args": {...}}
+    response {"v": 4, "ok": true, ...payload}
+             {"v": 4, "ok": false, "error": "..."}
 
 Actions:
     screenshot -> {"screenshot": <base64 PNG>}
@@ -21,8 +21,9 @@ Actions:
     drag       {n, dx, dy}   (relative mouse drag from element n)
     locator_test {locator: <candidate dict>}
                -> {"matches": int|null, "visible": bool|null}
-    resume     (reserved: ends the pause, consumed by the runner)
-    cancel     (reserved: aborts the run, consumed by the runner)
+    resume          (reserved: ends the pause, consumed by the runner)
+    cancel          (reserved: aborts the run, consumed by the runner)
+    review_proposal (reserved, v4: freezes capture and enters proposal_review)
 
     Manual-session actions (v2; served only by manual runs, where the
     waiting loop is the session hold):
@@ -33,7 +34,7 @@ Actions:
                (attaches CDP to the session browser and starts trace
                recording; one-shot per run)
     status   -> {"downloads": <int>, "capture": <bool>,
-                 "credentials": <bool>}
+                 "trainable": <bool>, "credentials": <bool>}
                 (the session page's live status line; "credentials"
                 reports the session-start vault preflight - when false,
                 the clipboard assist is unavailable for the whole
@@ -58,7 +59,7 @@ from .interrupt import RunInterrupted
 
 logger = logging.getLogger(__name__)
 
-PROTOCOL_VERSION = 3
+PROTOCOL_VERSION = 4
 MAX_MESSAGE_BYTES = 4 * 1024 * 1024   # request and response cap
 CLIENT_TIMEOUT = 120                  # seconds; screenshots are big
 _READ_TIMEOUT = 60                    # seconds to receive one full request line
@@ -77,13 +78,14 @@ class ControlServer:
 
     def __init__(self, sock_path, handlers):
         """``handlers`` maps action name to a callable ``f(**args) -> dict``.
-        ``resume`` and ``cancel`` are reserved and must not be in ``handlers``."""
-        if "resume" in handlers or "cancel" in handlers:
-            raise ValueError("resume and cancel are reserved protocol actions")
+        ``resume``, ``cancel``, and ``review_proposal`` are reserved and must not be in ``handlers``."""
+        if "resume" in handlers or "cancel" in handlers or "review_proposal" in handlers:
+            raise ValueError("resume, cancel, and review_proposal are reserved protocol actions")
         self.sock_path = str(sock_path)
         self.handlers = handlers
         self.resume_requested = False
         self.cancel_requested = False
+        self.review_requested = False
         self._sock = None
 
     def start(self):
@@ -154,6 +156,9 @@ class ControlServer:
             return {"v": PROTOCOL_VERSION, "ok": True}
         if action == "cancel":
             self.cancel_requested = True
+            return {"v": PROTOCOL_VERSION, "ok": True}
+        if action == "review_proposal":
+            self.review_requested = True
             return {"v": PROTOCOL_VERSION, "ok": True}
         handler = self.handlers.get(action)
         if handler is None:

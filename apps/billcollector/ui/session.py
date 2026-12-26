@@ -82,6 +82,7 @@ import asyncio
 import base64
 import html as html_mod
 import json
+import logging
 import os
 import re
 import time
@@ -303,17 +304,67 @@ def repair_recipe_url(run, task) -> str | None:
     return f"/recipes/{task['service']}?run={run['id']}"
 
 
+REVIEW_EVIDENCE_FILENAME = "review_evidence.json"
+
+_logger = logging.getLogger(__name__)
+
+
+def format_method_chain(methods: list) -> str:
+    """Format a candidate's ``methods`` list as copyable chain text."""
+    parts = []
+    for entry in methods or []:
+        if not isinstance(entry, dict):
+            continue
+        name = entry.get("method") or ""
+        args = entry.get("arguments") or []
+        if not args:
+            parts.append(name)
+            continue
+        arg_strs = []
+        for item in args:
+            if isinstance(item, dict):
+                for k, v in item.items():
+                    if isinstance(v, bool):
+                        arg_strs.append(f"{k}={'true' if v else 'false'}")
+                    elif isinstance(v, str):
+                        arg_strs.append(f"{k}={json.dumps(v)}")
+                    else:
+                        arg_strs.append(f"{k}={v!r}")
+            else:
+                arg_strs.append(repr(item))
+        parts.append(f"{name}({', '.join(arg_strs)})")
+    return " |> ".join(parts)
+
+
+def append_review_evidence(run_id, entry: dict) -> None:
+    """Best-effort append of one evidence record to review_evidence.json."""
+    path = config.RUN_DIR / str(run_id) / REVIEW_EVIDENCE_FILENAME
+    try:
+        if path.exists():
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(data, list):
+                data = []
+        else:
+            data = []
+        data.append(entry)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(data, ensure_ascii=False, indent=2),
+                        encoding="utf-8")
+    except (OSError, ValueError) as e:
+        _logger.warning("Review evidence write failed (run %s): %s", run_id, e)
+
+
 def proposal_url(run, task) -> str | None:
     """The session page's **Review generated recipe** link (manual task
-    mode 3f): for a ``manual`` pause (waiting or ended - the pause
-    columns survive the finish), the recipe editor with the session's
-    trained proposal preloaded
+    mode 3f): for a ``manual`` or ``proposal_review`` pause (waiting or
+    ended - the pause columns survive the finish), the recipe editor with
+    the session's trained proposal preloaded
     (``/recipes/<service>?proposal=<run_id>``). None for the other pause
     reasons, for a run whose task row is missing, and - the standing
     case - when the proposal file does not exist in the run's data dir
     (the trainer writes it only when the capture trace holds a
     download event)."""
-    if run["pause_reason"] != "manual" or task is None:
+    if run["pause_reason"] not in ("manual", "proposal_review") or task is None:
         return None
     proposal = config.RUN_DIR / str(run["id"]) / MANUAL_PROPOSAL_FILENAME
     if not proposal.is_file():
@@ -669,6 +720,8 @@ def register_session(db: Database, orchestrator=None) -> None:
                         refs["clipboard_password"], refs["clipboard_otp"]):
                 btn.set_enabled(credentials)
             refs["cred_hint"].set_visibility(not credentials)
+            if refs.get("review_btn") is not None:
+                refs["review_btn"].set_visibility(bool(payload.get("trainable")))
             just_enabled = False
             if capture_on:
                 refs["capture_btn"].disable()
@@ -723,8 +776,9 @@ def register_session(db: Database, orchestrator=None) -> None:
             state_badge.set_text(new_state)
             state_badge.props(f"color={STATE_COLORS.get(new_state, 'grey')}")
             menu_cancel.set_visibility(new_state == "waiting")
-            if new_state != state_sig["sig"]:
-                state_sig["sig"] = new_state
+            new_sig = (new_state, run_row["pause_reason"])
+            if new_sig != state_sig["sig"]:
+                state_sig["sig"] = new_sig
                 if refs.get("copilot_timer") is not None:
                     refs["copilot_timer"].cancel()
                 refs["copilot_timer"] = None
@@ -1367,6 +1421,11 @@ def register_session(db: Database, orchestrator=None) -> None:
                         .mark("session-capture-start")
                     with ui.row().classes("items-center gap-1.5") \
                             .mark("session-manual-controls"):
+                        refs["review_btn"] = ui.button(
+                            "Review proposal", icon="fact_check") \
+                            .props("no-caps dense color=secondary") \
+                            .mark("session-review-proposal")
+                        refs["review_btn"].set_visibility(False)
                         refs["finish_btn"] = ui.button(
                             "Finish session", icon="check") \
                             .props("no-caps dense color=primary") \
@@ -1441,6 +1500,14 @@ def register_session(db: Database, orchestrator=None) -> None:
                     refs["capture_btn"].enable()
                     refs["capture_btn"].set_text("Start capture")
 
+            async def on_review(_e) -> None:
+                refs["review_btn"].disable()
+                if await do_action(
+                        "review_proposal", "Entering proposal review…"):
+                    refresh()
+                else:
+                    refs["review_btn"].enable()
+
             async def on_finish(_e) -> None:
                 if await do_action(
                         "resume", "Session finished; the run ends"):
@@ -1453,10 +1520,212 @@ def register_session(db: Database, orchestrator=None) -> None:
             refs["clipboard_otp"].on(
                 "click", lambda _e: on_clipboard(_e, "otp"))
             refs["capture_btn"].on("click", on_capture_start)
+            refs["review_btn"].on("click", on_review)
             refs["finish_btn"].on("click", on_finish)
             refs["cancel_btn"].on("click", open_cancel_dialog)
             refs["manual_timer"] = ui.timer(
                 REFRESH_INTERVAL, refresh_manual_status)
+
+        def render_proposal_review(box, run, refs) -> None:
+            """The opt-in proposal review hold (``pause_reason ==
+            'proposal_review'``): noVNC embed + live-testable candidate rows
+            from ``pause_context['candidates']`` + read-only trace elements."""
+            try:
+                ctx = json.loads(run["pause_context"] or "{}")
+            except (TypeError, ValueError):
+                ctx = {}
+            if not isinstance(ctx, dict):
+                ctx = {}
+            candidates = ctx.get("candidates") or []
+            trace_elements = ctx.get("elements") or []
+            selected: dict[int, str] = {}
+
+            grouped: dict[int, list[dict]] = {}
+            for cand in candidates:
+                if not isinstance(cand, dict):
+                    continue
+                step_num = cand.get("step")
+                grouped.setdefault(step_num, []).append(cand)
+            for step_num, rows in grouped.items():
+                if rows:
+                    selected[step_num] = str(rows[0].get("rung") or "")
+
+            def record_selection(outcome_label: str) -> None:
+                append_review_evidence(run_id, {
+                    "type": "selection",
+                    "outcome": outcome_label,
+                    "selected": dict(selected),
+                    "ts": time.time(),
+                })
+
+            async def on_review_finish(_e) -> None:
+                record_selection("finish")
+                if await do_action(
+                        "resume", "Proposal review finished; the run ends"):
+                    refresh()
+
+            def on_review_cancel(_e) -> None:
+                record_selection("cancel")
+                open_cancel_dialog()
+
+            bar_row2_box.clear()
+            with bar_row2_box:
+                proposal_link = proposal_url(run, task)
+                if proposal_link:
+                    ui.link("Open proposal in editor", proposal_link) \
+                        .props("no-caps") \
+                        .classes("text-sm text-sky-400 hover:text-sky-300") \
+                        .mark("session-review-proposal-link")
+                ui.space()
+                with ui.row().classes("items-center gap-1.5") \
+                        .mark("session-review-controls"):
+                    refs["finish_btn"] = ui.button(
+                        "Finish run", icon="check") \
+                        .props("no-caps dense color=primary") \
+                        .mark("session-review-finish")
+                    refs["cancel_btn"] = ui.button(
+                        "Cancel run", icon="cancel") \
+                        .props("no-caps dense color=negative") \
+                        .mark("session-review-cancel")
+            refs["finish_btn"].on("click", on_review_finish)
+            refs["cancel_btn"].on("click", on_review_cancel)
+
+            with box:
+                with ui.column().classes("w-full gap-3") \
+                        .mark("session-proposal-review"):
+                    render_novnc(run)
+                    with ui.card().classes("w-full bg-slate-900 border border-slate-800") \
+                            .mark("session-review-candidates"):
+                        ui.label("Trained locator candidates").classes(
+                            "text-h6 text-slate-100")
+                        if not grouped:
+                            ui.label(
+                                "Training failed — no candidates available. "
+                                "You can finish or cancel the run."
+                            ).classes("text-sm text-amber-400") \
+                                .mark("session-review-empty")
+                        else:
+                            for step_num, rows in grouped.items():
+                                el_meta = rows[0].get("el") or {}
+                                el_parts = [
+                                    f"{k}={el_meta[k]}"
+                                    for k in ("tag", "role", "name", "label", "text")
+                                    if el_meta.get(k)
+                                ]
+                                with ui.column().classes(
+                                        "w-full gap-1.5 py-2 border-t border-slate-800") \
+                                        .mark(f"session-review-step-{step_num}"):
+                                    ui.label(
+                                        f"Step {step_num}"
+                                        + (f" · {', '.join(el_parts)}" if el_parts else "")
+                                    ).classes("text-sm font-semibold text-slate-200")
+                                    radio_opts = {
+                                        str(r.get("rung") or i): str(r.get("rung") or i)
+                                        for i, r in enumerate(rows)
+                                    }
+                                    radio = ui.radio(
+                                        radio_opts,
+                                        value=selected.get(step_num),
+                                        on_change=lambda e, s=step_num: selected.__setitem__(
+                                            s, str(e.value)),
+                                    ).props("inline dense") \
+                                        .mark(f"session-review-radio-{step_num}")
+                                    _ = radio
+                                    for idx, cand in enumerate(rows):
+                                        rung_tag = str(cand.get("rung") or "")
+                                        chain_text = format_method_chain(
+                                            cand.get("methods") or [])
+                                        with ui.row().classes(
+                                                "w-full items-center gap-2 flex-wrap") \
+                                                .mark(f"session-review-row-{step_num}-{idx}"):
+                                            ui.badge(rung_tag, color="indigo") \
+                                                .mark(f"session-review-rung-{step_num}-{idx}")
+                                            ui.label(chain_text) \
+                                                .classes("text-xs font-mono text-slate-300 break-all") \
+                                                .mark(f"session-review-chain-{step_num}-{idx}")
+                                            result_lbl = ui.label("") \
+                                                .classes("text-xs font-mono text-slate-400") \
+                                                .mark(f"session-review-result-{step_num}-{idx}")
+
+                                            async def on_test(
+                                                _e,
+                                                c=cand,
+                                                s=step_num,
+                                                r=rung_tag,
+                                                lbl=result_lbl,
+                                            ) -> None:
+                                                run_row = db.get_run(run_id)
+                                                if run_row is None or not run_row["control_sock"]:
+                                                    lbl.set_text("probe failed")
+                                                    return
+                                                try:
+                                                    res = await asyncio.to_thread(
+                                                        send_action,
+                                                        run_row["control_sock"],
+                                                        "locator_test",
+                                                        locator={"methods": c.get("methods") or []},
+                                                    )
+                                                except ControlError:
+                                                    lbl.set_text("probe failed")
+                                                    append_review_evidence(run_id, {
+                                                        "type": "test",
+                                                        "step": s,
+                                                        "rung": r,
+                                                        "matches": None,
+                                                        "visible": None,
+                                                        "ts": time.time(),
+                                                    })
+                                                    return
+                                                m = res.get("matches")
+                                                v = res.get("visible")
+                                                if m is None:
+                                                    lbl.set_text("probe failed")
+                                                else:
+                                                    lbl.set_text(f"matches={m}, visible={v}")
+                                                append_review_evidence(run_id, {
+                                                    "type": "test",
+                                                    "step": s,
+                                                    "rung": r,
+                                                    "matches": m,
+                                                    "visible": v,
+                                                    "ts": time.time(),
+                                                })
+
+                                            ui.button("Test", icon="play_arrow",
+                                                      on_click=on_test) \
+                                                .props("no-caps dense outline") \
+                                                .mark(f"session-review-test-{step_num}-{idx}")
+
+                    if trace_elements:
+                        with ui.expansion("Page at capture time").classes(
+                                "w-full bg-slate-900 border border-slate-800") \
+                                .mark("session-review-elements"):
+                            for el in trace_elements:
+                                if not isinstance(el, dict):
+                                    continue
+                                ui.label(
+                                    f"{el.get('n')} · {el.get('role') or ''} · {el.get('name') or ''}"
+                                ).classes("text-xs font-mono text-slate-400")
+
+                def build_review_details() -> None:
+                    with ui.card().classes(f"w-full {pause_surface()}") \
+                            .mark("session-pause"):
+                        ui.label("Proposal review").classes(
+                            f"{pause_text()} text-h6")
+                        if run["pause_reason"]:
+                            ui.label(f"Reason: {run['pause_reason']}") \
+                                .mark("session-pause-reason")
+                        if run["pause_prompt"]:
+                            ui.label(f"Prompt: {run['pause_prompt']}") \
+                                .mark("session-pause-prompt")
+                        refs["deadline"] = ui.label("") \
+                            .mark("session-pause-deadline")
+
+                render_details_footer(
+                    run, refs,
+                    _details_summary_text(
+                        run, deadline_text(run["pause_deadline_at"])),
+                    build_review_details)
 
         def render_running(box, run, refs) -> None:
             """The running view: direct noVNC + side-by-side Recipe
@@ -1649,15 +1918,18 @@ def register_session(db: Database, orchestrator=None) -> None:
         # ---- State machine (M3 decision 3, the ~2 s poll) ---------------
         content_box = ui.column().classes("w-full gap-3") \
             .mark("session-content")
-        state_sig = {"sig": state}
+        state_sig = {"sig": (state, run["pause_reason"])}
 
         def render_waiting_dispatch(box, run, refs) -> None:
             """The waiting view's dispatcher (manual task mode 3f): a
-            ``manual`` session gets the noVNC-first session view, every
+            ``manual`` session gets the noVNC-first session view,
+            ``proposal_review`` gets the live candidate review view, every
             other pause reason (``step_failed``, ``wait_user``,
             ``download_failed``) the Copilot-first pause view."""
             if run["pause_reason"] == "manual":
                 render_manual_waiting(box, run, refs)
+            elif run["pause_reason"] == "proposal_review":
+                render_proposal_review(box, run, refs)
             else:
                 render_waiting(box, run, refs)
 
@@ -1681,6 +1953,8 @@ def register_session(db: Database, orchestrator=None) -> None:
                 # the first status poll fills the assist line and
                 # enables the Copilot view when capture is already on.
                 await refresh_manual_status()
+            elif run["pause_reason"] == "proposal_review":
+                pass
             else:
                 # The initial Copilot fetch (M3 decision 4): the
                 # operator gets the live screenshot and the element list

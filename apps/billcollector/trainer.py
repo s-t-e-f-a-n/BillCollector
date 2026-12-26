@@ -36,6 +36,7 @@ from helpers import VARIABLE_LABELS
 from . import recipe_yaml
 from .login import validate_success
 from .login_assembly import build_login_step
+from .pagestate import _css_attr_selector
 from .recipes import validate_recipe
 from .redaction import sanitize_url
 
@@ -105,6 +106,32 @@ def train_recipe(trace, service, start_url=None, login=None):
                                f"(run {trace.get('run_id')})"))
 
 
+def train_recipe_candidates(trace, service, start_url=None, login=None):
+    """Deterministic capture trace -> self-describing candidate rows per step.
+
+    Shares the assembly core with :func:`train_recipe` so step numbers and
+    top rungs cannot drift from the proposal YAML. Returns
+    ``(ok, error, candidates)``.
+    """
+    if not isinstance(trace, dict):
+        return False, "trace is not a capture payload", None
+    events = trace.get("events")
+    if not isinstance(events, list):
+        return False, "trace has no events list", None
+    if not any(isinstance(e, dict) and e.get("type") == "download" for e in events):
+        return False, "trace has no download events", None
+    if not (isinstance(start_url, str) and start_url.strip()):
+        trace_start = trace.get("start_url")
+        if isinstance(trace_start, str) and trace_start.strip():
+            start_url = trace_start
+    ok, error, _text, candidates = _assemble_core(
+        events, service, start_url, login=login,
+        description_base=f"Generated from manual capture (run {trace.get('run_id')})")
+    if not ok:
+        return False, error, None
+    return True, None, candidates
+
+
 def assemble_events(events, service, start_url=None, login=None,
                     description_base="Generated from a capture"):
     """The shared capture-events -> validated-recipe-YAML assembly core.
@@ -132,12 +159,20 @@ def assemble_events(events, service, start_url=None, login=None,
     fallback start page is dropped - the skeleton ``goto`` replays it, so
     the recipe navigates there exactly once.
     """
+    ok, error, text, _candidates = _assemble_core(
+        events, service, start_url, login=login,
+        description_base=description_base)
+    return ok, error, text
+
+
+def _assemble_core(events, service, start_url=None, login=None,
+                   description_base="Generated from a capture"):
     key = _service_key(service)
     if not key:
-        return False, "no service name for the recipe", None
+        return False, "no service name for the recipe", None, None
     items, notes = _map_events(events, key)
     if not items:
-        return False, "trace has no mappable events (all skipped)", None
+        return False, "trace has no mappable events (all skipped)", None, None
     effective_start = start_url
     if not (isinstance(effective_start, str) and effective_start.strip()):
         effective_start = _attach_url(events)
@@ -149,19 +184,21 @@ def assemble_events(events, service, start_url=None, login=None,
                    and items[0].get("url") == effective_start):
                 items.pop(0)  # the skeleton goto replays this navigation
     if not items:
-        return False, "trace has no mappable events (all skipped)", None
+        return False, "trace has no mappable events (all skipped)", None, None
     login_section = None
     if login is not None:
         ok, error = _validate_login_marker(login)
         if not ok:
-            return False, error, None
+            return False, error, None, None
         login_section = _find_login_section(items)
         if login_section is None:
             notes.append("login marker supplied but the trace has no "
                          "credential fill; keeping the wait_user login step")
+    candidates = []
     steps = _build_steps(items, key, effective_start,
                          login=login if login_section is not None else None,
-                         login_section=login_section)
+                         login_section=login_section,
+                         candidates=candidates)
     description = f"{description_base} - review, then save to activate"
     if notes:
         description += "; " + "; ".join(notes[:5])
@@ -175,8 +212,8 @@ def assemble_events(events, service, start_url=None, login=None,
     text = recipe_yaml.dump_recipe(doc)
     ok, error, _ = validate_recipe(text)
     if not ok:
-        return False, f"generated recipe does not validate: {error}", None
-    return True, None, text
+        return False, f"generated recipe does not validate: {error}", None, None
+    return True, None, text, candidates
 
 
 def trace_has_login_section(trace, service):
@@ -237,41 +274,123 @@ def _variable_for(label):
     return None
 
 
-def _click_methods(el):
-    """Locator candidate for a click (the pagestate scan's candidate
-    priorities: role + name, then label, then text), or None when no
-    candidate can be formed."""
+def _el_summary(el):
+    return {
+        "tag": _clean_text(el.get("tag")).lower() or None,
+        "role": _clean_text(el.get("role")) or None,
+        "name": _clean_text(el.get("name")) or None,
+        "label": _clean_text(el.get("label")) or None,
+        "text": _clean_text(el.get("text")) or None,
+    }
+
+
+def _same_role_count(page_elements, role):
+    if not page_elements or not role:
+        return 0
+    count = 0
+    for entry in page_elements:
+        if not isinstance(entry, dict):
+            continue
+        loc = entry.get("locator")
+        if isinstance(loc, dict) and loc.get("locatorType") not in (None, "get_by_role"):
+            continue
+        if _clean_text(entry.get("role")) == role:
+            count += 1
+    return count
+
+
+def _click_ladder(el, page_elements=None):
+    """Full structural-first locator ladder for a click.
+
+    Returns a list of ``(rung_tag, methods_list)`` tuples in priority order:
+    ``get_by_id`` -> ``a[href='...']`` (links only) -> ``get_by_role``
+    (expanded to ``filter(has_text)`` + ``first`` when ``page_elements``
+    contains multiple same-role elements) -> ``get_by_label`` ->
+    ``get_by_text``.
+    """
+    ladder = []
+    el_id = _clean_text(el.get("id"))
+    tag = _clean_text(el.get("tag")).lower()
     role = _clean_text(el.get("role"))
     name = _clean_text(el.get("name"))
     label = _clean_text(el.get("label"))
     text = _clean_text(el.get("text"))
+    href = _clean_text(el.get("href"))
+
+    if el_id:
+        ladder.append(("structural_id", [
+            {"method": "get_by_id", "arguments": [{"id": el_id}]},
+        ]))
+    if (tag == "a" or role == "link") and href:
+        clean_href = sanitize_url(href)
+        if clean_href and not clean_href.lower().startswith("javascript:"):
+            ladder.append(("structural_href", [
+                {"method": "locator",
+                 "arguments": [{"selector": _css_attr_selector(clean_href)}]},
+            ]))
     if role in _CLICK_ROLES and name:
-        return [{"method": "get_by_role",
-                 "arguments": [{"role": role}, {"name": name},
-                               {"exact": True}]}]
+        base_role = {"method": "get_by_role",
+                     "arguments": [{"role": role}, {"name": name},
+                                   {"exact": True}]}
+        if _same_role_count(page_elements, role) > 1:
+            has_text = text or name
+            ladder.append(("disambiguation", [
+                base_role,
+                {"method": "filter", "arguments": [{"has_text": has_text}]},
+                {"method": "first"},
+            ]))
+        else:
+            ladder.append(("role", [base_role]))
     if label:
-        return [{"method": "get_by_label",
-                 "arguments": [{"text": label}, {"exact": True}]}]
+        ladder.append(("label", [
+            {"method": "get_by_label",
+             "arguments": [{"text": label}, {"exact": True}]},
+        ]))
     if text:
-        return [{"method": "get_by_text",
-                 "arguments": [{"text": text}, {"exact": True}]}]
-    return None
+        ladder.append(("text", [
+            {"method": "get_by_text",
+             "arguments": [{"text": text}, {"exact": True}]},
+        ]))
+    return ladder
 
 
-def _fill_locator(el):
-    """Locator candidate for a filled field (label, then the textbox role
-    with its accessible name), or None when no candidate can be formed."""
+def _click_methods(el, page_elements=None):
+    ladder = _click_ladder(el, page_elements=page_elements)
+    return ladder[0][1] if ladder else None
+
+
+def _fill_ladder(el):
+    """Full structural-first locator ladder for a filled field.
+
+    Returns a list of ``(rung_tag, methods_list)`` tuples in priority order:
+    ``get_by_id`` -> ``get_by_label`` -> ``get_by_role('textbox')``.
+    """
+    ladder = []
+    el_id = _clean_text(el.get("id"))
     label = _clean_text(el.get("label"))
     name = _clean_text(el.get("name"))
     tag = _clean_text(el.get("tag")).lower()
+    if el_id:
+        ladder.append(("structural_id", [
+            {"method": "get_by_id", "arguments": [{"id": el_id}]},
+        ]))
     if label:
-        return [{"method": "get_by_label",
-                 "arguments": [{"text": label}, {"exact": True}]}]
+        ladder.append(("label", [
+            {"method": "get_by_label",
+             "arguments": [{"text": label}, {"exact": True}]},
+        ]))
     if tag in ("input", "textarea") and name:
-        return [{"method": "get_by_role",
-                 "arguments": [{"role": "textbox"}, {"name": name},
-                               {"exact": True}]}]
-    return None
+        ladder.append(("textbox", [
+            {"method": "get_by_role",
+             "arguments": [{"role": "textbox"}, {"name": name},
+                           {"exact": True}]},
+        ]))
+    return ladder
+
+
+def _fill_locator(el):
+    ladder = _fill_ladder(el)
+    return ladder[0][1] if ladder else None
 
 
 def _goto_url(url):
@@ -324,6 +443,7 @@ def _map_events(events, service):
     items = []
     notes = []
     produced = []
+    last_nav_elements = None
     for i, event in enumerate(events):
         index = None
         if not isinstance(event, dict):
@@ -331,9 +451,12 @@ def _map_events(events, service):
         else:
             etype = event.get("type")
             if etype == "navigation":
+                if isinstance(event.get("elements"), list):
+                    last_nav_elements = event["elements"]
                 index = _map_navigation(i, event, events, produced, items, notes)
             elif etype == "click":
-                index = _map_click(event, items, notes)
+                index = _map_click(event, items, notes,
+                                   page_elements=last_nav_elements)
             elif etype == "change":
                 index = _map_change(event, service, items, notes)
             elif etype == "download":
@@ -378,7 +501,7 @@ def _map_navigation(i, event, events, produced, items, notes):
     return len(items) - 1
 
 
-def _map_click(event, items, notes):
+def _map_click(event, items, notes, page_elements=None):
     """One click event: a click step from the element metadata, skipped
     inside challenge frames, deduplicated when repeated (double-click).
 
@@ -397,17 +520,20 @@ def _map_click(event, items, notes):
         return None
     if _clean_text(el.get("tag")).lower() in ("input", "textarea"):
         return None  # field-focus click: the following change is the step
-    methods = _click_methods(el)
-    if methods is None:
+    ladder = _click_ladder(el, page_elements=page_elements)
+    if not ladder:
         notes.append(f"click on <{el.get('tag') or '?'}> skipped (no locator candidate)")
         return None
+    methods = ladder[0][1]
     if methods[0]["method"] == "get_by_text" and \
             len(_clean_text(el.get("text"))) >= _CAPTURE_TEXT_CAP:
         return None  # container misclick: truncated text, not a real control
     if items and items[-1]["kind"] == "click" and items[-1]["methods"] == methods:
         return len(items) - 1  # double-click: the first identical step stays
-    items.append({"kind": "click", "methods": methods, "wrapped": False,
-                  "label": _label_of(el)})
+    items.append({"kind": "click", "methods": methods,
+                  "alternatives": [m for _tag, m in ladder],
+                  "ladder": ladder, "el": _el_summary(el),
+                  "wrapped": False, "label": _label_of(el)})
     return len(items) - 1
 
 
@@ -429,9 +555,11 @@ def _map_change(event, service, items, notes):
         return None
     label = _clean_text(el.get("label")) or _clean_text(el.get("name"))
     variable = _variable_for(el.get("label"))
-    locator = _fill_locator(el)
-    if variable is not None and locator is not None:
-        items.append({"kind": "fill", "methods": locator,
+    ladder = _fill_ladder(el)
+    if variable is not None and ladder:
+        items.append({"kind": "fill", "methods": ladder[0][1],
+                      "alternatives": [m for _tag, m in ladder],
+                      "ladder": ladder, "el": _el_summary(el),
                       "value": variable, "label": label})
     else:
         target = label or "the unlabeled form field"
@@ -557,7 +685,22 @@ def _login_block(preparations, submit, login, step_number):
         session_timeout_ms=login.get("session_timeout_ms"))
 
 
-def _append_item_steps(steps, items, step_number):
+def _record_candidates(candidates, step_num, item):
+    if candidates is None:
+        return
+    ladder = item.get("ladder") or []
+    el_meta = item.get("el") or {}
+    for rung_tag, rung_methods in ladder:
+        candidates.append({
+            "step": step_num,
+            "rung": rung_tag,
+            "source": "trainer",
+            "methods": rung_methods,
+            "el": el_meta,
+        })
+
+
+def _append_item_steps(steps, items, step_number, candidates=None):
     """Append the mapped items as steps (the trainer's step mapping core).
 
     ``goto``/``click`` items become plain steps (a ``wrapped`` item is the
@@ -573,11 +716,13 @@ def _append_item_steps(steps, items, step_number):
             description = f"Click {item['label']}" if item["label"] else "Click"
         elif item["kind"] == "fill":
             label = item["label"] or "the field"
-            steps.append({"step": step_number(),
+            n = step_number()
+            steps.append({"step": n,
                           "description": f"Fill {label}: {item['value']}",
                            "methods": item["methods"] + [{
                                "method": "fill",
                                "arguments": [{"value": item["value"]}]}]})
+            _record_candidates(candidates, n, item)
             continue
         else:  # waituser
             steps.append({"step": step_number(), "description": item["prompt"],
@@ -586,18 +731,25 @@ def _append_item_steps(steps, items, step_number):
             continue
         if item.get("wrapped"):
             outer_step = step_number()
-            inner = {"step": step_number(),
+            inner_step = step_number()
+            inner = {"step": inner_step,
                      "description": description, "methods": methods}
             steps.append({"step": outer_step,
                           "description": "Download the document.",
                           "methods": [{"method": "expect_download"}],
                           "steps": [inner]})
+            if item["kind"] == "click":
+                _record_candidates(candidates, inner_step, item)
         else:
-            steps.append({"step": step_number(),
+            n = step_number()
+            steps.append({"step": n,
                           "description": description, "methods": methods})
+            if item["kind"] == "click":
+                _record_candidates(candidates, n, item)
 
 
-def _build_steps(items, service, start_url, login=None, login_section=None):
+def _build_steps(items, service, start_url, login=None, login_section=None,
+                 candidates=None):
     """The step list: the ``goto`` skeleton, the mapped items, and the
     closing ``close`` (step numbers continue through the ``expect_download``
     nesting, as in the shipped recipes).
@@ -621,16 +773,16 @@ def _build_steps(items, service, start_url, login=None, login_section=None):
                                    "arguments": [{"url": url}]}]})
     if login_section is not None:
         start, end, preparations, submit = login_section
-        _append_item_steps(steps, items[:start], step_number)
+        _append_item_steps(steps, items[:start], step_number, candidates=candidates)
         steps.append(_login_block(preparations, submit, login, step_number))
-        _append_item_steps(steps, items[end:], step_number)
+        _append_item_steps(steps, items[end:], step_number, candidates=candidates)
     else:
         steps.append({"step": step_number(),
                       "description": "Manual login (pass any challenge).",
                       "methods": [{"method": "wait_user", "arguments": [{
                           "prompt": (f"{service}: log in manually (pass any "
                                      "challenge), then resume")}]}]})
-        _append_item_steps(steps, items, step_number)
+        _append_item_steps(steps, items, step_number, candidates=candidates)
     steps.append({"step": step_number(), "description": "Close the page.",
                   "methods": [{"method": "close"}]})
     return steps

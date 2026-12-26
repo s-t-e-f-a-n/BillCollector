@@ -119,7 +119,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   delivery**, green = **delivered**, red = **failed delivery (N)**)
   whose tooltip carries the raw internal state (`staged` / `published` /
   `consumed` / `failed`), and the per-row retry action is a labeled
-  **Retry** button (refresh icon + text) instead of an icon-only one.
+     **Retry** button (refresh icon + text) instead of an icon-only one.
+- The `/onboarding` Tasks step now updates its task rows in place instead
+  of clearing and rebuilding the whole list (NFR-3): adding or importing
+  a task appends its row, removing one drops its row, **Check vault
+  items** refreshes each row's readiness label in place, and a catalog
+  **Install** refreshes only the installed row's recipe cell - the rows
+  (and their toggles) keep their identity across all of it.
 - Recipe YAML serialization is unified: the capture trainer, the recipe
   editor's auto-fix actions (Use candidate, mark graceful, Prepend goto)
   and the doctor step splice now all emit the catalog's canonical style -

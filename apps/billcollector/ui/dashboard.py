@@ -44,7 +44,10 @@ Resume button uses), so a paused run can be resumed or **Stop**ped
 from the row without opening the session page. **Stop** is enabled
 while the run is running or paused (waiting). **Run filtered**
 enqueues all *enabled* tasks in the filtered set (the global semaphore
-serializes; skipped tasks are reported in a notify).
+serializes; skipped tasks are reported in a notify) and re-runs the
+page refresh immediately once the enqueued claims land (D5/NFR-1), so
+the rows' status badges follow without the ~2 s poll (the poll stays
+as the fallback for the Run rows the runner creates after the claim).
 
 D3.3 task management (``ui.tasks``): the toolbar **Add task** button
 opens the create dialog and a row **Edit** button opens the edit
@@ -1208,11 +1211,14 @@ def register_dashboard(db: Database, orchestrator: Orchestrator,
         table.on("rowclick", on_row_click,
                  js_handler="(event) => emit(event.detail)")
 
-        def on_run_filtered(_e) -> None:
+        async def on_run_filtered(_e) -> None:
             """Toolbar Run filtered: enqueue every *enabled*, non-omitted
             task in the filtered set (D3.2). The global semaphore serializes
             the runs; disabled, omitted, and already-active tasks are
-            skipped and reported."""
+            skipped and reported. D5/NFR-1: once the enqueued start_run
+            coroutines have claimed their tasks, the page refresh is
+            re-run immediately (below), so the rows' status badges follow
+            the new state without waiting for the ~2 s poll."""
             rows = build_rows(db, scheduler,
                               service=service_select.value or "All",
                               status=status_select.value or "All",
@@ -1243,6 +1249,13 @@ def register_dashboard(db: Database, orchestrator: Orchestrator,
                 ui.notify("Skipped: " + ", ".join(skipped), type="warning")
             if not enqueued and not skipped:
                 ui.notify("No tasks in the filtered set", type="warning")
+            if enqueued:
+                # The background start_run coroutines run to their first
+                # suspension on the next loop turn, and each claims its
+                # task (status -> running) before that suspension, so one
+                # yield lets every claim land before the refresh reads.
+                await asyncio.sleep(0)
+                refresh()
 
         run_filtered_btn.on("click", on_run_filtered)
 

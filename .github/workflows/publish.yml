@@ -31,7 +31,8 @@ jobs:
       # push, the branch name on workflow_dispatch), plus a `latest` alias on
       # tag pushes only. The semver tag type rejects the repo's `vX.Y` tags
       # (it requires full MAJOR.MINOR.PATCH), so the raw type carries the ref
-      # name verbatim.
+      # name verbatim - both the two-component `vX.Y` and the three-component
+      # `vX.Y.Z` release tag shapes.
       - name: Extract Docker metadata
         id: meta
         uses: docker/metadata-action@c299e40c65443455700f0fdfc63efafe5b349051 # v5

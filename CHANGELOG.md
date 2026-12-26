@@ -175,9 +175,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   digest of the recipe they executed (`Run.recipe_sha256`, additive
   migration), so a run is evidence only for the exact content it ran and the
   previous mtime-based "verified" heuristic is superseded. The `/recipes`
-  list shows the state in a new **State** column and the recipe editor header
-  carries the matching badge; the **Contribute / Push** verified-run gate
-  now requires a content-matched clean automatic run.
+   list shows the state in a new **State** column and the recipe editor header
+   carries the matching badge; the **Contribute / Push** verified-run gate
+   now requires a content-matched clean automatic run.
+- Version chip: three-component `vX.Y.Z` git tags are now classified as a
+  release build next to the two-component `vX.Y` shape — a build from tag
+  `v1.2.3` shows the neutral "Release v1.2.3" chip instead of the amber
+  "Not a release build" note.
 
 ### Fixed
 

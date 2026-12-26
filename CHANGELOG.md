@@ -11,6 +11,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- Structural training candidates and opt-in live proposal review hold:
+  - Added `get_by_id` to the closed recipe safety contract (`SAFETY_METHOD_ALLOWLIST`, `LOCATOR_METHODS`, `LOCATOR_TARGET_KEYS`, and `recipe-pw-schema.yaml`).
+  - Capture metadata now records element `id` and raw anchor `href` (sanitized in the trace alongside `el.url`).
+  - The manual-session trainer now emits a structural-first full ladder (`get_by_id` -> `a[href='...']` -> `get_by_role` with `filter(has_text)` + `first` disambiguation on ambiguous pages -> `get_by_label` -> `get_by_text`), exposes `train_recipe_candidates`, and keeps one top-rung locator per step in the proposal YAML.
+  - `locator_from_candidate` / `locator_test` now accept chain-capable `methods` candidates alongside the legacy `locatorType` + `arguments` form.
+  - Control protocol bumped to v4 with `review_proposal`; manual sessions offer an opt-in **Review proposal** hold (`pause_reason = "proposal_review"`) with live-testable candidate rows, read-only capture-time context elements, a best-effort `review_evidence.json` sidecar, and timeout mapped to the completed path.
 - The recipe catalog now carries optional run-evidence and country
   metadata: a one-click **Contribute / Push** writes `Verified-At` (the
   verified run's date) and `Verified-Recipe-Sha256` trailers bound to the

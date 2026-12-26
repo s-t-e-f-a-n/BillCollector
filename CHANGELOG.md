@@ -126,6 +126,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   items** refreshes each row's readiness label in place, and a catalog
   **Install** refreshes only the installed row's recipe cell - the rows
   (and their toggles) keep their identity across all of it.
+- The dashboard's **Run filtered** toolbar action now updates the table
+  immediately (NFR-1): once the enqueued tasks are claimed (status →
+  running), the page re-reads the rows right away, so the affected rows'
+  status badges follow the new state without waiting for the ~2 s poll,
+  which stays as the fallback for the run rows the runner creates after
+  the claim.
 - Recipe YAML serialization is unified: the capture trainer, the recipe
   editor's auto-fix actions (Use candidate, mark graceful, Prepend goto)
   and the doctor step splice now all emit the catalog's canonical style -

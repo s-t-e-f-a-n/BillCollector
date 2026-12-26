@@ -17,9 +17,10 @@ imports this module at package import, and the runner subprocess must stay
 lightweight.
 
 Display rules (locked with the user, see
-``.kilo/plans/1796416554661-version-chip-git-tag.md``):
+``.kilo/plans/completed/1796416554661-version-chip-git-tag.md``):
 
-- exact release tag ``vX.Y``  -> neutral, "Release vX.Y"
+- exact release tag ``vX.Y`` or ``vX.Y.Z``
+                              -> neutral, "Release vX.Y[.Z]"
 - ``<tag>-<N>-g<hash>``       -> amber, "N commits ahead of <tag>"
 - bare ``g<hash>`` / hash     -> amber, no release tag in history
 - ``dev``                     -> amber, no git version info
@@ -36,7 +37,7 @@ from collections.abc import Mapping
 from pathlib import Path
 
 #: Exact release tag shape (R1). Anything else is a non-release build.
-RELEASE_RE = re.compile(r"^v\d+\.\d+$")
+RELEASE_RE = re.compile(r"^v\d+\.\d+(\.\d+)?$")
 
 #: ``git describe`` output between tags: <tag>-<N>-g<hash>.
 _DESCRIPTIVE_RE = re.compile(r"^(.+)-(\d+)-g([0-9a-f]{1,40})$")

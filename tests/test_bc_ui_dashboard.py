@@ -884,6 +884,42 @@ async def test_run_filtered_respects_the_service_filter(user, testdb, tmp_path,
     assert not user.notify.contains("Run enqueued")
 
 
+async def test_run_filtered_refreshes_the_table_immediately(
+        user, testdb, tmp_path, monkeypatch):
+    """D5/NFR-1: the toolbar Run filtered re-runs the page refresh as
+    soon as the enqueued claims land - the enqueued row's status cell
+    turns ``running`` without waiting for the ~2 s poll (the poll stays
+    as the fallback for the Run row the runner creates after the
+    claim)."""
+    seed = _seed(testdb, tmp_path)
+    started = []
+
+    async def claim_start(self, task_id):
+        # The production start_run claims the task (status -> running)
+        # before its first await; the stub mirrors that so the immediate
+        # refresh has the new state to read.
+        started.append(task_id)
+        testdb.set_task_status(task_id, "running")
+        return True
+
+    monkeypatch.setattr(Orchestrator, "start_run", claim_start)
+    await _login(user, testdb)
+    await user.open("/")
+
+    user.find(marker="run-filtered").click()
+    await _wait(lambda: started == [seed["idle"]],
+                "Run (filtered) did not enqueue the idle task")
+    # The handler already re-read the rows (the first poll tick is ~2 s
+    # out): the enqueued task's status cell is live, and the rows that
+    # were already active are unchanged.
+    rows = {r["id"]: r for r in _table_rows(user)}
+    assert rows[seed["idle"]]["status"] == "running"
+    assert rows[seed["idle"]]["status_label"] == "running"
+    assert rows[seed["idle"]]["status_color"] == "blue"
+    assert rows[seed["running"]]["status_label"] == "running"
+    assert rows[seed["waiting"]]["status_label"] == "paused"
+
+
 async def test_toolbar_right_group_is_compact_and_ordered(user, testdb,
                                                           tmp_path):
     """Round 2 D3: the toolbar's right group is the set-consuming Run

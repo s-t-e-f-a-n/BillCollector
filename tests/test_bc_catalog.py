@@ -12,6 +12,7 @@ pattern, cf. ``test_bc_notify.py``). Each test gets a fresh temp DB
 import hashlib
 import json
 import sys
+from datetime import datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -631,3 +632,28 @@ def test_index_min_contributing_version(dirs, monkeypatch):
     entries, err, _ts, _stale = catalog.fetch_index_full(catalog.DEFAULT_CATALOG_URL)
     assert err is None and len(entries) == 1
     assert catalog.index_min_contributing_version(catalog.DEFAULT_CATALOG_URL) == "0.9.0"
+
+
+# -- verified_age (the recipe run-evidence staleness helper) -----------------
+
+def test_verified_age_missing_or_invalid_is_unverified():
+    assert catalog.verified_age({}) == (None, False)
+    assert catalog.verified_age({"verified_at": None}) == (None, False)
+    assert catalog.verified_age({"verified_at": "garbage"}) == (None, False)
+    assert catalog.verified_age({"verified_at": 123}) == (None, False)
+
+
+def test_verified_age_fresh_is_not_stale():
+    recent = (datetime.now().date() - timedelta(days=30)).strftime("%Y-%m-%d")
+    assert catalog.verified_age({"verified_at": recent}) == (recent, False)
+
+
+def test_verified_age_stale_past_the_threshold():
+    stale_date = (datetime.now().date() - timedelta(
+        days=catalog.VERIFIED_STALE_DAYS + 1)).strftime("%Y-%m-%d")
+    assert catalog.verified_age({"verified_at": stale_date}) == \
+        (stale_date, True)
+    # Exactly at the threshold it is still fresh (strictly older wins).
+    boundary = (datetime.now().date() - timedelta(
+        days=catalog.VERIFIED_STALE_DAYS)).strftime("%Y-%m-%d")
+    assert catalog.verified_age({"verified_at": boundary}) == (boundary, False)

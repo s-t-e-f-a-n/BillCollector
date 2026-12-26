@@ -228,6 +228,73 @@ def test_apply_contribution_new_entry_is_alphabetical_with_key_order():
     assert entry["updated"] == datetime.now().strftime("%Y-%m-%d")
 
 
+def test_apply_contribution_new_entry_optional_keys_trailing_order():
+    new, is_new = gitcommit.apply_contribution(
+        {"recipes": []}, service="bge", name="BGE", description="d",
+        sha256="c" * 64,
+        source="https://github.com/acme/recipes/tree/main",
+        country="US", verified_at="2026-12-25", verified_by="community")
+    assert is_new is True
+    entry = new["recipes"][0]
+    assert list(entry.keys()) == list(gitcommit.INDEX_KEY_ORDER) + [
+        "country", "verified_at", "verified_by"]
+    assert entry["country"] == "US"
+    assert entry["verified_at"] == "2026-12-25"
+    assert entry["verified_by"] == "community"
+
+
+def test_apply_contribution_none_optional_keys_stay_absent():
+    new, _ = gitcommit.apply_contribution(
+        {"recipes": []}, service="bge", name="BGE", description="d",
+        sha256="c" * 64,
+        source="https://github.com/acme/recipes/tree/main")
+    entry = new["recipes"][0]
+    for key in ("country", "verified_at", "verified_by"):
+        assert key not in entry
+
+
+def test_apply_contribution_update_preserves_unset_optional_keys():
+    index = {"recipes": [{
+        "service": "coned", "name": "ConEd", "description": "d",
+        "sha256": "a" * 64, "version": "1", "origin": "community",
+        "updated": "2026-12-01", "source": "s",
+        "country": "US", "verified_at": "2026-01-01",
+        "verified_by": "community"}]}
+    new, is_new = gitcommit.apply_contribution(
+        index, service="coned", name="n", description="d",
+        sha256="f" * 64, source="s")
+    assert is_new is False
+    entry = new["recipes"][0]
+    # An older caller's Nones must not clear the existing keys.
+    assert entry["country"] == "US"
+    assert entry["verified_at"] == "2026-01-01"
+    assert entry["verified_by"] == "community"
+
+
+def test_apply_contribution_update_overrides_set_optional_keys():
+    index = {"recipes": [{
+        "service": "coned", "name": "ConEd", "description": "d",
+        "sha256": "a" * 64, "version": "1", "origin": "community",
+        "updated": "2026-12-01", "source": "s",
+        "country": "US", "verified_at": "2026-01-01"}]}
+    new, _ = gitcommit.apply_contribution(
+        index, service="coned", name="n", description="d",
+        sha256="f" * 64, source="s",
+        country="DE", verified_at="2026-12-25", verified_by="stefan")
+    entry = new["recipes"][0]
+    assert entry["country"] == "DE"
+    assert entry["verified_at"] == "2026-12-25"
+    assert entry["verified_by"] == "stefan"
+
+
+def test_verified_date_keeps_the_date_and_rejects_garbage():
+    assert gitcommit._verified_date("2026-12-25 10:00:00") == "2026-12-25"
+    assert gitcommit._verified_date("2026-12-25") == "2026-12-25"
+    assert gitcommit._verified_date(None) is None
+    assert gitcommit._verified_date("") is None
+    assert gitcommit._verified_date("garbage") is None
+
+
 # -- derive_contribution_meta (pure) ------------------------------------------
 
 def test_derive_contribution_meta_from_first_block_and_top_level():
@@ -537,6 +604,63 @@ def test_contribute_pr_reuses_an_existing_open_pr(monkeypatch, tmp_path):
     assert ok is True
     assert out == "https://github.com/acme/recipes/pull/9"
     assert e2e["calls"]["post"] is None  # no duplicate PR
+
+
+def test_contribute_pr_writes_optional_keys_and_evidence_trailers(
+        monkeypatch, tmp_path):
+    """A verified contribution (verified_at + country): the index entry
+    gains the optional catalog keys (verified_at stored as its date,
+    verified_by defaulted to community), and the commit message and the
+    PR body carry both evidence trailers (the recipes repo's
+    pr-evidence-gate reads them to report verified)."""
+    e2e = _e2e(monkeypatch, tmp_path, _seed_entries())
+    bare, calls = e2e["bare"], e2e["calls"]
+    recipe = _recipe_path(tmp_path, "coned")
+    ok, out = gitcommit.contribute_recipe_pr(
+        "coned", recipe, None,
+        verified_at="2026-12-25 10:00:00", country="US",
+        bc_version="v0.9-6-g7d1f848", schema_version=1,
+        repo_url=CONTRIB_URL, base_branch="main")
+    assert ok is True, out
+
+    branch = "recipe/coned-" + datetime.now().strftime("%Y%m%d")
+    msg = _git(bare, "log", "-1", "--format=%B", branch)
+    sha = hashlib.sha256(recipe.read_bytes()).hexdigest()
+    assert "Verified-At: 2026-12-25 10:00:00" in msg
+    assert f"Verified-Recipe-Sha256: {sha}" in msg
+
+    index = json.loads(_git(bare, "show", f"{branch}:index.json"))
+    entry = index["recipes"][0]
+    assert entry["country"] == "US"
+    assert entry["verified_at"] == "2026-12-25"  # the date, not the stamp
+    assert entry["verified_by"] == "community"  # defaulted
+
+    body = calls["post"]["json"]["body"]
+    assert "Verified-At: 2026-12-25 10:00:00" in body
+    assert f"Verified-Recipe-Sha256: {sha}" in body
+
+
+def test_contribute_pr_without_evidence_omits_trailers_and_optional_keys(
+        monkeypatch, tmp_path):
+    e2e = _e2e(monkeypatch, tmp_path, _seed_entries())
+    bare, calls = e2e["bare"], e2e["calls"]
+    recipe = _recipe_path(tmp_path, "coned")
+    ok, out = gitcommit.contribute_recipe_pr(
+        "coned", recipe, None,
+        bc_version="v0.9-6-g7d1f848", schema_version=1,
+        repo_url=CONTRIB_URL, base_branch="main")
+    assert ok is True, out
+
+    branch = "recipe/coned-" + datetime.now().strftime("%Y%m%d")
+    msg = _git(bare, "log", "-1", "--format=%B", branch)
+    assert "Verified-At" not in msg
+    assert "Verified-Recipe-Sha256" not in msg
+
+    index = json.loads(_git(bare, "show", f"{branch}:index.json"))
+    entry = index["recipes"][0]
+    for key in ("country", "verified_at", "verified_by"):
+        assert key not in entry
+    assert "Verified-Recipe-Sha256" not in calls["post"]["json"]["body"]
 
 
 if __name__ == "__main__":

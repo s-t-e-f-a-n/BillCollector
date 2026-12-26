@@ -186,15 +186,26 @@ FETCHED_AT = "2026-12-10T08:00:00+00:00"
 
 
 def _entry(key: str, name: str = None, sha: str = None,
-           version: str = "1", origin: str = "community") -> dict:
-    """One catalog index entry (Design contract section 2 of the plan)."""
-    return {
+           version: str = "1", origin: str = "community",
+           country: str = None, verified_at: str = None,
+           verified_by: str = None) -> dict:
+    """One catalog index entry (Design contract section 2 of the plan),
+    with the optional run-evidence keys (country / verified_at /
+    verified_by) when given."""
+    entry = {
         "service": key,
         "name": name or key.replace("_", " "),
         "sha256": sha or "0" * 64,
         "version": version,
         "origin": origin,
     }
+    if country is not None:
+        entry["country"] = country
+    if verified_at is not None:
+        entry["verified_at"] = verified_at
+    if verified_by is not None:
+        entry["verified_by"] = verified_by
+    return entry
 
 
 def _sha(text: str) -> str:
@@ -725,6 +736,63 @@ async def test_filter_origin_pinned_needs_the_catalog_pin(
     state = _el(user, "recipe-filter-state")
     state.set_value("published")
     assert [r["key"] for r in _table_rows(user)] == ["svc-a"]
+
+
+async def test_country_filter_verified_badges_and_rerecord_hint(
+        user, testdb, tmp_path, monkeypatch):
+    """The optional catalog evidence keys (run-evidence tiers 3/4):
+    entries with ``country`` feed the Country filter select (the distinct
+    codes, sorted) and the rows; the inspector shows the country badge
+    and the verified date (amber + the stale note past the 180-day
+    threshold); and a pinned recipe whose newest conclusive run failed
+    offers the re-record and re-contribute hint."""
+    from datetime import datetime, timedelta
+
+    recent = (datetime.now().date() - timedelta(days=30)).strftime("%Y-%m-%d")
+    text_a = _recipe("svc-a")
+    _stub_fetch(monkeypatch, entries=[
+        _entry("svc-a", sha=_sha(text_a), country="US",
+               verified_at="2026-01-01"),  # stale
+        _entry("svc-b", sha=_sha(BROKEN), country="DE",
+               verified_at=recent),
+    ])
+    recipe_dir = _seed_files(tmp_path, monkeypatch, broken={"svc-b"})
+    _seed_tasks(testdb, recipe_dir)
+    await _login(user, testdb)
+    await user.open("/recipes")
+    await user.should_see(kind=ui.table, retries=10)
+
+    rows = {r["key"]: r for r in _table_rows(user)}
+    assert rows["svc-a"]["country"] == "US"
+    assert rows["svc-a"]["verified_date"] == "2026-01-01"
+    assert rows["svc-a"]["verified_stale"] is True
+    assert rows["svc-b"]["country"] == "DE"
+    assert rows["svc-b"]["verified_stale"] is False
+    assert rows["svc-b"]["file_origin"] == "pinned"
+    assert rows["svc-c"]["country"] is None
+
+    country = _el(user, "recipe-filter-country")
+    assert country.options == ["all", "DE", "US"]
+    country.set_value("US")
+    assert [r["key"] for r in _table_rows(user)] == ["svc-a"]
+    country.set_value("DE")
+    assert [r["key"] for r in _table_rows(user)] == ["svc-b"]
+    country.set_value("all")
+
+    table = user.find(kind=ui.table)
+    # The stale verified date in the inspector (svc-a).
+    table.trigger("rowclick", {"key": "svc-a"})
+    await user.should_see(marker="recipe-inspector-verified")
+    assert _el(user, "recipe-inspector-country").text == "US"
+    assert _el(user, "recipe-inspector-verified").text == \
+        "verified 2026-01-01 by community — not re-verified in a while"
+
+    # The fresh verified date + the Tier-4 re-record hint (svc-b).
+    table.trigger("rowclick", {"key": "svc-b"})
+    await user.should_see(marker="recipe-inspector-rerecord-hint")
+    assert _el(user, "recipe-inspector-country").text == "DE"
+    assert _el(user, "recipe-inspector-verified").text == \
+        f"verified {recent} by community"
 
 
 def test_row_body_dispatches_rowclick_and_guards_links():

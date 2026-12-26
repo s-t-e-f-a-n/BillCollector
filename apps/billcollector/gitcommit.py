@@ -141,9 +141,44 @@ def redact(text: str, *secrets: str) -> str:
     return out
 
 
+def _verified_date(verified_at: str | None) -> str | None:
+    """The ``YYYY-MM-DD`` date prefix of a ``Verified-At`` value.
+
+    The index ``verified_at`` key stores the date while the PR trailer
+    keeps the full timestamp; the app passes ``str(run["started_at"])``
+    (``YYYY-MM-DD HH:MM:SS``). Returns ``None`` when there is no value or
+    no leading date, so a garbage timestamp never reaches the index."""
+    if not verified_at:
+        return None
+    head = str(verified_at).strip()[:10]
+    try:
+        return datetime.strptime(head, "%Y-%m-%d").strftime("%Y-%m-%d")
+    except (TypeError, ValueError):
+        return None
+
+
+def _optional_entry_keys(country: str | None,
+                         verified_at: str | None,
+                         verified_by: str | None) -> dict:
+    """The non-``None`` optional index keys (``country`` / ``verified_at``
+    / ``verified_by``) in their trailing order, or ``{}`` when none are
+    set (the keys stay absent so older apps that ignore extra keys are
+    unaffected)."""
+    keys = {}
+    for key, value in (("country", country),
+                       ("verified_at", verified_at),
+                       ("verified_by", verified_by)):
+        if value is not None:
+            keys[key] = value
+    return keys
+
+
 def apply_contribution(index: dict, *, service: str, name: str,
                        description: str, sha256: str,
-                       source: str) -> tuple[dict, bool]:
+                       source: str,
+                       country: str | None = None,
+                       verified_at: str | None = None,
+                       verified_by: str | None = None) -> tuple[dict, bool]:
     """The ``index.json`` update for a contribution (pure - the input
     is not modified).
 
@@ -153,11 +188,18 @@ def apply_contribution(index: dict, *, service: str, name: str,
     preserved as-is. A new entry is inserted alphabetically by
     ``service`` with the exact :data:`INDEX_KEY_ORDER` key order,
     ``version`` "1", ``origin`` "community" (D11) and ``source`` set
-    to the pushed branch URL (D3). Returns ``(new_index, is_new)``."""
+    to the pushed branch URL (D3). Returns ``(new_index, is_new)``.
+
+    ``country`` / ``verified_at`` / ``verified_by`` are the optional
+    catalog keys (the country the service operates in, the date of the
+    verified run, and who verified it): each is written only when it is
+    ``None``-less, appended after the contract keys, and - on an update -
+    left untouched when ``None`` so an older caller can't clear them."""
     recipes_list = [dict(entry)
                     for entry in (index or {}).get("recipes", [])
                     if isinstance(entry, dict)]
     today = datetime.now().strftime("%Y-%m-%d")
+    optional = _optional_entry_keys(country, verified_at, verified_by)
     for entry in recipes_list:
         if entry.get("service") == service:
             try:
@@ -167,6 +209,7 @@ def apply_contribution(index: dict, *, service: str, name: str,
             entry["sha256"] = sha256
             entry["version"] = bumped
             entry["updated"] = today
+            entry.update(optional)
             new_index = dict(index or {})
             new_index["recipes"] = recipes_list
             return new_index, False
@@ -180,6 +223,7 @@ def apply_contribution(index: dict, *, service: str, name: str,
         ("updated", today),
         ("source", source),
     )}
+    entry.update(optional)
     for pos, existing in enumerate(recipes_list):
         if str(existing.get("service", "")) > service:
             recipes_list.insert(pos, entry)
@@ -312,6 +356,8 @@ def contribute_recipe_pr(
     run_id: int | None,
     *,
     verified_at: str | None = None,
+    country: str | None = None,
+    verified_by: str | None = None,
     bc_version: str | None = None,
     schema_version: int | None = None,
     repo_url: str,
@@ -332,7 +378,20 @@ def contribute_recipe_pr(
     ``(False, redacted tail)`` for any blocked step. ``run_id`` is
     accepted for the call-site contract (the bare local run id no
     longer reaches upstream text); ``on_progress`` optionally reports
-    the phase (``cloning`` / ``validating`` / ``pushing``)."""
+    the phase (``cloning`` / ``validating`` / ``pushing``).
+
+    When ``verified_at`` is set (a clean verified run exists), the commit
+    and PR body carry both evidence trailers - ``Verified-At: <timestamp>``
+    and ``Verified-Recipe-Sha256: <sha>`` (the sha of the recipe bytes
+    being pushed) - so the recipes repo's ``pr-evidence-gate`` reports
+    ``verified`` for the PR. ``country`` / ``verified_at`` (stored as its
+    ``YYYY-MM-DD`` date) / ``verified_by`` are written to the index entry
+    when provided (the optional catalog keys). A ``verified_at`` claim is
+    by construction a clean community run (the ``verified_run`` gate is
+    mandatory), so ``verified_by`` defaults to ``"community"`` when it is
+    set and ``verified_by`` is left unset."""
+    if verified_at and verified_by is None:
+        verified_by = "community"
     token = github_token()
     if not token:
         return False, (
@@ -389,7 +448,10 @@ def contribute_recipe_pr(
         sha = hashlib.sha256(recipe_bytes).hexdigest()
         new_index, is_new = apply_contribution(
             index, service=service, name=name, description=description,
-            sha256=sha, source=branch_url)
+            sha256=sha, source=branch_url,
+            country=country,
+            verified_at=_verified_date(verified_at),
+            verified_by=verified_by)
         (clone_dir / "index.json").write_text(
             json.dumps(new_index, indent=2, ensure_ascii=False) + "\n",
             encoding="utf-8")
@@ -409,6 +471,7 @@ def contribute_recipe_pr(
         ]
         if verified_at:
             trailers.append(f"Verified-At: {verified_at}")
+            trailers.append(f"Verified-Recipe-Sha256: {sha}")
         trailer_block = "\n".join(trailers)
         subject = (f"recipe({service}): add recipe" if is_new
                    else f"recipe({service}): update recipe")

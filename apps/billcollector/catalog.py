@@ -157,6 +157,31 @@ def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+# A catalog ``verified_at`` older than this many days is "stale" (the
+# portal may have changed since the last verified run): the UI shows an
+# amber note, it is never a hard block.
+VERIFIED_STALE_DAYS = 180
+
+
+def verified_age(entry: dict) -> tuple[str | None, bool]:
+    """The ``(verified_at, stale)`` pair for a catalog entry.
+
+    ``verified_at`` is the entry's ``YYYY-MM-DD`` date (``None`` when the
+    key is missing or not a date); ``stale`` is True when that date is
+    more than :data:`VERIFIED_STALE_DAYS` days in the past. Missing and
+    invalid values both yield ``(None, False)`` - a recipe without
+    evidence is simply unverified, not stale."""
+    value = entry.get("verified_at")
+    if not isinstance(value, str):
+        return None, False
+    try:
+        when = datetime.strptime(value.strip(), "%Y-%m-%d")
+    except ValueError:
+        return None, False
+    age_days = (datetime.now(timezone.utc).date() - when.date()).days
+    return when.strftime("%Y-%m-%d"), age_days > VERIFIED_STALE_DAYS
+
+
 def _read_cache(url):
     """The cached ``(payload, fetched_at)`` for exactly ``url``, or
     ``(None, None)``: a missing or corrupt cache file, or a cache of

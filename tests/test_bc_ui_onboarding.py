@@ -30,6 +30,12 @@ dashboard tests); the run row is created by the runner itself, so the
 live-session link appears once the row exists (bounded poll, the
 fallback status when the bound is exhausted) and **Skip and run later**
 keeps the wizard completable without a run.
+
+Restructured 2026-12-25, Phase 4 item 3 (NFR-3): the Tasks step updates
+its rows in place instead of clearing and rebuilding the whole box -
+the NFR-3 tests pin the element identity of the rows' widgets across a
+task toggle, a vault-item check, a task add, an INI re-import, and a
+catalog install (which refreshes only the installed row's recipe cell).
 """
 
 import asyncio
@@ -958,6 +964,181 @@ async def test_add_auto_task_without_start_url_keeps_it_none(
     assert task is not None
     assert task["mode"] == "auto"
     assert task["start_url"] is None
+
+
+# ---- NFR-3: row-scoped updates (Tasks step) ---------------------------------
+
+async def test_toggle_updates_the_row_in_place(user, onboarding, testdb,
+                                               monkeypatch):
+    """NFR-3: toggling a task writes the DB + scheduler but never
+    rebuilds its row: the toggle and readiness label keep their element
+    identity (and so do the other rows' widgets)."""
+    synced = []
+    monkeypatch.setattr(TaskScheduler, "sync_task",
+                        lambda self, task_id: synced.append(task_id))
+    first = testdb.create_task("onb-n3-a", "u1", enabled=False,
+                               cron="0 0 1 * *")
+    second = testdb.create_task("onb-n3-b", "u2", enabled=False,
+                                cron="0 0 1 * *")
+    await _login(user, testdb)
+    await user.open("/onboarding")
+
+    (toggle,) = user.find(marker=f"onb-toggle-{first}").elements
+    (readiness,) = user.find(marker=f"onb-readiness-{first}").elements
+    (other_toggle,) = user.find(marker=f"onb-toggle-{second}").elements
+
+    toggle.value = True
+
+    assert testdb.get_task(first)["enabled"] == 1
+    assert synced == [first]
+    assert user.notify.contains("Task onb-n3-a / u1 enabled")
+    # The row was updated in place: the same element objects survive.
+    assert user.find(marker=f"onb-toggle-{first}").elements == {toggle}
+    assert user.find(marker=f"onb-readiness-{first}").elements == {readiness}
+    assert user.find(marker=f"onb-toggle-{second}").elements == {other_toggle}
+
+
+async def test_check_all_refreshes_the_rows_in_place(user, onboarding,
+                                                     testdb, monkeypatch):
+    """NFR-3: "Check vault items" refreshes each row's readiness label
+    in place (set_text + class replace): the rows' widgets keep their
+    element identity, no rows are added or removed."""
+    monkeypatch.setenv("BW_API_URL", VAULT_URL)
+    monkeypatch.delenv("BW_API_HOST", raising=False)
+    monkeypatch.setattr(onb, "bitwarden_api_check_status",
+                        lambda url: (True, "unlocked"))
+    monkeypatch.setattr(onb, "vault_item_check",
+                        lambda *a, **k: {"state": "ok", "match_count": 1})
+    first = testdb.create_task("onb-n3-c", "u1", enabled=True)
+    second = testdb.create_task("onb-n3-d", "u2", enabled=True)
+    await _login(user, testdb)
+    await user.open("/onboarding")
+
+    (readiness,) = user.find(marker=f"onb-readiness-{first}").elements
+    (toggle,) = user.find(marker=f"onb-toggle-{first}").elements
+    (other_readiness,) = user.find(marker=f"onb-readiness-{second}").elements
+    assert readiness.text == "vault: not checked"
+
+    user.find(marker="onb-check-all").click()
+
+    assert user.find(marker=f"onb-readiness-{first}").elements == \
+        {readiness}
+    assert readiness.text == "vault item OK"
+    assert user.find(marker=f"onb-readiness-{second}").elements == \
+        {other_readiness}
+    assert other_readiness.text == "vault item OK"
+    assert user.find(marker=f"onb-toggle-{first}").elements == {toggle}
+
+
+async def test_add_task_appends_a_row_without_rebuilding_the_others(
+        user, onboarding, testdb, monkeypatch):
+    """NFR-3: adding a task appends its row (and removes the "no tasks"
+    placeholder) without rebuilding the existing rows: their widgets
+    keep their element identity."""
+    monkeypatch.setattr(TaskScheduler, "sync_task",
+                        lambda self, task_id: None)
+    await _login(user, testdb)
+    await user.open("/onboarding")
+
+    assert not _marker_absent(user, "onb-no-tasks")
+
+    (service_input,) = user.find(marker="onb-task-service").elements
+    (user_input,) = user.find(marker="onb-task-user").elements
+    service_input.value = "onb-n3-e"
+    user_input.value = "u1"
+    user.find(marker="onb-add-task").click()
+
+    first = testdb.get_task_by_service_user("onb-n3-e", "u1")
+    assert first is not None
+    assert _marker_absent(user, "onb-no-tasks")
+    (first_toggle,) = user.find(marker=f"onb-toggle-{first['id']}").elements
+    (first_readiness,) = user.find(
+        marker=f"onb-readiness-{first['id']}").elements
+
+    service_input.value = "onb-n3-f"
+    user_input.value = "u2"
+    user.find(marker="onb-add-task").click()
+    second = testdb.get_task_by_service_user("onb-n3-f", "u2")
+    assert second is not None
+
+    # The first row survived the second add (element identity).
+    assert user.find(marker=f"onb-toggle-{first['id']}").elements == \
+        {first_toggle}
+    assert user.find(marker=f"onb-readiness-{first['id']}").elements == \
+        {first_readiness}
+    assert not _marker_absent(user, f"onb-toggle-{second['id']}")
+    assert _marker_absent(user, "onb-no-tasks")
+
+
+async def test_import_appends_rows_without_rebuilding_the_existing(
+        user, onboarding, testdb, tmp_path, monkeypatch):
+    """NFR-3: an INI re-import adds only the missing pairs and appends
+    their rows; the rows from the first import keep their element
+    identity."""
+    ini = tmp_path / "n3.ini"
+    cp = configparser.ConfigParser()
+    cp["Playwright"] = {"onb-n3-g": "u1", "onb-n3-h": "u2"}
+    with ini.open("w") as fh:
+        cp.write(fh)
+    monkeypatch.setattr(config, "INI_FILES", (ini,))
+    await _login(user, testdb)
+    await user.open("/onboarding")
+
+    user.find(marker="onb-import-ini").click()
+    first = testdb.get_task_by_service_user("onb-n3-g", "u1")
+    (first_toggle,) = user.find(marker=f"onb-toggle-{first['id']}").elements
+    (first_readiness,) = user.find(
+        marker=f"onb-readiness-{first['id']}").elements
+
+    cp = configparser.ConfigParser()
+    cp["Playwright"] = {"onb-n3-g": "u1", "onb-n3-h": "u2",
+                        "onb-n3-i": "u3"}
+    with ini.open("w") as fh:
+        cp.write(fh)
+    user.find(marker="onb-import-ini").click()
+
+    third = testdb.get_task_by_service_user("onb-n3-i", "u3")
+    assert third is not None
+    assert user.notify.contains("INI import: 1 task(s) added")
+    assert user.find(marker=f"onb-toggle-{first['id']}").elements == \
+        {first_toggle}
+    assert user.find(marker=f"onb-readiness-{first['id']}").elements == \
+        {first_readiness}
+    assert not _marker_absent(user, f"onb-toggle-{third['id']}")
+
+
+async def test_install_refreshes_only_the_installed_row(
+        user, onboarding, testdb, tmp_path, monkeypatch):
+    """NFR-3: a catalog install refreshes only the installed row's
+    recipe cell; the other row (and the installed row's own toggle and
+    readiness label) keeps its element identity."""
+    _empty_recipe_dir(tmp_path, monkeypatch)
+    install_calls = _fake_install(monkeypatch)
+    _stub_fetch(monkeypatch, entries=[_entry("onb-n3-j"),
+                                      _entry("onb-n3-k")])
+    first = testdb.create_task("onb-n3-j", "u1", enabled=True)
+    second = testdb.create_task("onb-n3-k", "u2", enabled=True)
+
+    await _login(user, testdb)
+    await user.open("/onboarding")
+
+    (other_install,) = user.find(marker=f"onb-install-{second}").elements
+    (toggle,) = user.find(marker=f"onb-toggle-{first}").elements
+    (readiness,) = user.find(marker=f"onb-readiness-{first}").elements
+
+    user.find(marker=f"onb-install-{first}").click()
+    await _wait(lambda: _marker_absent(user, f"onb-install-{first}"),
+                "the installed row's recipe cell did not refresh")
+    await user.should_not_see(
+        content="recipe-pw__onb-n3-j.yaml (missing)")
+
+    assert [e["service"] for e in install_calls] == ["onb-n3-j"]
+    # Only the installed row's recipe cell changed: the other row's
+    # widgets (and this row's toggle / readiness) are the same objects.
+    assert user.find(marker=f"onb-install-{second}").elements == \
+        {other_install}
+    assert user.find(marker=f"onb-toggle-{first}").elements == {toggle}
+    assert user.find(marker=f"onb-readiness-{first}").elements == {readiness}
 
 
 # ---- O3: First run step -----------------------------------------------------

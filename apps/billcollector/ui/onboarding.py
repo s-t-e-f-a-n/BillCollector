@@ -31,8 +31,11 @@ steps that remain after the password was set on ``/login``:
   create it as a manual task (Mode = manual, Start URL) or author a
   recipe") - O2. Manual-mode tasks get neither (their recipe is not
   required, the same auto-only rule as the missing-recipe warning). A
-   disabled or unreachable catalog degrades soft: the local rows always
-   render (the D3 hard guarantee).
+    disabled or unreachable catalog degrades soft: the local rows always
+    render (the D3 hard guarantee). Rows update in place (NFR-3): adding
+    or importing a task appends its row, a catalog install refreshes
+    only that row's recipe cell, and a vault-item check refreshes each
+    row's readiness label - the task box is never cleared and rebuilt.
 - **First run** (O3) - pick one of the enabled tasks (default: the first
    enabled) and **Run now** (the same enqueue path the dashboard's row
    button uses, ``orchestrator.start_run``). The run is watched live on
@@ -255,6 +258,14 @@ def register_onboarding(db: Database, orchestrator: Orchestrator,
                 # The states carry the match state only, never credential
                 # values (the vault_item_check contract).
                 readiness = {}
+                # NFR-3 (row-scoped updates): the live task rows, keyed
+                # by task id. render_tasks() reconciles this registry -
+                # appending a row for a new task, dropping the row of a
+                # vanished one, and refreshing the readiness labels of
+                # the remaining rows - instead of clearing and rebuilding
+                # the whole box.
+                task_rows: dict = {}
+                no_tasks_label = None
 
                 def readiness_text(task, check):
                     """Actionable label text + color class for one state."""
@@ -276,141 +287,175 @@ def register_onboarding(db: Database, orchestrator: Orchestrator,
                     return ("vault unreachable: fix the URL in the Vault "
                             "step", "text-rose-400")
 
-                def render_tasks() -> None:
-                    tasks_box.clear()
+                def refresh_recipe_cell(task, row) -> None:
+                    """Rebuild one row's recipe cell in place (NFR-3):
+                    the recipe name with its (missing) marker, and - for
+                    an auto-mode task whose recipe is missing - either
+                    the catalog Install offer or the manual-mode hint.
+                    Manual-mode tasks run without a recipe (the session
+                    is the authoring path), so the O2 install/hint is
+                    auto-only (the same rule as the missing-recipe
+                    warning in on_add_task)."""
+                    row["recipe"].clear()
+                    with row["recipe"]:
+                        recipe = config.recipe_path_for(task["service"])
+                        ui.label(
+                            recipe.name
+                            + ("" if recipe.exists() else " (missing)")
+                        ).classes("text-slate-400")
+                        if not recipe.exists() \
+                                and (task["mode"] or "auto") != "manual":
+                            entry = by_key.get(
+                                task["service"].lower().replace(" ", "_"))
+                            if entry is not None:
+                                # O2: the catalog lists this service -
+                                # offer the full install gate in a worker
+                                # thread; once the file exists only this
+                                # row's recipe cell is refreshed (NFR-3).
+                                async def on_install(
+                                        _e=None,
+                                        entry=entry) -> None:
+                                    ok, error = await asyncio.to_thread(
+                                        catalog.install, db, entry)
+                                    if ok:
+                                        ui.notify(
+                                            "Recipe installed from the "
+                                            "catalog"
+                                            + (f" ({error})"
+                                               if error else ""),
+                                            type="warning"
+                                            if error else "positive")
+                                        fresh = db.get_task(task["id"])
+                                        live = task_rows.get(task["id"])
+                                        if fresh is not None \
+                                                and live is not None:
+                                            refresh_recipe_cell(fresh,
+                                                                live)
+                                    else:
+                                        ui.notify(
+                                            (error or "install "
+                                             "failed").split("\n")[0],
+                                            type="negative")
+                                install_btn = ui.button(
+                                    "Install",
+                                    icon="download") \
+                                    .props("flat dense") \
+                                    .classes("text-xs") \
+                                    .mark(
+                                        f"onb-install-{task['id']}")
+                                install_btn.on("click", on_install)
+                            elif url is not None:
+                                # O2: the index lists no entry (a
+                                # successful fetch), or the fetch itself
+                                # failed - the manual-mode hint is the
+                                # actionable fallback (the D3 hard
+                                # guarantee: the local rows always render).
+                                hint_prefix = (
+                                    f"no catalog recipe for "
+                                    f"{task['service']}: "
+                                    if cat_error is None
+                                    else
+                                    "catalog unavailable: ")
+                                ui.label(
+                                    hint_prefix
+                                    + "create it as a manual "
+                                    "task (Mode = manual, "
+                                    "Start URL) or author a "
+                                    "recipe"
+                                ).classes(
+                                    "text-xs text-slate-400"
+                                ).mark(
+                                    f"onb-recipe-hint-{task['id']}")
+
+                def refresh_readiness(task, row) -> None:
+                    """Refresh one row's vault-readiness label in place
+                    (NFR-3: the row - and the box - is never rebuilt)."""
+                    check = readiness.get(task["id"])
+                    if check is None:
+                        text, css = ("vault: not checked",
+                                     "text-slate-400")
+                    else:
+                        text, css = readiness_text(task, check)
+                    row["readiness"].set_text(text)
+                    row["readiness"].classes(replace=f"w-72 text-sm {css}")
+
+                def make_task_row(task) -> None:
+                    """Build one task row inside tasks_box and register
+                    its widgets (NFR-3: afterwards the row is only ever
+                    updated in place, never rebuilt)."""
                     with tasks_box:
-                        tasks = db.list_tasks()
-                        if not tasks:
+                        with ui.row().classes(
+                                "w-full items-center gap-3") as row_el:
                             ui.label(
+                                f"#{task['id']} · {task['service']} / "
+                                f"{task['user'] or '—'}"
+                            ).classes("w-56")
+                            ui.label(task["cron"] or "—") \
+                                .classes("w-32 text-slate-400")
+                            row = {
+                                "row": row_el,
+                                "recipe": ui.column().classes("w-64 gap-0"),
+                                "readiness": ui.label("vault: not checked")
+                                    .classes("w-72 text-sm text-slate-400")
+                                    .mark(f"onb-readiness-{task['id']}"),
+                            }
+                            task_rows[task["id"]] = row
+                            refresh_recipe_cell(task, row)
+                            refresh_readiness(task, row)
+                            toggle = ui.switch(
+                                value=bool(task["enabled"])) \
+                                .mark(f"onb-toggle-{task['id']}")
+
+                            def on_toggle(
+                                    _e=None, task_id=task["id"],
+                                    toggle=toggle) -> None:
+                                fresh = db.get_task(task_id)
+                                if fresh is None:
+                                    return
+                                enabled = int(bool(toggle.value))
+                                db.update_task(task_id, enabled=enabled)
+                                scheduler.sync_task(task_id)
+                                # The page has no pill: mark the cached
+                                # check stale (the next page load
+                                # re-checks the network parts).
+                                setup_check.mark_stale()
+                                state = ("enabled"
+                                         if enabled else "disabled")
+                                ui.notify(
+                                    f"Task {fresh['service']} / "
+                                    f"{fresh['user'] or '—'} {state}",
+                                    type="positive")
+
+                            toggle.on_value_change(on_toggle)
+
+                def render_tasks() -> None:
+                    """Reconcile the task rows in place (NFR-3): a new
+                    task appends its row, a vanished task drops its row,
+                    and the readiness labels of the remaining rows are
+                    refreshed - without clearing and rebuilding the
+                    whole box."""
+                    nonlocal no_tasks_label
+                    tasks = db.list_tasks()
+                    live = {t["id"] for t in tasks}
+                    for gone_id in list(task_rows):
+                        if gone_id not in live:
+                            task_rows.pop(gone_id)["row"].delete()
+                    for task in tasks:
+                        if task["id"] not in task_rows:
+                            make_task_row(task)
+                        else:
+                            refresh_readiness(task, task_rows[task["id"]])
+                    if tasks:
+                        if no_tasks_label is not None:
+                            no_tasks_label.delete()
+                            no_tasks_label = None
+                    elif no_tasks_label is None:
+                        with tasks_box:
+                            no_tasks_label = ui.label(
                                 "No tasks yet: import from INI or add one "
                                 "below."
-                            ).classes("text-slate-400").mark("onb-no-tasks")
-                        for task in tasks:
-                            with ui.row().classes("w-full items-center gap-3"):
-                                ui.label(
-                                    f"#{task['id']} · {task['service']} / "
-                                    f"{task['user'] or '—'}"
-                                ).classes("w-56")
-                                ui.label(task["cron"] or "—") \
-                                    .classes("w-32 text-slate-400")
-                                recipe = config.recipe_path_for(
-                                    task["service"])
-                                with ui.column().classes("w-64 gap-0"):
-                                    ui.label(
-                                        recipe.name
-                                        + ("" if recipe.exists()
-                                           else " (missing)")
-                                    ).classes("text-slate-400")
-                                    # Manual-mode tasks run without a
-                                    # recipe (the session is the
-                                    # authoring path), so the O2
-                                    # install/hint is auto-only (the same
-                                    # rule as the missing-recipe warning
-                                    # in on_add_task).
-                                    if not recipe.exists() \
-                                            and (task["mode"]
-                                                 or "auto") != "manual":
-                                        entry = by_key.get(
-                                            task["service"].lower()
-                                            .replace(" ", "_"))
-                                        if entry is not None:
-                                            # O2: the catalog lists this
-                                            # service - offer the full
-                                            # install gate in a worker
-                                            # thread; the rows re-render
-                                            # once the file exists.
-                                            async def on_install(
-                                                    _e=None,
-                                                    entry=entry) -> None:
-                                                ok, error = \
-                                                    await asyncio.to_thread(
-                                                        catalog.install,
-                                                        db, entry)
-                                                if ok:
-                                                    ui.notify(
-                                                        "Recipe installed "
-                                                        "from the catalog"
-                                                        + (f" ({error})"
-                                                           if error
-                                                           else ""),
-                                                        type="warning"
-                                                        if error
-                                                        else "positive")
-                                                    render_tasks()
-                                                else:
-                                                    ui.notify(
-                                                        (error
-                                                         or "install "
-                                                         "failed").split(
-                                                            "\n")[0],
-                                                        type="negative")
-                                            install_btn = ui.button(
-                                                "Install",
-                                                icon="download") \
-                                                .props("flat dense") \
-                                                .classes("text-xs") \
-                                                .mark(
-                                                    f"onb-install-"
-                                                    f"{task['id']}")
-                                            install_btn.on("click",
-                                                           on_install)
-                                        elif url is not None:
-                                            # O2: the index lists no
-                                            # entry (a successful fetch),
-                                            # or the fetch itself failed -
-                                            # the manual-mode hint is the
-                                            # actionable fallback (the D3
-                                            # hard guarantee: the local
-                                            # rows always render).
-                                            hint_prefix = (
-                                                f"no catalog recipe for "
-                                                f"{task['service']}: "
-                                                if cat_error is None
-                                                else
-                                                "catalog unavailable: ")
-                                            ui.label(
-                                                hint_prefix
-                                                + "create it as a manual "
-                                                "task (Mode = manual, "
-                                                "Start URL) or author a "
-                                                "recipe"
-                                            ).classes(
-                                                "text-xs text-slate-400"
-                                            ).mark(
-                                                f"onb-recipe-hint-"
-                                                f"{task['id']}")
-                                check = readiness.get(task["id"])
-                                if check is None:
-                                    text, css = ("vault: not checked",
-                                                 "text-slate-400")
-                                else:
-                                    text, css = readiness_text(task, check)
-                                ui.label(text).classes(
-                                    f"w-72 text-sm {css}") \
-                                    .mark(f"onb-readiness-{task['id']}")
-                                toggle = ui.switch(
-                                    value=bool(task["enabled"])) \
-                                    .mark(f"onb-toggle-{task['id']}")
-
-                                def on_toggle(_e=None, task_id=task["id"], toggle=toggle) \
-                                        -> None:
-                                    task = db.get_task(task_id)
-                                    if task is None:
-                                        return
-                                    enabled = int(bool(toggle.value))
-                                    db.update_task(task_id, enabled=enabled)
-                                    scheduler.sync_task(task_id)
-                                    # The page has no pill: mark the
-                                    # cached check stale (the next page
-                                    # load re-checks the network parts).
-                                    setup_check.mark_stale()
-                                    state = "enabled" if enabled else "disabled"
-                                    ui.notify(
-                                        f"Task {task['service']} / "
-                                        f"{task['user'] or '—'} {state}",
-                                        type="positive")
-
-                                toggle.on_value_change(on_toggle)
+                            ).classes("text-slate-400") \
+                                .mark("onb-no-tasks")
 
                 render_tasks()
 

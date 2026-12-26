@@ -11,6 +11,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- The recipe catalog now carries optional run-evidence and country
+  metadata: a one-click **Contribute / Push** writes `Verified-At` (the
+  verified run's date) and `Verified-Recipe-Sha256` trailers bound to the
+  recipe file being pushed, and catalog entries accept optional `country`
+  (ISO 3166-1 alpha-2, where the service operates), `verified_at`
+  (`YYYY-MM-DD`) and `verified_by` (`community` / `maintainer`) keys. The
+  recipe list UI gains a **Country** filter and verified badges - including
+  an amber "not re-verified in a while" note 180 days after the latest
+  evidence - plus a re-record hint in the recipe inspector when the
+  catalog-pinned recipe's newest run failed.
 - Recipe **Contribute / Push** now opens a PR against the recipes repo
   (quality-gated, verified-run trailers): with a `GITHUB_TOKEN` set, one
   click clones the repo, writes the recipe file plus the `index.json`

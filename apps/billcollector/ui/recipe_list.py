@@ -254,11 +254,22 @@ def _row(key: str, name: str, link, tasks: int, overlay: bool, valid,
         "state": None,
         "compat_reason": None,
         "file_origin": None,
+        "country": None,
+        "verified_date": None,
+        "verified_by": None,
+        "verified_stale": False,
         "selected": False,
     }
     if entry is not None:
         row["origin"] = entry.get("origin") or "community"
         row["version"] = str(entry.get("version") or "")
+        row["country"] = (str(entry.get("country") or "").strip().upper()
+                          or None)
+        v_date, v_stale = catalog.verified_age(entry)
+        row["verified_date"] = v_date
+        row["verified_stale"] = v_stale
+        if v_date:
+            row["verified_by"] = str(entry.get("verified_by") or "community")
         row["state"] = catalog.row_state(entry)
         _compat, compat_reason = catalog.is_entry_compatible(entry)
         row["compat_reason"] = compat_reason
@@ -347,6 +358,14 @@ def register_recipe_index(db: Database) -> None:
 
         paths_by_key = {key: path for key, path, _o in files}
 
+        # The country filter's options: the distinct ISO codes the catalog
+        # entries carry (the index is fetched once per page load, so the
+        # list is static for the page's lifetime); an empty catalog yields
+        # no filter at all.
+        countries = sorted({str(e.get("country") or "").strip().upper()
+                            for e in by_key.values()} - {""})
+        country_select = None
+
         # ---- Filter bar (Phase 3 item 4) --------------------------------
         # The dashboard toolbar idiom for the row set: a case-insensitive
         # name/key search, an origin select (the row's file origin -
@@ -364,6 +383,11 @@ def register_recipe_index(db: Database) -> None:
             state_select = ui.select(STATE_FILTERS, value="all",
                                      label="State").classes("w-36") \
                 .mark("recipe-filter-state")
+            if countries:
+                country_select = ui.select(
+                    ["all"] + countries, value="all",
+                    label="Country").classes("w-36") \
+                    .mark("recipe-filter-country")
 
         # ---- Inspector right drawer (Phase 3 item 4) --------------------
         # A row click (ROW_BODY's rowclick CustomEvent; the row's links
@@ -441,6 +465,21 @@ def register_recipe_index(db: Database) -> None:
                         if row["version"]:
                             ui.label(f"v{row['version']}") \
                                 .classes("text-xs font-mono")
+                    if row["country"]:
+                        ui.badge(row["country"], color="indigo") \
+                            .props("outline") \
+                            .mark("recipe-inspector-country")
+                    if row["verified_date"]:
+                        ui.label(
+                            f"verified {row['verified_date']} by "
+                            f"{row['verified_by']}"
+                            + (" — not re-verified in a while"
+                               if row["verified_stale"] else "")
+                        ).classes(
+                            "text-amber-300 text-xs"
+                            if row["verified_stale"]
+                            else "text-xs text-slate-400") \
+                            .mark("recipe-inspector-verified")
                 ui.label(LIFECYCLE_EXPLANATIONS.get(
                     row["life_state"],
                     "No local recipe file: the lifecycle state is "
@@ -463,6 +502,14 @@ def register_recipe_index(db: Database) -> None:
                             .mark("recipe-inspector-evidence")
                 else:
                     ui.badge("unverified", color="grey", outline=True)
+                if (row["evidence"] == "failing"
+                        and row["file_origin"] == "pinned" and row["link"]):
+                    ui.label(
+                        "The catalog-pinned recipe's newest run failed: "
+                        "re-record it in the editor (Test run / Re-record), "
+                        "then Contribute/Push to re-verify this catalog "
+                        "entry.").classes("text-amber-300 text-xs") \
+                        .mark("recipe-inspector-rerecord-hint")
                 ui.label(f"Tasks ({row['tasks']})").classes(
                     "text-xs font-semibold text-slate-300")
                 for task in grouped.get(key, []):
@@ -528,12 +575,15 @@ def register_recipe_index(db: Database) -> None:
             q = (search_input.value or "").strip().lower()
             origin = origin_select.value or "all"
             state = state_select.value or "all"
+            ctry = ((country_select.value if country_select else "all")
+                    or "all")
             table.rows = [
                 row for row in rows
                 if (not q or q in row["name"].lower()
                     or q in row["key"].lower())
                 and (origin == "all" or row["file_origin"] == origin)
-                and (state == "all" or row["life_state"] == state)]
+                and (state == "all" or row["life_state"] == state)
+                and (ctry == "all" or row["country"] == ctry)]
 
         def refresh_evidence() -> None:
             """DB poll (~2 s): re-read the State, Last evidence and file
@@ -602,6 +652,8 @@ def register_recipe_index(db: Database) -> None:
         search_input.on_value_change(lambda _e: apply_filters())
         origin_select.on_value_change(lambda _e: apply_filters())
         state_select.on_value_change(lambda _e: apply_filters())
+        if country_select is not None:
+            country_select.on_value_change(lambda _e: apply_filters())
 
         def on_row_click(e) -> None:
             """A row click opens the inspector drawer (ROW_BODY's

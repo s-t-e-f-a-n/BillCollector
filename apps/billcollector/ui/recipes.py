@@ -108,7 +108,7 @@ from fastapi import Request
 from nicegui import ui
 from nicegui.core import get_loop
 
-from .. import catalog, config, gitcommit, recipe_yaml
+from .. import catalog, config, gitcommit, iso_countries, recipe_yaml
 from .. import recipes as recipe_mod
 from .. import version as bc_version
 from ..control import ControlClient, ControlError
@@ -818,6 +818,19 @@ def _render_catalog_preview(db: Database, entry: dict, text: str,
             if source:
                 ui.link("source", source).classes("text-sky-400") \
                     .mark("recipe-preview-source")
+            country = str(entry.get("country") or "").strip().upper()
+            if country:
+                ui.badge(country, color="indigo").props("outline") \
+                    .mark("recipe-preview-country")
+            v_date, v_stale = catalog.verified_age(entry)
+            if v_date:
+                ui.label(
+                    f"verified {v_date} by "
+                    f"{str(entry.get('verified_by') or 'community')}"
+                    + (" — not re-verified in a while" if v_stale else "")
+                ).classes("text-amber-300 text-xs" if v_stale
+                          else "text-xs text-slate-400") \
+                    .mark("recipe-preview-verified")
         ui.label("What this recipe does:").classes("text-subtitle1")
         steps_body = ui.column().classes("w-full gap-1 text-sm") \
             .mark("recipe-preview-steps")
@@ -903,6 +916,19 @@ def _render_catalog_card(db: Database, entry: dict, service: str,
                     if source:
                         ui.link("source", source).classes("text-xs text-sky-400") \
                             .mark("recipe-catalog-source")
+                    country = str(entry.get("country") or "").strip().upper()
+                    if country:
+                        ui.badge(country, color="indigo").props("outline") \
+                            .mark("recipe-catalog-country")
+                    v_date, v_stale = catalog.verified_age(entry)
+                    if v_date:
+                        ui.label(
+                            f"verified {v_date} by "
+                            f"{str(entry.get('verified_by') or 'community')}"
+                            + (" — not re-verified in a while" if v_stale else "")
+                        ).classes("text-amber-300 text-xs" if v_stale
+                                  else "text-xs text-slate-400") \
+                            .mark("recipe-catalog-verified")
                     if state == "incompatible":
                         ui.badge(compat_reason or "Incompatible", color="grey") \
                             .props("outline") \
@@ -1059,6 +1085,8 @@ def _render_contribute_section(db: Database, service: str,
                 target = catalog.contribute_repo_for(db)
                 filename = config.recipe_filename_for(service)
                 local_sha = readiness["local_sha256"]
+                if verified_at and local_sha:
+                    trailers.append(f"Verified-Recipe-Sha256: {local_sha}")
                 is_new = not (
                     isinstance(entry, dict)
                     and str(entry.get("sha256") or "").strip())
@@ -1075,9 +1103,15 @@ def _render_contribute_section(db: Database, service: str,
                             f"https://github.com/{parsed[0]}/{parsed[1]}/tree/"
                             f"recipe/{gitcommit._sanitize_branch_service(service)}-"
                             f"{datetime.now().strftime('%Y%m%d')}")
+                preview_country = (
+                    iso_countries.normalize_country(entry.get("country"))
+                    if isinstance(entry, dict) else None)
                 new_idx, _is_new_idx = gitcommit.apply_contribution(
                     idx, service=service, name=name, description=description,
-                    sha256=local_sha or "", source=source_url)
+                    sha256=local_sha or "", source=source_url,
+                    country=preview_country,
+                    verified_at=gitcommit._verified_date(verified_at),
+                    verified_by=("community" if verified_at else None))
                 idx_entry = next(
                     (e for e in new_idx.get("recipes", [])
                      if e.get("service") == service), None)
@@ -1143,6 +1177,13 @@ def _render_contribute_section(db: Database, service: str,
                                 language="json").classes(
                             "w-full max-h-40 overflow-auto text-xs") \
                             .mark("recipe-contribute-index-entry")
+                    if mode_a and target is not None:
+                        country_select = ui.select(
+                            ["(unset)"] + list(iso_countries.ISO_COUNTRY_CODES),
+                            value=preview_country or "(unset)",
+                            label="Country (where the service operates)",
+                        ).props("outlined dense").classes("text-xs") \
+                            .mark("recipe-contribute-country")
                     status_lbl = ui.label("").classes("text-xs text-slate-300") \
                         .mark("recipe-contribute-status")
                     hint_lbl = ui.label("").classes(
@@ -1197,9 +1238,16 @@ def _render_contribute_section(db: Database, service: str,
                                     return False, (
                                         "the quality gates no longer pass - "
                                         "fix the editor, then push again")
+                                raw_country = country_select.value
+                                country = (
+                                    None if not raw_country
+                                    or raw_country == "(unset)"
+                                    else iso_countries.normalize_country(
+                                        raw_country))
                                 return gitcommit.contribute_recipe_pr(
                                     service, effective_path, run_id,
                                     verified_at=verified_at,
+                                    country=country,
                                     bc_version=cur_bc,
                                     schema_version=schema_ver,
                                     repo_url=target[0],

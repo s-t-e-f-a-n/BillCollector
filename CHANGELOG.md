@@ -187,7 +187,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Version chip: three-component `vX.Y.Z` git tags are now classified as a
   release build next to the two-component `vX.Y` shape — a build from tag
   `v1.2.3` shows the neutral "Release v1.2.3" chip instead of the amber
-  "Not a release build" note.
+   "Not a release build" note.
+- README reworked into a minimal landing page (pitch, features, how it
+  works, quick start, documentation index); the walkthroughs split into
+  `doc/PREREQUISITES.md`, `doc/CONFIGURATION.md`, `doc/WEB_UI.md`,
+  `doc/MANUAL_TASKS.md`, `doc/MIGRATION.md` and `doc/DEVELOPMENT.md`, the
+  published-image / build-from-source install walkthrough merged into
+  `doc/QUICKSTART.md`, and the DuckDNS/nslookup screenshots removed.
 
 ### Fixed
 

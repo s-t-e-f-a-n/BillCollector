@@ -372,6 +372,50 @@ def proposal_url(run, task) -> str | None:
     return f"/recipes/{task['service']}?proposal={run['id']}"
 
 
+def no_proposal_reason(run) -> str | None:
+    """Explanation for an ended manual/proposal_review run that produced no
+    ``recipe_proposal.yaml`` (W1 / F4 residual)."""
+    if run["pause_reason"] not in ("manual", "proposal_review"):
+        return None
+    if run["result"] == "cancelled":
+        return None
+    run_dir = config.RUN_DIR / str(run["id"])
+    if (run_dir / MANUAL_PROPOSAL_FILENAME).is_file():
+        return None
+    trace_path = run_dir / "capture_trace.json"
+    events: list = []
+    if trace_path.is_file():
+        try:
+            raw = json.loads(trace_path.read_text(encoding="utf-8"))
+            if isinstance(raw, list):
+                events = raw
+            elif isinstance(raw, dict) and isinstance(raw.get("events"), list):
+                events = raw["events"]
+        except (OSError, ValueError):
+            events = []
+    if not events:
+        return (
+            "No recipe proposal was generated because capture was not started "
+            "before finishing the session. Next time, click Start capture "
+            "before navigating and downloading."
+        )
+    has_download = any(
+        isinstance(ev, dict) and ev.get("type") == "download"
+        for ev in events
+    )
+    if not has_download:
+        return (
+            "No recipe proposal was generated because no download was "
+            "recorded during capture. Start capture before triggering the "
+            "download so the trainer can build a recipe."
+        )
+    return (
+        "No recipe proposal was generated because the captured steps could "
+        "not be mapped to recipe actions. Start capture before clicking "
+        "through the portal to the download."
+    )
+
+
 def control_client(sock_path: str) -> ControlClient:
     """One short-lived control-socket client (M3 decision 4): the UI
     opens a fresh client per request (the socket lives under
@@ -722,6 +766,94 @@ def register_session(db: Database, orchestrator=None) -> None:
             refs["cred_hint"].set_visibility(not credentials)
             if refs.get("review_btn") is not None:
                 refs["review_btn"].set_visibility(bool(payload.get("trainable")))
+            if refs.get("capture_feed_box") is not None:
+                raw_events = payload.get("events")
+                events = raw_events if isinstance(raw_events, list) else []
+                live_yaml = str(payload.get("live_yaml") or "")
+                if refs.get("capture_feed_count") is not None:
+                    refs["capture_feed_count"].set_text(str(len(events)))
+                if refs.get("capture_feed_hint") is not None:
+                    if not capture_on:
+                        refs["capture_feed_hint"].set_text(
+                            "Capture is off. Click Start capture to watch "
+                            "the recipe YAML develop live."
+                        )
+                        refs["capture_feed_hint"].set_visibility(True)
+                    elif not live_yaml:
+                        refs["capture_feed_hint"].set_text(
+                            "Capture is on — interact with the page to see "
+                            "YAML steps develop here..."
+                        )
+                        refs["capture_feed_hint"].set_visibility(True)
+                    else:
+                        refs["capture_feed_hint"].set_visibility(False)
+                if refs.get("capture_graceful_next") is not None:
+                    g_next = bool(payload.get("graceful_next"))
+                    refs["capture_graceful_next"].set_enabled(capture_on)
+                    if (not refs.get("capture_graceful_inflight")
+                            and bool(refs["capture_graceful_next"].value) != g_next):
+                        refs["capture_graceful_syncing"] = True
+                        try:
+                            refs["capture_graceful_next"].value = g_next
+                        finally:
+                            refs["capture_graceful_syncing"] = False
+                if refs.get("capture_graceful_last") is not None:
+                    refs["capture_graceful_last"].set_enabled(
+                        capture_on and bool(events))
+                if refs.get("capture_yaml_box") is not None:
+                    if live_yaml != refs.get("capture_yaml_sig"):
+                        refs["capture_yaml_sig"] = live_yaml
+                        refs["capture_yaml_box"].clear()
+                        if live_yaml:
+                            blocks = _yaml_step_blocks(live_yaml)
+                            latest_step = None
+                            for st_no, text in blocks:
+                                if st_no is not None and "method: close" not in text:
+                                    latest_step = st_no
+                            parts = []
+                            for st_no, text in blocks:
+                                escaped = html_mod.escape(text)
+                                step_attr = (
+                                    f' data-live-yaml-step="{st_no}"'
+                                    if st_no is not None else ""
+                                )
+                                if latest_step is not None and st_no == latest_step:
+                                    parts.append(
+                                        f'<div{step_attr} class="bg-amber-500/20 '
+                                        'border-l-2 border-amber-400 px-2 py-1 '
+                                        'rounded-r text-amber-100">'
+                                        f"{escaped}</div>"
+                                    )
+                                else:
+                                    parts.append(
+                                        f'<div{step_attr} class="px-2 py-0.5 '
+                                        f'text-slate-300">{escaped}</div>'
+                                    )
+                            with refs["capture_yaml_box"]:
+                                ui.html(
+                                    '<pre class="m-0 font-mono text-[11px] '
+                                    'leading-relaxed whitespace-pre '
+                                    'overflow-x-auto">'
+                                    + "".join(parts)
+                                    + "</pre>",
+                                    sanitize=False,
+                                ).classes("w-full").mark("session-capture-yaml")
+                            if latest_step is not None:
+                                ui.run_javascript(
+                                    "(() => {"
+                                    f"const el = document.querySelector('[data-live-yaml-step=\"{latest_step}\"]');"
+                                    "if (!el) return;"
+                                    "const scroller = el.closest('.overflow-y-auto');"
+                                    "if (scroller) {"
+                                    "const top = scroller.scrollTop + ("
+                                    "el.getBoundingClientRect().top - scroller.getBoundingClientRect().top);"
+                                    "scroller.scrollTo({top: Math.max(0, top - 24), behavior: 'smooth'});"
+                                    "} else {"
+                                    "el.scrollIntoView({block: 'nearest', behavior: 'smooth'});"
+                                    "}"
+                                    "})();"
+                                )
+                    refs["capture_yaml_box"].set_visibility(bool(live_yaml))
             just_enabled = False
             if capture_on:
                 refs["capture_btn"].disable()
@@ -731,7 +863,6 @@ def register_session(db: Database, orchestrator=None) -> None:
                 if not refs.get("copilot_enabled"):
                     refs["copilot_enabled"] = True
                     just_enabled = True
-                    refs["copilot_hint"].set_visibility(False)
                     if refs.get("copilot_tooltip") is not None:
                         refs["copilot_tooltip"].set_visibility(False)
                     refs["copilot_tab"].enable()
@@ -786,8 +917,16 @@ def register_session(db: Database, orchestrator=None) -> None:
                     refs["manual_timer"].cancel()
                 refs["manual_timer"] = None
                 if new_state == "ended":
-                    ui.navigate.to("/")
-                    return
+                    if (run_row["pause_reason"] in ("manual", "proposal_review")
+                            and run_row["result"] != "cancelled"):
+                        proposal_link = proposal_url(
+                            run_row, db.get_task(run_row["task_id"]))
+                        if proposal_link:
+                            ui.navigate.to(proposal_link)
+                            return
+                    else:
+                        ui.navigate.to("/")
+                        return
                 bar_tabs_box.clear()
                 bar_row2_box.clear()
                 content_box.clear()
@@ -1009,6 +1148,14 @@ def register_session(db: Database, orchestrator=None) -> None:
                 return
             recipe_path = config.recipe_path_for(task["service"])
             if not recipe_path.exists():
+                with ui.card().classes(
+                        "w-full xl:w-[26rem] shrink-0 border border-slate-800 "
+                        "bg-slate-900/90 p-3 gap-2") \
+                        .mark("session-capture-feed-placeholder"):
+                    ui.label("Live recipe YAML").classes(
+                        "text-sm font-semibold text-slate-100")
+                    ui.label("Starting browser session…").classes(
+                        "text-xs text-slate-400")
                 return
             try:
                 raw_yaml = recipe_path.read_text(encoding="utf-8")
@@ -1051,11 +1198,13 @@ def register_session(db: Database, orchestrator=None) -> None:
             }
             _refresh_recipe_reference(target_refs, run_row)
 
-        def render_novnc(run, refs_dict: dict | None = None) -> None:
+        def render_novnc(run, refs_dict: dict | None = None,
+                         right_panel=None) -> None:
             """The noVNC view (M3 decision 6, C6): the same-origin
-            iframe while the run is alive, paired side-by-side with the
-            Recipe Reference panel (Steps | YAML, YAML default) when a
-            recipe exists. No port on the row -> a hint instead of a
+            iframe while the run is alive, paired side-by-side with either
+            an explicit ``right_panel`` (manual training live capture feed)
+            or the Recipe Reference panel (Steps | YAML, YAML default) when
+            a recipe exists. No port on the row -> a hint instead of a
             dead iframe."""
             port = run["novnc_port"]
             if port is None:
@@ -1086,7 +1235,10 @@ def register_session(db: Database, orchestrator=None) -> None:
                             "}, 1000);"
                             "})();"
                         )
-                    _render_recipe_reference(run, refs_dict)
+                    if right_panel is not None:
+                        right_panel()
+                    else:
+                        _render_recipe_reference(run, refs_dict)
 
         def open_shot(url: str) -> None:
             """Step thumbnail click -> the full image in a dialog (the
@@ -1419,6 +1571,11 @@ def register_session(db: Database, orchestrator=None) -> None:
                         "Start capture", icon="fiber_manual_record") \
                         .props("no-caps dense color=primary") \
                         .mark("session-capture-start")
+                    with refs["capture_btn"]:
+                        ui.tooltip(
+                            "Pass any login challenge first, then start "
+                            "capture before navigating and downloading"
+                        ).mark("session-capture-tooltip")
                     with ui.row().classes("items-center gap-1.5") \
                             .mark("session-manual-controls"):
                         refs["review_btn"] = ui.button(
@@ -1437,19 +1594,85 @@ def register_session(db: Database, orchestrator=None) -> None:
                         with refs["cancel_btn"]:
                             ui.tooltip("Cancel run")
 
+            def render_capture_feed() -> None:
+                with ui.card().classes(
+                        "w-full xl:w-[26rem] shrink-0 sticky top-2 "
+                        "border border-slate-800 bg-slate-900/90 p-3 gap-2") \
+                        .mark("session-capture-feed"):
+                    with ui.row().classes(
+                            "w-full items-center justify-between shrink-0"):
+                        ui.label("Live recipe YAML") \
+                            .classes("text-sm font-semibold text-slate-100")
+                        refs["capture_feed_count"] = ui.badge(
+                            "0", color="slate") \
+                            .mark("session-capture-feed-count")
+                    with ui.row().classes(
+                            "w-full items-center justify-between gap-2 "
+                            "border-b border-slate-800 pb-2 shrink-0"):
+                        refs["capture_graceful_syncing"] = False
+
+                        async def _on_graceful_next(e) -> None:
+                            if refs.get("capture_graceful_syncing"):
+                                return
+                            enabled = bool(e.value)
+                            refs["capture_graceful_inflight"] = True
+                            try:
+                                ok = await do_action(
+                                    "capture_graceful_next",
+                                    "Next click marked optional"
+                                    if enabled else None,
+                                    enabled=enabled,
+                                )
+                            finally:
+                                refs["capture_graceful_inflight"] = False
+                            if ok:
+                                await refresh_manual_status()
+
+                        async def _on_graceful_last(_e=None) -> None:
+                            ok = await do_action(
+                                "capture_graceful_last",
+                                "Toggled optional on last step",
+                            )
+                            if ok:
+                                await refresh_manual_status()
+
+                        refs["capture_graceful_next"] = ui.switch(
+                            "Optional next click", value=False,
+                            on_change=_on_graceful_next,
+                        ).props("dense").classes("text-xs text-slate-300") \
+                            .mark("session-capture-graceful-next")
+                        refs["capture_graceful_next"].set_enabled(False)
+                        refs["capture_graceful_last"] = ui.button(
+                            "Mark last optional",
+                            on_click=_on_graceful_last,
+                        ).props("no-caps dense flat size=sm") \
+                            .mark("session-capture-graceful-last")
+                        refs["capture_graceful_last"].set_enabled(False)
+                    refs["capture_feed_hint"] = ui.label(
+                        "Capture is off. Click Start capture to watch the "
+                        "recipe YAML develop live."
+                    ).classes("text-xs text-slate-400") \
+                        .mark("session-capture-feed-hint")
+                    refs["capture_feed_box"] = ui.column().classes(
+                        "w-full gap-1 max-h-[68vh] overflow-y-auto") \
+                        .mark("session-capture-feed-list")
+                    with refs["capture_feed_box"]:
+                        refs["capture_yaml_box"] = ui.column().classes(
+                            "w-full bg-slate-950 p-2 rounded border "
+                            "border-slate-800"
+                        )
+                        refs["capture_yaml_box"].set_visibility(False)
+                    refs["capture_yaml_sig"] = ""
+
             with box:
                 with ui.column().classes("w-full gap-2") \
                         .mark("session-manual"):
-                    refs["copilot_hint"] = ui.label(
-                        "Start capture to enable the Copilot view.") \
-                        .classes("text-xs text-slate-400") \
-                        .mark("session-copilot-hint")
                     with ui.tab_panels(tabs, value="noVNC") \
                             .classes("w-full") \
                             .mark("session-manual-tabs"):
                         with ui.tab_panel("noVNC") \
                                 .mark("session-novnc-tab-panel"):
-                            render_novnc(run)
+                            render_novnc(run, right_panel=render_capture_feed)
                         with ui.tab_panel("Copilot") \
                                 .mark("session-copilot-panel") \
                                 as copilot_panel:
@@ -1598,6 +1821,13 @@ def register_session(db: Database, orchestrator=None) -> None:
                             .mark("session-review-candidates"):
                         ui.label("Trained locator candidates").classes(
                             "text-h6 text-slate-100")
+                        ui.label(
+                            "Each step lists locator candidates from strongest "
+                            "to fallback. Click Test to verify a candidate "
+                            "against the live page; your selected candidate "
+                            "is used in the saved recipe."
+                        ).classes("text-sm text-slate-400") \
+                            .mark("session-review-help")
                         if not grouped:
                             ui.label(
                                 "Training failed — no candidates available. "
@@ -1695,6 +1925,34 @@ def register_session(db: Database, orchestrator=None) -> None:
                                                       on_click=on_test) \
                                                 .props("no-caps dense outline") \
                                                 .mark(f"session-review-test-{step_num}-{idx}")
+
+                    proposal_path = (
+                        config.RUN_DIR / str(run["id"]) / MANUAL_PROPOSAL_FILENAME
+                    )
+                    if proposal_path.is_file():
+                        try:
+                            proposal_text = proposal_path.read_text(
+                                encoding="utf-8")
+                        except OSError:
+                            proposal_text = ""
+                        with ui.card().classes(
+                                "w-full bg-slate-900 border border-slate-800") \
+                                .mark("session-review-proposal-preview"):
+                            ui.label("Generated recipe proposal").classes(
+                                "text-h6 text-slate-100")
+                            ui.label(
+                                "Next step: click Finish run to end the "
+                                "session and open this proposal in the recipe "
+                                "editor, where you can review and save it."
+                            ).classes("text-sm text-emerald-400") \
+                                .mark("session-review-next-step")
+                            if proposal_text:
+                                ui.label(proposal_text).classes(
+                                    "w-full text-xs font-mono text-slate-300 "
+                                    "whitespace-pre-wrap overflow-x-auto "
+                                    "max-h-96 overflow-y-auto bg-slate-950 "
+                                    "p-3 rounded border border-slate-800"
+                                ).mark("session-review-proposal-yaml")
 
                     if trace_elements:
                         with ui.expansion("Page at capture time").classes(
@@ -1820,6 +2078,18 @@ def register_session(db: Database, orchestrator=None) -> None:
                                 .mark("session-repair"):
                             ui.icon("arrow_forward").classes("text-base")
             with box:
+                if proposal_link is None:
+                    reason = no_proposal_reason(run)
+                    if reason:
+                        with ui.card().classes(
+                                "w-full border border-amber-800/60 bg-slate-900") \
+                                .mark("session-no-proposal"):
+                            ui.label("No recipe proposal generated") \
+                                .classes("text-h6 text-amber-300") \
+                                .mark("session-no-proposal-title")
+                            ui.label(reason) \
+                                .classes("text-sm text-slate-300") \
+                                .mark("session-no-proposal-reason")
                 summary = pause_context_summary(run)
                 if summary is not None:
                     with ui.card().classes(

@@ -199,10 +199,10 @@ def register_task_detail(db: Database, orchestrator: Orchestrator,
                 .mark("detail-run").props("no-caps dense color=primary")
             with run_btn:
                 run_btn_tooltip = ui.tooltip("Run now")
-            rerecord_btn = ui.button("Re-record", icon="fiber_manual_record") \
+            rerecord_btn = ui.button("Capture", icon="fiber_manual_record") \
                 .mark("detail-rerecord").props("no-caps dense outline")
             with rerecord_btn:
-                ui.tooltip("Re-record in manual mode (one-shot)")
+                ui.tooltip("Capture in manual mode (one-shot)")
             stop_btn = ui.button("Stop", icon=ACTION_ICONS["stop"]) \
                 .mark("detail-stop").props("no-caps dense color=negative")
             with stop_btn:

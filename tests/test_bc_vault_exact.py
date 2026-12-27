@@ -56,14 +56,26 @@ def test_fresh_totp_uses_exact_id_after_initial_lookup():
     from types import SimpleNamespace
     from billcollector import runner
     bcs = SimpleNamespace(api_url="http://127.0.0.1:8087", vault_item_id="exact-id",
-                          vault_item_name="CC Genevois", otp_fallback=None,
-                          secret_db=None, task_service="CC",
-                          task_user="Genevois")
-    with mock.patch.object(runner.secret_store, "fetch_totp",
-                           return_value="synthetic-otp") as get:
+                          vault_item_name="CC Genevois", otp_fallback=None)
+    with mock.patch.object(
+            runner, "get_totp",
+            return_value=response({"data": "synthetic-otp"})) as get:
         assert runner._fresh_otp(bcs) == "synthetic-otp"
-    get.assert_called_once_with(
-        None, "CC", "Genevois", {"item_id": "exact-id"})
+    get.assert_called_once_with("http://127.0.0.1:8087/object/totp/exact-id")
+
+
+def test_fresh_yily_totp_uses_the_selected_provider():
+    from types import SimpleNamespace
+    from billcollector import runner
+
+    db = object()
+    bcs = SimpleNamespace(secret_db=db, task_service="freebox", task_user="user",
+                          vault_item_id=None, otp_fallback="stale-code")
+    with mock.patch.object(runner.secret_store, "provider", return_value="yily"), \
+            mock.patch.object(runner.secret_store, "fetch_totp",
+                              return_value="fresh-code") as fetch:
+        assert runner._fresh_otp(bcs) == "fresh-code"
+    fetch.assert_called_once_with(db, "freebox", "user", {"item_id": None})
 
 
 def test_daemon_preflight_fetches_credentials_through_real_transport(monkeypatch):

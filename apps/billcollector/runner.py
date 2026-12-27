@@ -238,19 +238,29 @@ def run_result(completed: bool, rows: list, empty_proven: bool,
 
 
 def _fresh_otp(bcs):
-    """{{OTP}} resolution: re-fetch the task's current TOTP from its provider.
+    """{{OTP}} resolution: re-fetch the task's current TOTP.
 
     TOTP codes are only accepted for the current +/-1 time window; a code
     fetched at run start can go stale before the recipe submits it (a
     graceful step failing up front burns its 30 s actionability timeout and
     pushes the OTP submission past the code's validity). The placeholder
-    therefore resolves a fresh code at substitution time. Falls back to the
-    run-start credential when the item has no TOTP or the fetch fails.
+    therefore resolves a fresh code at substitution time. Keep Vaultwarden's
+    existing request and response handling intact; Yily uses the provider
+    adapter because it returns a code rather than a Vaultwarden response.
+    Falls back to the run-start credential when no TOTP is available.
     """
     try:
-        value = secret_store.fetch_totp(
-            bcs.secret_db, bcs.task_service, bcs.task_user,
-            {"item_id": getattr(bcs, "vault_item_id", None)})
+        secret_db = getattr(bcs, "secret_db", None)
+        if secret_db is not None and secret_store.provider(secret_db) == "yily":
+            value = secret_store.fetch_totp(
+                secret_db, bcs.task_service, bcs.task_user,
+                {"item_id": getattr(bcs, "vault_item_id", None)})
+        else:
+            item = getattr(bcs, "vault_item_id", None) or bcs.vault_item_name
+            totp_item = get_totp(f"{bcs.api_url}/object/totp/{item}")
+            if totp_item is None:
+                return bcs.otp_fallback
+            value = get_json_property_value(totp_item, "data_data")
     except VaultAPIError as e:
         logger.warning("OTP re-fetch failed (%s); using run-start credential",
                        failure_record("get_totp", e))

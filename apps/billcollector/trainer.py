@@ -29,6 +29,7 @@ in-service re-authoring the manual session's capture supersedes its
 workflow (same production profile, real downloads, no separate login).
 """
 
+import re
 from urllib.parse import urlsplit
 
 from helpers import VARIABLE_LABELS
@@ -38,7 +39,7 @@ from .login import validate_success
 from .login_assembly import build_login_step
 from .pagestate import _css_attr_selector
 from .recipes import validate_recipe
-from .redaction import sanitize_url
+from .redaction import sanitize_capture_url, sanitize_url
 
 # Clicks/changes/navigations inside the challenge frame belong to the
 # pre-capture phase and are not replayed: the challenge is passed again
@@ -194,16 +195,28 @@ def _assemble_core(events, service, start_url=None, login=None,
         if login_section is None:
             notes.append("login marker supplied but the trace has no "
                          "credential fill; keeping the wait_user login step")
+    attach_url = _attach_url(events)
+    effective_start_url = (
+        sanitize_capture_url(effective_start)
+        if isinstance(effective_start, str) and effective_start.strip()
+        else None
+    )
+    has_credential_fills = any(_is_credential_fill(item) for item in items)
+    needs_wait_user = False
+    if login_section is None:
+        if login is not None:
+            needs_wait_user = True
+        elif (not has_credential_fills
+              and effective_start_url and attach_url
+              and effective_start_url != attach_url):
+            needs_wait_user = True
     candidates = []
     steps = _build_steps(items, key, effective_start,
                          login=login if login_section is not None else None,
                          login_section=login_section,
-                         candidates=candidates)
+                         candidates=candidates,
+                         include_wait_user=needs_wait_user)
     description = f"{description_base} - review, then save to activate"
-    if notes:
-        description += "; " + "; ".join(notes[:5])
-        if len(notes) > 5:
-            description += f"; {len(notes) - 5} more"
     doc = {
         "$schema": "recipe-pw-schema.yaml",
         "services": [{"serviceName": key, "description": description,
@@ -214,6 +227,53 @@ def _assemble_core(events, service, start_url=None, login=None,
     if not ok:
         return False, f"generated recipe does not validate: {error}", None, None
     return True, None, text, candidates
+
+
+def preview_yaml(events, service, start_url=None) -> str:
+    """Best-effort live YAML preview from a partial capture event list.
+
+    Unlike :func:`train_recipe`, does not require a download event or full
+    schema validation, so the session page can show the recipe YAML
+    developing step by step after each user action."""
+    key = _service_key(service)
+    if not key or not isinstance(events, list) or not events:
+        return ""
+    try:
+        items, _notes = _map_events(events, key)
+        effective_start = start_url
+        if not (isinstance(effective_start, str) and effective_start.strip()):
+            effective_start = _attach_url(events)
+            if effective_start is not None:
+                while (items and items[0]["kind"] == "goto"
+                       and items[0].get("origin_click") is None
+                       and items[0].get("url") == effective_start):
+                    items.pop(0)
+        attach_url = _attach_url(events)
+        effective_start_url = (
+            sanitize_capture_url(effective_start)
+            if isinstance(effective_start, str) and effective_start.strip()
+            else None
+        )
+        has_credential_fills = any(_is_credential_fill(item) for item in items)
+        needs_wait_user = (
+            not has_credential_fills
+            and bool(effective_start_url)
+            and bool(attach_url)
+            and effective_start_url != attach_url
+        )
+        steps = _build_steps(
+            items, key, effective_start, include_wait_user=needs_wait_user)
+        doc = {
+            "$schema": "recipe-pw-schema.yaml",
+            "services": [{
+                "serviceName": key,
+                "description": "Live capture preview",
+                "steps": steps,
+            }],
+        }
+        return recipe_yaml.dump_recipe(doc)
+    except Exception:
+        return ""
 
 
 def trace_has_login_section(trace, service):
@@ -467,6 +527,25 @@ def _map_events(events, service):
     return items, notes
 
 
+_OAUTH_PATH_RE = re.compile(
+    r"/(oauth2?|oidc|authorize|saml|sso)(/|$)", re.IGNORECASE)
+_OAUTH_QUERY_RE = re.compile(
+    r"(^|&)(response_type|redirect_uri|client_id|scope=openid)=", re.IGNORECASE)
+
+
+def _is_oauth_or_sso_url(url: str) -> bool:
+    """True for OAuth2 / OIDC / SAML / SSO authorization redirect URLs that
+    carry single-use state/nonce and cannot be replayed directly via goto."""
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return False
+    return bool(
+        _OAUTH_PATH_RE.search(parts.path or "")
+        or _OAUTH_QUERY_RE.search(parts.query or "")
+    )
+
+
 def _map_navigation(i, event, events, produced, items, notes):
     """One navigation record. The attach-time record (index 0) is the page
     the user was on when capture started: the ``wait_user`` login step
@@ -482,6 +561,23 @@ def _map_navigation(i, event, events, produced, items, notes):
     if _CHALLENGE_MARKER in url:
         notes.append("challenge navigation skipped")
         return None
+    if _is_oauth_or_sso_url(url):
+        # OAuth2/OIDC/SSO authorization endpoints require fresh state/nonce
+        # from the triggering click; never replay them directly via goto.
+        notes.append("oauth/sso navigation skipped")
+        return None
+    prev_nav_url = None
+    for j in range(i - 1, -1, -1):
+        prev_ev = events[j]
+        if isinstance(prev_ev, dict) and prev_ev.get("type") == "navigation":
+            prev_nav_url = _goto_url(prev_ev.get("url"))
+            if prev_nav_url is not None:
+                break
+    if prev_nav_url is not None and url == prev_nav_url:
+        # Same-URL SPA/hash navigation (e.g. SAP UI5 #/invoices): keep any
+        # triggering click instead of replacing it with a goto that would
+        # reload the app's home route.
+        return None
     previous = events[i - 1]
     if isinstance(previous, dict) and previous.get("type") == "click":
         index = produced[i - 1]
@@ -490,6 +586,8 @@ def _map_navigation(i, event, events, produced, items, notes):
             if item["kind"] == "click":
                 if item["wrapped"]:
                     return None  # download trigger: the navigation is its side effect
+                if index > 0 and items[index - 1]["kind"] == "fill":
+                    return None  # form submit click (e.g. login): keep the click, drop redirect goto
                 # The navigation is the click's side effect: replay it as a
                 # goto, but keep the originating click (``origin_click``) so
                 # the login-section rule can recognise a submit click that
@@ -499,6 +597,34 @@ def _map_navigation(i, event, events, produced, items, notes):
                 return index
     items.append({"kind": "goto", "url": url, "wrapped": False})
     return len(items) - 1
+
+
+_AUTO_GRACEFUL_RE = re.compile(
+    r"(usercentrics|cookie|consent|onetrust|didomi|akzeptieren|zustimmen|"
+    r"accept\s+all|schlie(?:ß|ss)en|dismiss|\bclose\b)",
+    re.IGNORECASE,
+)
+_CLOSE_GLYPHS = frozenset({"x", "×", "✕", "✖"})
+
+
+def _is_auto_graceful_click(el) -> bool:
+    """True for clicks that look like optional cookie/consent banners or
+    modal/dialog close buttons so they automatically get ``graceful: true``."""
+    if not isinstance(el, dict):
+        return False
+    for key in ("id", "text", "name", "label", "aria_label", "ariaLabel",
+                "title", "testid"):
+        val = el.get(key)
+        if not isinstance(val, str):
+            continue
+        cleaned = val.strip()
+        if not cleaned:
+            continue
+        if cleaned.lower() in _CLOSE_GLYPHS:
+            return True
+        if _AUTO_GRACEFUL_RE.search(cleaned):
+            return True
+    return False
 
 
 def _map_click(event, items, notes, page_elements=None):
@@ -529,11 +655,20 @@ def _map_click(event, items, notes, page_elements=None):
             len(_clean_text(el.get("text"))) >= _CAPTURE_TEXT_CAP:
         return None  # container misclick: truncated text, not a real control
     if items and items[-1]["kind"] == "click" and items[-1]["methods"] == methods:
+        if event.get("graceful") is True:
+            items[-1]["graceful"] = True
         return len(items) - 1  # double-click: the first identical step stays
+    explicit_graceful = event.get("graceful")
+    is_graceful = (
+        bool(explicit_graceful)
+        if explicit_graceful is not None
+        else _is_auto_graceful_click(el)
+    )
     items.append({"kind": "click", "methods": methods,
                   "alternatives": [m for _tag, m in ladder],
                   "ladder": ladder, "el": _el_summary(el),
-                  "wrapped": False, "label": _label_of(el)})
+                  "wrapped": False, "label": _label_of(el),
+                  "graceful": is_graceful})
     return len(items) - 1
 
 
@@ -717,11 +852,17 @@ def _append_item_steps(steps, items, step_number, candidates=None):
         elif item["kind"] == "fill":
             label = item["label"] or "the field"
             n = step_number()
-            steps.append({"step": n,
-                          "description": f"Fill {label}: {item['value']}",
-                           "methods": item["methods"] + [{
-                               "method": "fill",
-                               "arguments": [{"value": item["value"]}]}]})
+            fill_step = {
+                "step": n,
+                "description": f"Fill {label}: {item['value']}",
+                "methods": item["methods"] + [{
+                    "method": "fill",
+                    "arguments": [{"value": item["value"]}],
+                }],
+            }
+            if item.get("graceful"):
+                fill_step["graceful"] = True
+            steps.append(fill_step)
             _record_candidates(candidates, n, item)
             continue
         else:  # waituser
@@ -742,23 +883,26 @@ def _append_item_steps(steps, items, step_number, candidates=None):
                 _record_candidates(candidates, inner_step, item)
         else:
             n = step_number()
-            steps.append({"step": n,
-                          "description": description, "methods": methods})
+            step_obj = {"step": n, "description": description, "methods": methods}
+            if item.get("graceful"):
+                step_obj["graceful"] = True
+            steps.append(step_obj)
             if item["kind"] == "click":
                 _record_candidates(candidates, n, item)
 
 
 def _build_steps(items, service, start_url, login=None, login_section=None,
-                 candidates=None):
+                 candidates=None, include_wait_user=True):
     """The step list: the ``goto`` skeleton, the mapped items, and the
     closing ``close`` (step numbers continue through the ``expect_download``
     nesting, as in the shipped recipes).
 
-    Without a ``login_section`` the ``wait_user`` login skeleton step is
-    emitted (today's behavior). With a ``login_section`` (a detected login
-    section plus a validated ``login`` marker), the ``wait_user`` is replaced
-    by the assembled protected-login block: the pre-section items stay before
-    it, the post-section items after it."""
+    With a ``login_section`` (a detected login section plus a validated
+    ``login`` marker), the ``wait_user`` is replaced by the assembled
+    protected-login block: the pre-section items stay before it, the
+    post-section items after it. Otherwise, ``wait_user`` is emitted only
+    when ``include_wait_user`` is True (pre-capture manual login/challenge
+    occurred before capture attached)."""
     steps = []
     counter = {"n": 0}
 
@@ -766,7 +910,7 @@ def _build_steps(items, service, start_url, login=None, login_section=None,
         counter["n"] += 1
         return counter["n"]
 
-    url = sanitize_url(start_url) if isinstance(start_url, str) and start_url.strip() else None
+    url = sanitize_capture_url(start_url) if isinstance(start_url, str) and start_url.strip() else None
     if url:
         steps.append({"step": step_number(), "description": f"Open {url}",
                       "methods": [{"method": "goto",
@@ -777,11 +921,12 @@ def _build_steps(items, service, start_url, login=None, login_section=None,
         steps.append(_login_block(preparations, submit, login, step_number))
         _append_item_steps(steps, items[end:], step_number, candidates=candidates)
     else:
-        steps.append({"step": step_number(),
-                      "description": "Manual login (pass any challenge).",
-                      "methods": [{"method": "wait_user", "arguments": [{
-                          "prompt": (f"{service}: log in manually (pass any "
-                                     "challenge), then resume")}]}]})
+        if include_wait_user:
+            steps.append({"step": step_number(),
+                          "description": "Manual login (pass any challenge).",
+                          "methods": [{"method": "wait_user", "arguments": [{
+                              "prompt": (f"{service}: log in manually (pass any "
+                                         "challenge), then resume")}]}]})
         _append_item_steps(steps, items, step_number, candidates=candidates)
     steps.append({"step": step_number(), "description": "Close the page.",
                   "methods": [{"method": "close"}]})

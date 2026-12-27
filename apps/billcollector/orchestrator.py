@@ -386,7 +386,8 @@ class Orchestrator:
         except ProcessLookupError:
             pass
 
-    async def start_run(self, task_id: int, *, date_from=None, manual: bool = False):
+    async def start_run(self, task_id: int, *, date_from=None,
+                        manual: bool = False, reset_profile: bool = False):
         """Claim and start one run; the monitoring runs as its own task.
 
         Returns True when the run was started - the monitoring task (in
@@ -424,6 +425,8 @@ class Orchestrator:
                 spawn_kwargs["date_from"] = date_from
             if manual:
                 spawn_kwargs["manual"] = True
+            if reset_profile:
+                spawn_kwargs["reset_profile"] = True
             proc = await self._spawn(task_id, **spawn_kwargs)
         except asyncio.CancelledError:
             # Cancelled between the claim and the spawn: release slot +
@@ -447,7 +450,8 @@ class Orchestrator:
         self._monitors[task_id] = asyncio.create_task(self._monitor(task_id, proc))
         return True
 
-    async def _spawn(self, task_id: int, *, date_from=None, manual: bool = False):
+    async def _spawn(self, task_id: int, *, date_from=None,
+                     manual: bool = False, reset_profile: bool = False):
         """Spawn the runner subprocess in its own session (stderr merged
         into stdout, piped).
 
@@ -467,6 +471,8 @@ class Orchestrator:
             extra.append("--date-from-stdin")
         if manual:
             extra.append("--manual")
+        if reset_profile:
+            extra.append("--reset-profile")
         proc = await asyncio.create_subprocess_exec(
             *self._runner_cmd, "run", str(task_id), *extra,
             cwd=str(config.APP_DIR),

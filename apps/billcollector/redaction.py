@@ -6,7 +6,7 @@ logs, SQLite, pause contexts, or download consumers.
 """
 
 import re
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 
 FAILURE_CATEGORIES = frozenset({
@@ -49,6 +49,50 @@ def sanitize_url(value):
     host = f"{hostname}:{port}" if port is not None else hostname
     path = "/".join(segment.split(";", 1)[0] for segment in parsed.path.split("/"))
     return urlunsplit((parsed.scheme, host, path, "", ""))
+
+
+_SENSITIVE_QUERY_KEY_RE = re.compile(
+    r"(token|auth|secret|key|pass|pwd|sig|session|sid|csrf|xsrf|nonce|state|"
+    r"code|ticket|jwt|cookie|email|user|login|access|refresh|oauth|saml)",
+    re.IGNORECASE,
+)
+
+
+def sanitize_capture_url(value):
+    """Sanitize a URL for recipe capture/replay while preserving safe routing
+    query parameters (e.g. ``CompanyID=SUEWAG``, ``sap-client=001``).
+
+    Fragments and userinfo are always removed. Query parameters whose key
+    looks sensitive or whose value looks like a token/email are dropped."""
+    if not value:
+        return value
+    raw_value = str(value)
+    base = sanitize_url(raw_value)
+    if not base:
+        return base
+    try:
+        parsed = urlsplit(raw_value)
+    except ValueError:
+        return base
+    if not parsed.query:
+        return base
+    kept = []
+    for k, v in parse_qsl(parsed.query, keep_blank_values=False):
+        if _SENSITIVE_QUERY_KEY_RE.search(k):
+            continue
+        if len(v) > 40 or "@" in v or v.count(".") >= 2:
+            continue
+        kept.append((k, v))
+    if not kept:
+        return base
+    base_parsed = urlsplit(base)
+    return urlunsplit((
+        base_parsed.scheme,
+        base_parsed.netloc,
+        base_parsed.path,
+        urlencode(kept),
+        "",
+    ))
 
 
 def failure_category(method, error):

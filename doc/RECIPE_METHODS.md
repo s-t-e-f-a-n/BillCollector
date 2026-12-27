@@ -87,8 +87,8 @@ as `evaluate` re-opened the whole sync API.
 
 | Group | Methods |
 |---|---|
-| Locators | `locator`, `get_by_role`, `get_by_label`, `get_by_text`, `get_by_title`, `get_by_placeholder`, `get_by_test_id` |
-| Chain-continuing | `first`, `last`, `nth`, `filter`, `get`, `content_frame`, `frame_locator` |
+| Locators | `locator`, `get_by_role`, `get_by_label`, `get_by_text`, `get_by_title`, `get_by_placeholder`, `get_by_test_id`, `get_by_id` (single string `id` argument; most stable rung, emitted first by the trainer) |
+| Chain-continuing | `first`, `last`, `nth`, `filter`, `get`, `content_frame`, `frame_locator` (a step's `methods:` list may chain a disambiguation rung such as `get_by_role` -> `filter(has_text=...)` -> `first`, as emitted by the trainer) |
 | Read-only | `count`, `is_visible`, `inner_text`, `text_content`, `get_attribute`, `input_value` |
 | Actions | `click`, `fill`, `press` (the `press` key is restricted to `Enter` and `Tab`) |
 | Page-level | `goto`, `close` |

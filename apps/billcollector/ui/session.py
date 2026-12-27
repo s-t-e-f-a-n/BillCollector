@@ -82,6 +82,7 @@ import asyncio
 import base64
 import html as html_mod
 import json
+import logging
 import os
 import re
 import time
@@ -303,22 +304,116 @@ def repair_recipe_url(run, task) -> str | None:
     return f"/recipes/{task['service']}?run={run['id']}"
 
 
+REVIEW_EVIDENCE_FILENAME = "review_evidence.json"
+
+_logger = logging.getLogger(__name__)
+
+
+def format_method_chain(methods: list) -> str:
+    """Format a candidate's ``methods`` list as copyable chain text."""
+    parts = []
+    for entry in methods or []:
+        if not isinstance(entry, dict):
+            continue
+        name = entry.get("method") or ""
+        args = entry.get("arguments") or []
+        if not args:
+            parts.append(name)
+            continue
+        arg_strs = []
+        for item in args:
+            if isinstance(item, dict):
+                for k, v in item.items():
+                    if isinstance(v, bool):
+                        arg_strs.append(f"{k}={'true' if v else 'false'}")
+                    elif isinstance(v, str):
+                        arg_strs.append(f"{k}={json.dumps(v)}")
+                    else:
+                        arg_strs.append(f"{k}={v!r}")
+            else:
+                arg_strs.append(repr(item))
+        parts.append(f"{name}({', '.join(arg_strs)})")
+    return " |> ".join(parts)
+
+
+def append_review_evidence(run_id, entry: dict) -> None:
+    """Best-effort append of one evidence record to review_evidence.json."""
+    path = config.RUN_DIR / str(run_id) / REVIEW_EVIDENCE_FILENAME
+    try:
+        if path.exists():
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(data, list):
+                data = []
+        else:
+            data = []
+        data.append(entry)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(data, ensure_ascii=False, indent=2),
+                        encoding="utf-8")
+    except (OSError, ValueError) as e:
+        _logger.warning("Review evidence write failed (run %s): %s", run_id, e)
+
+
 def proposal_url(run, task) -> str | None:
     """The session page's **Review generated recipe** link (manual task
-    mode 3f): for a ``manual`` pause (waiting or ended - the pause
-    columns survive the finish), the recipe editor with the session's
-    trained proposal preloaded
+    mode 3f): for a ``manual`` or ``proposal_review`` pause (waiting or
+    ended - the pause columns survive the finish), the recipe editor with
+    the session's trained proposal preloaded
     (``/recipes/<service>?proposal=<run_id>``). None for the other pause
     reasons, for a run whose task row is missing, and - the standing
     case - when the proposal file does not exist in the run's data dir
     (the trainer writes it only when the capture trace holds a
     download event)."""
-    if run["pause_reason"] != "manual" or task is None:
+    if run["pause_reason"] not in ("manual", "proposal_review") or task is None:
         return None
     proposal = config.RUN_DIR / str(run["id"]) / MANUAL_PROPOSAL_FILENAME
     if not proposal.is_file():
         return None
     return f"/recipes/{task['service']}?proposal={run['id']}"
+
+
+def no_proposal_reason(run) -> str | None:
+    """Explanation for an ended manual/proposal_review run that produced no
+    ``recipe_proposal.yaml`` (W1 / F4 residual)."""
+    if run["pause_reason"] not in ("manual", "proposal_review"):
+        return None
+    if run["result"] == "cancelled":
+        return None
+    run_dir = config.RUN_DIR / str(run["id"])
+    if (run_dir / MANUAL_PROPOSAL_FILENAME).is_file():
+        return None
+    trace_path = run_dir / "capture_trace.json"
+    events: list = []
+    if trace_path.is_file():
+        try:
+            raw = json.loads(trace_path.read_text(encoding="utf-8"))
+            if isinstance(raw, list):
+                events = raw
+            elif isinstance(raw, dict) and isinstance(raw.get("events"), list):
+                events = raw["events"]
+        except (OSError, ValueError):
+            events = []
+    if not events:
+        return (
+            "No recipe proposal was generated because capture was not started "
+            "before finishing the session. Next time, click Start capture "
+            "before navigating and downloading."
+        )
+    has_download = any(
+        isinstance(ev, dict) and ev.get("type") == "download"
+        for ev in events
+    )
+    if not has_download:
+        return (
+            "No recipe proposal was generated because no download was "
+            "recorded during capture. Start capture before triggering the "
+            "download so the trainer can build a recipe."
+        )
+    return (
+        "No recipe proposal was generated because the captured steps could "
+        "not be mapped to recipe actions. Start capture before clicking "
+        "through the portal to the download."
+    )
 
 
 def control_client(sock_path: str) -> ControlClient:
@@ -669,6 +764,96 @@ def register_session(db: Database, orchestrator=None) -> None:
                         refs["clipboard_password"], refs["clipboard_otp"]):
                 btn.set_enabled(credentials)
             refs["cred_hint"].set_visibility(not credentials)
+            if refs.get("review_btn") is not None:
+                refs["review_btn"].set_visibility(bool(payload.get("trainable")))
+            if refs.get("capture_feed_box") is not None:
+                raw_events = payload.get("events")
+                events = raw_events if isinstance(raw_events, list) else []
+                live_yaml = str(payload.get("live_yaml") or "")
+                if refs.get("capture_feed_count") is not None:
+                    refs["capture_feed_count"].set_text(str(len(events)))
+                if refs.get("capture_feed_hint") is not None:
+                    if not capture_on:
+                        refs["capture_feed_hint"].set_text(
+                            "Capture is off. Click Start capture to watch "
+                            "the recipe YAML develop live."
+                        )
+                        refs["capture_feed_hint"].set_visibility(True)
+                    elif not live_yaml:
+                        refs["capture_feed_hint"].set_text(
+                            "Capture is on — interact with the page to see "
+                            "YAML steps develop here..."
+                        )
+                        refs["capture_feed_hint"].set_visibility(True)
+                    else:
+                        refs["capture_feed_hint"].set_visibility(False)
+                if refs.get("capture_graceful_next") is not None:
+                    g_next = bool(payload.get("graceful_next"))
+                    refs["capture_graceful_next"].set_enabled(capture_on)
+                    if (not refs.get("capture_graceful_inflight")
+                            and bool(refs["capture_graceful_next"].value) != g_next):
+                        refs["capture_graceful_syncing"] = True
+                        try:
+                            refs["capture_graceful_next"].value = g_next
+                        finally:
+                            refs["capture_graceful_syncing"] = False
+                if refs.get("capture_graceful_last") is not None:
+                    refs["capture_graceful_last"].set_enabled(
+                        capture_on and bool(events))
+                if refs.get("capture_yaml_box") is not None:
+                    if live_yaml != refs.get("capture_yaml_sig"):
+                        refs["capture_yaml_sig"] = live_yaml
+                        refs["capture_yaml_box"].clear()
+                        if live_yaml:
+                            blocks = _yaml_step_blocks(live_yaml)
+                            latest_step = None
+                            for st_no, text in blocks:
+                                if st_no is not None and "method: close" not in text:
+                                    latest_step = st_no
+                            parts = []
+                            for st_no, text in blocks:
+                                escaped = html_mod.escape(text)
+                                step_attr = (
+                                    f' data-live-yaml-step="{st_no}"'
+                                    if st_no is not None else ""
+                                )
+                                if latest_step is not None and st_no == latest_step:
+                                    parts.append(
+                                        f'<div{step_attr} class="bg-amber-500/20 '
+                                        'border-l-2 border-amber-400 px-2 py-1 '
+                                        'rounded-r text-amber-100">'
+                                        f"{escaped}</div>"
+                                    )
+                                else:
+                                    parts.append(
+                                        f'<div{step_attr} class="px-2 py-0.5 '
+                                        f'text-slate-300">{escaped}</div>'
+                                    )
+                            with refs["capture_yaml_box"]:
+                                ui.html(
+                                    '<pre class="m-0 font-mono text-[11px] '
+                                    'leading-relaxed whitespace-pre '
+                                    'overflow-x-auto">'
+                                    + "".join(parts)
+                                    + "</pre>",
+                                    sanitize=False,
+                                ).classes("w-full").mark("session-capture-yaml")
+                            if latest_step is not None:
+                                ui.run_javascript(
+                                    "(() => {"
+                                    f"const el = document.querySelector('[data-live-yaml-step=\"{latest_step}\"]');"
+                                    "if (!el) return;"
+                                    "const scroller = el.closest('.overflow-y-auto');"
+                                    "if (scroller) {"
+                                    "const top = scroller.scrollTop + ("
+                                    "el.getBoundingClientRect().top - scroller.getBoundingClientRect().top);"
+                                    "scroller.scrollTo({top: Math.max(0, top - 24), behavior: 'smooth'});"
+                                    "} else {"
+                                    "el.scrollIntoView({block: 'nearest', behavior: 'smooth'});"
+                                    "}"
+                                    "})();"
+                                )
+                    refs["capture_yaml_box"].set_visibility(bool(live_yaml))
             just_enabled = False
             if capture_on:
                 refs["capture_btn"].disable()
@@ -678,7 +863,6 @@ def register_session(db: Database, orchestrator=None) -> None:
                 if not refs.get("copilot_enabled"):
                     refs["copilot_enabled"] = True
                     just_enabled = True
-                    refs["copilot_hint"].set_visibility(False)
                     if refs.get("copilot_tooltip") is not None:
                         refs["copilot_tooltip"].set_visibility(False)
                     refs["copilot_tab"].enable()
@@ -723,8 +907,9 @@ def register_session(db: Database, orchestrator=None) -> None:
             state_badge.set_text(new_state)
             state_badge.props(f"color={STATE_COLORS.get(new_state, 'grey')}")
             menu_cancel.set_visibility(new_state == "waiting")
-            if new_state != state_sig["sig"]:
-                state_sig["sig"] = new_state
+            new_sig = (new_state, run_row["pause_reason"])
+            if new_sig != state_sig["sig"]:
+                state_sig["sig"] = new_sig
                 if refs.get("copilot_timer") is not None:
                     refs["copilot_timer"].cancel()
                 refs["copilot_timer"] = None
@@ -732,8 +917,16 @@ def register_session(db: Database, orchestrator=None) -> None:
                     refs["manual_timer"].cancel()
                 refs["manual_timer"] = None
                 if new_state == "ended":
-                    ui.navigate.to("/")
-                    return
+                    if (run_row["pause_reason"] in ("manual", "proposal_review")
+                            and run_row["result"] != "cancelled"):
+                        proposal_link = proposal_url(
+                            run_row, db.get_task(run_row["task_id"]))
+                        if proposal_link:
+                            ui.navigate.to(proposal_link)
+                            return
+                    else:
+                        ui.navigate.to("/")
+                        return
                 bar_tabs_box.clear()
                 bar_row2_box.clear()
                 content_box.clear()
@@ -955,6 +1148,14 @@ def register_session(db: Database, orchestrator=None) -> None:
                 return
             recipe_path = config.recipe_path_for(task["service"])
             if not recipe_path.exists():
+                with ui.card().classes(
+                        "w-full xl:w-[26rem] shrink-0 border border-slate-800 "
+                        "bg-slate-900/90 p-3 gap-2") \
+                        .mark("session-capture-feed-placeholder"):
+                    ui.label("Live recipe YAML").classes(
+                        "text-sm font-semibold text-slate-100")
+                    ui.label("Starting browser session…").classes(
+                        "text-xs text-slate-400")
                 return
             try:
                 raw_yaml = recipe_path.read_text(encoding="utf-8")
@@ -997,11 +1198,13 @@ def register_session(db: Database, orchestrator=None) -> None:
             }
             _refresh_recipe_reference(target_refs, run_row)
 
-        def render_novnc(run, refs_dict: dict | None = None) -> None:
+        def render_novnc(run, refs_dict: dict | None = None,
+                         right_panel=None) -> None:
             """The noVNC view (M3 decision 6, C6): the same-origin
-            iframe while the run is alive, paired side-by-side with the
-            Recipe Reference panel (Steps | YAML, YAML default) when a
-            recipe exists. No port on the row -> a hint instead of a
+            iframe while the run is alive, paired side-by-side with either
+            an explicit ``right_panel`` (manual training live capture feed)
+            or the Recipe Reference panel (Steps | YAML, YAML default) when
+            a recipe exists. No port on the row -> a hint instead of a
             dead iframe."""
             port = run["novnc_port"]
             if port is None:
@@ -1032,7 +1235,10 @@ def register_session(db: Database, orchestrator=None) -> None:
                             "}, 1000);"
                             "})();"
                         )
-                    _render_recipe_reference(run, refs_dict)
+                    if right_panel is not None:
+                        right_panel()
+                    else:
+                        _render_recipe_reference(run, refs_dict)
 
         def open_shot(url: str) -> None:
             """Step thumbnail click -> the full image in a dialog (the
@@ -1365,8 +1571,18 @@ def register_session(db: Database, orchestrator=None) -> None:
                         "Start capture", icon="fiber_manual_record") \
                         .props("no-caps dense color=primary") \
                         .mark("session-capture-start")
+                    with refs["capture_btn"]:
+                        ui.tooltip(
+                            "Pass any login challenge first, then start "
+                            "capture before navigating and downloading"
+                        ).mark("session-capture-tooltip")
                     with ui.row().classes("items-center gap-1.5") \
                             .mark("session-manual-controls"):
+                        refs["review_btn"] = ui.button(
+                            "Review proposal", icon="fact_check") \
+                            .props("no-caps dense color=secondary") \
+                            .mark("session-review-proposal")
+                        refs["review_btn"].set_visibility(False)
                         refs["finish_btn"] = ui.button(
                             "Finish session", icon="check") \
                             .props("no-caps dense color=primary") \
@@ -1378,19 +1594,85 @@ def register_session(db: Database, orchestrator=None) -> None:
                         with refs["cancel_btn"]:
                             ui.tooltip("Cancel run")
 
+            def render_capture_feed() -> None:
+                with ui.card().classes(
+                        "w-full xl:w-[26rem] shrink-0 sticky top-2 "
+                        "border border-slate-800 bg-slate-900/90 p-3 gap-2") \
+                        .mark("session-capture-feed"):
+                    with ui.row().classes(
+                            "w-full items-center justify-between shrink-0"):
+                        ui.label("Live recipe YAML") \
+                            .classes("text-sm font-semibold text-slate-100")
+                        refs["capture_feed_count"] = ui.badge(
+                            "0", color="slate") \
+                            .mark("session-capture-feed-count")
+                    with ui.row().classes(
+                            "w-full items-center justify-between gap-2 "
+                            "border-b border-slate-800 pb-2 shrink-0"):
+                        refs["capture_graceful_syncing"] = False
+
+                        async def _on_graceful_next(e) -> None:
+                            if refs.get("capture_graceful_syncing"):
+                                return
+                            enabled = bool(e.value)
+                            refs["capture_graceful_inflight"] = True
+                            try:
+                                ok = await do_action(
+                                    "capture_graceful_next",
+                                    "Next click marked optional"
+                                    if enabled else None,
+                                    enabled=enabled,
+                                )
+                            finally:
+                                refs["capture_graceful_inflight"] = False
+                            if ok:
+                                await refresh_manual_status()
+
+                        async def _on_graceful_last(_e=None) -> None:
+                            ok = await do_action(
+                                "capture_graceful_last",
+                                "Toggled optional on last step",
+                            )
+                            if ok:
+                                await refresh_manual_status()
+
+                        refs["capture_graceful_next"] = ui.switch(
+                            "Optional next click", value=False,
+                            on_change=_on_graceful_next,
+                        ).props("dense").classes("text-xs text-slate-300") \
+                            .mark("session-capture-graceful-next")
+                        refs["capture_graceful_next"].set_enabled(False)
+                        refs["capture_graceful_last"] = ui.button(
+                            "Mark last optional",
+                            on_click=_on_graceful_last,
+                        ).props("no-caps dense flat size=sm") \
+                            .mark("session-capture-graceful-last")
+                        refs["capture_graceful_last"].set_enabled(False)
+                    refs["capture_feed_hint"] = ui.label(
+                        "Capture is off. Click Start capture to watch the "
+                        "recipe YAML develop live."
+                    ).classes("text-xs text-slate-400") \
+                        .mark("session-capture-feed-hint")
+                    refs["capture_feed_box"] = ui.column().classes(
+                        "w-full gap-1 max-h-[68vh] overflow-y-auto") \
+                        .mark("session-capture-feed-list")
+                    with refs["capture_feed_box"]:
+                        refs["capture_yaml_box"] = ui.column().classes(
+                            "w-full bg-slate-950 p-2 rounded border "
+                            "border-slate-800"
+                        )
+                        refs["capture_yaml_box"].set_visibility(False)
+                    refs["capture_yaml_sig"] = ""
+
             with box:
                 with ui.column().classes("w-full gap-2") \
                         .mark("session-manual"):
-                    refs["copilot_hint"] = ui.label(
-                        "Start capture to enable the Copilot view.") \
-                        .classes("text-xs text-slate-400") \
-                        .mark("session-copilot-hint")
                     with ui.tab_panels(tabs, value="noVNC") \
                             .classes("w-full") \
                             .mark("session-manual-tabs"):
                         with ui.tab_panel("noVNC") \
                                 .mark("session-novnc-tab-panel"):
-                            render_novnc(run)
+                            render_novnc(run, right_panel=render_capture_feed)
                         with ui.tab_panel("Copilot") \
                                 .mark("session-copilot-panel") \
                                 as copilot_panel:
@@ -1441,6 +1723,14 @@ def register_session(db: Database, orchestrator=None) -> None:
                     refs["capture_btn"].enable()
                     refs["capture_btn"].set_text("Start capture")
 
+            async def on_review(_e) -> None:
+                refs["review_btn"].disable()
+                if await do_action(
+                        "review_proposal", "Entering proposal review…"):
+                    refresh()
+                else:
+                    refs["review_btn"].enable()
+
             async def on_finish(_e) -> None:
                 if await do_action(
                         "resume", "Session finished; the run ends"):
@@ -1453,10 +1743,247 @@ def register_session(db: Database, orchestrator=None) -> None:
             refs["clipboard_otp"].on(
                 "click", lambda _e: on_clipboard(_e, "otp"))
             refs["capture_btn"].on("click", on_capture_start)
+            refs["review_btn"].on("click", on_review)
             refs["finish_btn"].on("click", on_finish)
             refs["cancel_btn"].on("click", open_cancel_dialog)
             refs["manual_timer"] = ui.timer(
                 REFRESH_INTERVAL, refresh_manual_status)
+
+        def render_proposal_review(box, run, refs) -> None:
+            """The opt-in proposal review hold (``pause_reason ==
+            'proposal_review'``): noVNC embed + live-testable candidate rows
+            from ``pause_context['candidates']`` + read-only trace elements."""
+            try:
+                ctx = json.loads(run["pause_context"] or "{}")
+            except (TypeError, ValueError):
+                ctx = {}
+            if not isinstance(ctx, dict):
+                ctx = {}
+            candidates = ctx.get("candidates") or []
+            trace_elements = ctx.get("elements") or []
+            selected: dict[int, str] = {}
+
+            grouped: dict[int, list[dict]] = {}
+            for cand in candidates:
+                if not isinstance(cand, dict):
+                    continue
+                step_num = cand.get("step")
+                grouped.setdefault(step_num, []).append(cand)
+            for step_num, rows in grouped.items():
+                if rows:
+                    selected[step_num] = str(rows[0].get("rung") or "")
+
+            def record_selection(outcome_label: str) -> None:
+                append_review_evidence(run_id, {
+                    "type": "selection",
+                    "outcome": outcome_label,
+                    "selected": dict(selected),
+                    "ts": time.time(),
+                })
+
+            async def on_review_finish(_e) -> None:
+                record_selection("finish")
+                if await do_action(
+                        "resume", "Proposal review finished; the run ends"):
+                    refresh()
+
+            def on_review_cancel(_e) -> None:
+                record_selection("cancel")
+                open_cancel_dialog()
+
+            bar_row2_box.clear()
+            with bar_row2_box:
+                proposal_link = proposal_url(run, task)
+                if proposal_link:
+                    ui.link("Open proposal in editor", proposal_link) \
+                        .props("no-caps") \
+                        .classes("text-sm text-sky-400 hover:text-sky-300") \
+                        .mark("session-review-proposal-link")
+                ui.space()
+                with ui.row().classes("items-center gap-1.5") \
+                        .mark("session-review-controls"):
+                    refs["finish_btn"] = ui.button(
+                        "Finish run", icon="check") \
+                        .props("no-caps dense color=primary") \
+                        .mark("session-review-finish")
+                    refs["cancel_btn"] = ui.button(
+                        "Cancel run", icon="cancel") \
+                        .props("no-caps dense color=negative") \
+                        .mark("session-review-cancel")
+            refs["finish_btn"].on("click", on_review_finish)
+            refs["cancel_btn"].on("click", on_review_cancel)
+
+            with box:
+                with ui.column().classes("w-full gap-3") \
+                        .mark("session-proposal-review"):
+                    render_novnc(run)
+                    with ui.card().classes("w-full bg-slate-900 border border-slate-800") \
+                            .mark("session-review-candidates"):
+                        ui.label("Trained locator candidates").classes(
+                            "text-h6 text-slate-100")
+                        ui.label(
+                            "Each step lists locator candidates from strongest "
+                            "to fallback. Click Test to verify a candidate "
+                            "against the live page; your selected candidate "
+                            "is used in the saved recipe."
+                        ).classes("text-sm text-slate-400") \
+                            .mark("session-review-help")
+                        if not grouped:
+                            ui.label(
+                                "Training failed — no candidates available. "
+                                "You can finish or cancel the run."
+                            ).classes("text-sm text-amber-400") \
+                                .mark("session-review-empty")
+                        else:
+                            for step_num, rows in grouped.items():
+                                el_meta = rows[0].get("el") or {}
+                                el_parts = [
+                                    f"{k}={el_meta[k]}"
+                                    for k in ("tag", "role", "name", "label", "text")
+                                    if el_meta.get(k)
+                                ]
+                                with ui.column().classes(
+                                        "w-full gap-1.5 py-2 border-t border-slate-800") \
+                                        .mark(f"session-review-step-{step_num}"):
+                                    ui.label(
+                                        f"Step {step_num}"
+                                        + (f" · {', '.join(el_parts)}" if el_parts else "")
+                                    ).classes("text-sm font-semibold text-slate-200")
+                                    radio_opts = {
+                                        str(r.get("rung") or i): str(r.get("rung") or i)
+                                        for i, r in enumerate(rows)
+                                    }
+                                    radio = ui.radio(
+                                        radio_opts,
+                                        value=selected.get(step_num),
+                                        on_change=lambda e, s=step_num: selected.__setitem__(
+                                            s, str(e.value)),
+                                    ).props("inline dense") \
+                                        .mark(f"session-review-radio-{step_num}")
+                                    _ = radio
+                                    for idx, cand in enumerate(rows):
+                                        rung_tag = str(cand.get("rung") or "")
+                                        chain_text = format_method_chain(
+                                            cand.get("methods") or [])
+                                        with ui.row().classes(
+                                                "w-full items-center gap-2 flex-wrap") \
+                                                .mark(f"session-review-row-{step_num}-{idx}"):
+                                            ui.badge(rung_tag, color="indigo") \
+                                                .mark(f"session-review-rung-{step_num}-{idx}")
+                                            ui.label(chain_text) \
+                                                .classes("text-xs font-mono text-slate-300 break-all") \
+                                                .mark(f"session-review-chain-{step_num}-{idx}")
+                                            result_lbl = ui.label("") \
+                                                .classes("text-xs font-mono text-slate-400") \
+                                                .mark(f"session-review-result-{step_num}-{idx}")
+
+                                            async def on_test(
+                                                _e,
+                                                c=cand,
+                                                s=step_num,
+                                                r=rung_tag,
+                                                lbl=result_lbl,
+                                            ) -> None:
+                                                run_row = db.get_run(run_id)
+                                                if run_row is None or not run_row["control_sock"]:
+                                                    lbl.set_text("probe failed")
+                                                    return
+                                                try:
+                                                    res = await asyncio.to_thread(
+                                                        send_action,
+                                                        run_row["control_sock"],
+                                                        "locator_test",
+                                                        locator={"methods": c.get("methods") or []},
+                                                    )
+                                                except ControlError:
+                                                    lbl.set_text("probe failed")
+                                                    append_review_evidence(run_id, {
+                                                        "type": "test",
+                                                        "step": s,
+                                                        "rung": r,
+                                                        "matches": None,
+                                                        "visible": None,
+                                                        "ts": time.time(),
+                                                    })
+                                                    return
+                                                m = res.get("matches")
+                                                v = res.get("visible")
+                                                if m is None:
+                                                    lbl.set_text("probe failed")
+                                                else:
+                                                    lbl.set_text(f"matches={m}, visible={v}")
+                                                append_review_evidence(run_id, {
+                                                    "type": "test",
+                                                    "step": s,
+                                                    "rung": r,
+                                                    "matches": m,
+                                                    "visible": v,
+                                                    "ts": time.time(),
+                                                })
+
+                                            ui.button("Test", icon="play_arrow",
+                                                      on_click=on_test) \
+                                                .props("no-caps dense outline") \
+                                                .mark(f"session-review-test-{step_num}-{idx}")
+
+                    proposal_path = (
+                        config.RUN_DIR / str(run["id"]) / MANUAL_PROPOSAL_FILENAME
+                    )
+                    if proposal_path.is_file():
+                        try:
+                            proposal_text = proposal_path.read_text(
+                                encoding="utf-8")
+                        except OSError:
+                            proposal_text = ""
+                        with ui.card().classes(
+                                "w-full bg-slate-900 border border-slate-800") \
+                                .mark("session-review-proposal-preview"):
+                            ui.label("Generated recipe proposal").classes(
+                                "text-h6 text-slate-100")
+                            ui.label(
+                                "Next step: click Finish run to end the "
+                                "session and open this proposal in the recipe "
+                                "editor, where you can review and save it."
+                            ).classes("text-sm text-emerald-400") \
+                                .mark("session-review-next-step")
+                            if proposal_text:
+                                ui.label(proposal_text).classes(
+                                    "w-full text-xs font-mono text-slate-300 "
+                                    "whitespace-pre-wrap overflow-x-auto "
+                                    "max-h-96 overflow-y-auto bg-slate-950 "
+                                    "p-3 rounded border border-slate-800"
+                                ).mark("session-review-proposal-yaml")
+
+                    if trace_elements:
+                        with ui.expansion("Page at capture time").classes(
+                                "w-full bg-slate-900 border border-slate-800") \
+                                .mark("session-review-elements"):
+                            for el in trace_elements:
+                                if not isinstance(el, dict):
+                                    continue
+                                ui.label(
+                                    f"{el.get('n')} · {el.get('role') or ''} · {el.get('name') or ''}"
+                                ).classes("text-xs font-mono text-slate-400")
+
+                def build_review_details() -> None:
+                    with ui.card().classes(f"w-full {pause_surface()}") \
+                            .mark("session-pause"):
+                        ui.label("Proposal review").classes(
+                            f"{pause_text()} text-h6")
+                        if run["pause_reason"]:
+                            ui.label(f"Reason: {run['pause_reason']}") \
+                                .mark("session-pause-reason")
+                        if run["pause_prompt"]:
+                            ui.label(f"Prompt: {run['pause_prompt']}") \
+                                .mark("session-pause-prompt")
+                        refs["deadline"] = ui.label("") \
+                            .mark("session-pause-deadline")
+
+                render_details_footer(
+                    run, refs,
+                    _details_summary_text(
+                        run, deadline_text(run["pause_deadline_at"])),
+                    build_review_details)
 
         def render_running(box, run, refs) -> None:
             """The running view: direct noVNC + side-by-side Recipe
@@ -1551,6 +2078,18 @@ def register_session(db: Database, orchestrator=None) -> None:
                                 .mark("session-repair"):
                             ui.icon("arrow_forward").classes("text-base")
             with box:
+                if proposal_link is None:
+                    reason = no_proposal_reason(run)
+                    if reason:
+                        with ui.card().classes(
+                                "w-full border border-amber-800/60 bg-slate-900") \
+                                .mark("session-no-proposal"):
+                            ui.label("No recipe proposal generated") \
+                                .classes("text-h6 text-amber-300") \
+                                .mark("session-no-proposal-title")
+                            ui.label(reason) \
+                                .classes("text-sm text-slate-300") \
+                                .mark("session-no-proposal-reason")
                 summary = pause_context_summary(run)
                 if summary is not None:
                     with ui.card().classes(
@@ -1649,15 +2188,18 @@ def register_session(db: Database, orchestrator=None) -> None:
         # ---- State machine (M3 decision 3, the ~2 s poll) ---------------
         content_box = ui.column().classes("w-full gap-3") \
             .mark("session-content")
-        state_sig = {"sig": state}
+        state_sig = {"sig": (state, run["pause_reason"])}
 
         def render_waiting_dispatch(box, run, refs) -> None:
             """The waiting view's dispatcher (manual task mode 3f): a
-            ``manual`` session gets the noVNC-first session view, every
+            ``manual`` session gets the noVNC-first session view,
+            ``proposal_review`` gets the live candidate review view, every
             other pause reason (``step_failed``, ``wait_user``,
             ``download_failed``) the Copilot-first pause view."""
             if run["pause_reason"] == "manual":
                 render_manual_waiting(box, run, refs)
+            elif run["pause_reason"] == "proposal_review":
+                render_proposal_review(box, run, refs)
             else:
                 render_waiting(box, run, refs)
 
@@ -1681,6 +2223,8 @@ def register_session(db: Database, orchestrator=None) -> None:
                 # the first status poll fills the assist line and
                 # enables the Copilot view when capture is already on.
                 await refresh_manual_status()
+            elif run["pause_reason"] == "proposal_review":
+                pass
             else:
                 # The initial Copilot fetch (M3 decision 4): the
                 # operator gets the live screenshot and the element list

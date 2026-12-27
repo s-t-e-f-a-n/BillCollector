@@ -4,11 +4,31 @@ Thank you for your interest in contributing. There are two ways:
 
 - **Recipes** — the YAML browser automation for a web portal you use. The
   lowest barrier to entry, no code required: see
-  [Configure BillCollector](README.md#configure-billcollector) in the README,
+   [Configure BillCollector](doc/CONFIGURATION.md),
   and share your recipes. Recipes stay inside the closed safety surface of the
   [method contract](doc/RECIPE_METHODS.md#2-dispatch-model-the-playwright-surface)
   (deny-by-default method allowlist, control-word and document gates).
 - **Code** — bug fixes, features, test coverage, and tooling.
+
+## How you can help
+
+- **Star this project** on GitHub.
+- **Share** it with your network.
+- **Contribute** recipes for more web services - see how to [Configure BillCollector](doc/CONFIGURATION.md) and get familiar with the YAML recipes. Publish a verified recipe upstream via the one-click or copy-paste paths in [Publishing a verified recipe](doc/RECIPE_AUTHORING.md#publishing-a-verified-recipe). Share your recipes 🙂🙂🙂
+- **Contribute code** - fork this repository, create a branch from `main`, and open a pull request against `main`. There is no CI pipeline yet: changes are validated in the [local regression test environment](doc/DEVELOPMENT.md#local-regression-test-environment) and in production runs before being integrated. The contribution rules (ownership, PR requirements, proof, security, AI-assisted code) are in [this file](#rules).
+- **Discuss** your ideas for improvements, more use cases and any comments by leaving notes in the Discussion area.
+
+> 💡 **Tip**  
+> Make yourself familiar with the Playwright [Locator API](https://playwright.dev/python/docs/locators): BillCollector recipes are nothing but chains of locator calls and actions.  
+> `helpers/BillCollectorCreateRecipe_pw.py -g --url <url> --service <name>` opens a headed recorder for a new service: it records element metadata only - never the values you type or paste - and offers the vault credentials on the display clipboard (`u` / `p` / `o` at the terminal prompt, `Ctrl+V` in the browser). Pass the challenge, log in, trigger the download, then give a post-login success marker (an element visible only when logged in) and a validated YAML recipe is written - see [Training a protected-login recipe](doc/RECIPE_AUTHORING.md#training-a-protected-login-recipe).  
+> The helper's `-t` path still translates an existing `playwright codegen` file: it maps the credential fills to variables, aborts on a surviving literal (residual-credential scan), and splits a found login into the phased `login` block when you give a success marker. The raw codegen writes every fill value to its output file - keep it gitignored.  
+> In service (an existing portal on the daemon), a [manual task session](doc/MANUAL_TASKS.md) supersedes this workflow: the session browser runs on the task's production profile with real downloads, and the captured session trains the recipe proposal directly. The helper stays for offline and dev use.
+
+## Contributors
+
+External contributions are welcome and credited:
+
+- [flowcool](https://github.com/flowcool) — secret-free vault request diagnostics (PR #11), Docker build context hardening that keeps private runtime artifacts out of the image (PR #12), the vault transport: in-process DNS vetting with requests pinned to validated local targets (PR #13), and Playwright image hardening that validates Python dependencies at build time and strips the pip/wheel installers from the runtime image (PR #16).
 
 ## How development works
 
@@ -18,8 +38,8 @@ BillCollector is trunk-based with release tags:
   project publishes. You branch from it and target your PRs at it.
 - **Release tags** (e.g. `v0.4`) mark validated releases.
 - There is **no CI pipeline yet**: changes are validated in the [local
-  regression test environment](README.md#local-regression-test-environment)
-  and in production runs before being integrated.
+   regression test environment](doc/DEVELOPMENT.md#local-regression-test-environment)
+   and in production runs before being integrated.
 
 Open an **issue** before starting a feature — and always before touching a
 shared interface (see [Shared interfaces](#shared-interfaces) below).
@@ -77,7 +97,7 @@ example and a focused Chromium check. See the [quick start](doc/QUICKSTART.md)
 and [symptom guide](doc/TROUBLESHOOTING.md) for daemon setup and diagnosis.
 
 - `bash install_local.sh playwright` sets up the Python environment and
-  Chromium (see the README for debugging).
+   Chromium (see [doc/DEVELOPMENT.md](doc/DEVELOPMENT.md) for debugging).
 - Verify your change from the repository root:
 
   ```bash

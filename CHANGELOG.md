@@ -9,8 +9,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [v0.10.0] - 2026-12-27
+
 ### Added
 
+- Structural training candidates and opt-in live proposal review hold:
+  - Added `get_by_id` to the closed recipe safety contract (`SAFETY_METHOD_ALLOWLIST`, `LOCATOR_METHODS`, `LOCATOR_TARGET_KEYS`, and `recipe-pw-schema.yaml`).
+  - Capture metadata now records element `id` and raw anchor `href` (sanitized in the trace alongside `el.url`).
+  - The manual-session trainer now emits a structural-first full ladder (`get_by_id` -> `a[href='...']` -> `get_by_role` with `filter(has_text)` + `first` disambiguation on ambiguous pages -> `get_by_label` -> `get_by_text`), exposes `train_recipe_candidates`, and keeps one top-rung locator per step in the proposal YAML.
+  - `locator_from_candidate` / `locator_test` now accept chain-capable `methods` candidates alongside the legacy `locatorType` + `arguments` form.
+  - Control protocol bumped to v4 with `review_proposal`; manual sessions offer an opt-in **Review proposal** hold (`pause_reason = "proposal_review"`) with live-testable candidate rows, read-only capture-time context elements, a best-effort `review_evidence.json` sidecar, and timeout mapped to the completed path.
 - The recipe catalog now carries optional run-evidence and country
   metadata: a one-click **Contribute / Push** writes `Verified-At` (the
   verified run's date) and `Verified-Recipe-Sha256` trailers bound to the
@@ -58,10 +66,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Manual capture: a one-shot **Re-record in Manual Mode** (an auto task gets
   the full manual view without changing its saved mode) and a **Save & Resume
   Run** action on the live editor, so an in-pause repair can be saved and
-  resumed without the Save -> navigate back -> Resume round-trip. The managed
-  display uses `x11vnc -shared` so a human noVNC tab and the automation client
-  can attach at once, and both manual and auto Chromium launches suppress the
-  Google Translate and "Save password?" popups.
+  resumed without the Save -> navigate back -> Resume round-trip. The session
+  page shows a live preview of the recipe YAML the capture is building, with
+  the newest step highlighted as it appears. The managed display uses
+  `x11vnc -shared` so a human noVNC tab and the automation client can attach
+  at once, and both manual and auto Chromium launches suppress the Google
+  Translate and "Save password?" popups.
 - Recipe version transport & compatibility gating: every recipe contribution
   now carries `BillCollector-Version`, `Recipe-Schema` and `Verified-At`
   trailers (the meaningless bare local run ID is dropped from upstream-facing
@@ -181,7 +191,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Version chip: three-component `vX.Y.Z` git tags are now classified as a
   release build next to the two-component `vX.Y` shape — a build from tag
   `v1.2.3` shows the neutral "Release v1.2.3" chip instead of the amber
-  "Not a release build" note.
+   "Not a release build" note.
+- README reworked into a minimal landing page (pitch, features, how it
+  works, quick start, documentation index); the walkthroughs split into
+  `doc/PREREQUISITES.md`, `doc/CONFIGURATION.md`, `doc/WEB_UI.md`,
+  `doc/MANUAL_TASKS.md`, `doc/MIGRATION.md` and `doc/DEVELOPMENT.md`, the
+  published-image / build-from-source install walkthrough merged into
+  `doc/QUICKSTART.md`, and the DuckDNS/nslookup screenshots removed.
 
 ### Fixed
 

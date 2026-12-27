@@ -311,6 +311,14 @@ def validate_method_recipe(recipe):
                     _validate_bind_invoice_keys(arguments)
                 if name in _RESERVED:
                     continue
+                if name == 'get_by_id':
+                    kwargs = _kwargs(arguments)
+                    if set(kwargs.keys()) != {'id'} or not isinstance(kwargs['id'], str):
+                        raise ValueError('get_by_id requires a single string id argument')
+                    if not any(_attribute(owner, 'locator') is not None for owner in owners):
+                        raise ValueError('unknown public Playwright attribute')
+                    owners = {sync_api.Locator}
+                    continue
                 following, failures = set(), []
                 for owner in owners:
                     found = _attribute(owner, name)

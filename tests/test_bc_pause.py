@@ -579,6 +579,55 @@ class WaitingLoopTests(PauseTestBase):
         self.assertEqual(self.ctx.pause_count, 2)
         self.assertTrue((config.RUN_DIR / str(self.run_id) / "pause_2.png").exists())
 
+    def test_pause_loop_returns_review_on_review_proposal_action(self):
+        thread, outcome = self._run_pause(
+            reason="manual", prompt="p", step_action_json=None, error=None)
+        sock_path = self._wait_for_socket()
+        resp = ControlClient(sock_path).request("review_proposal")
+        thread.join(timeout=10)
+        self.assertFalse(thread.is_alive())
+        self.assertTrue(resp["ok"])
+        self.assertEqual(outcome["value"], "review")
+
+    def test_pause_loop_candidates_and_elements_kwargs(self):
+        cands = [{"step": 3, "rung": "structural_id", "source": "trainer",
+                  "methods": [{"method": "get_by_id", "arguments": [{"id": "dl"}]}]}]
+        raw_els = [
+            {"role": "link", "name": "PDF", "id": "dl",
+             "rect": {"x": 1, "y": 2, "w": 30, "h": 15},
+             "locator": {"locatorType": "get_by_role",
+                         "arguments": {"role": "link", "name": "PDF"}},
+             "actionTypes": ["click"]},
+        ]
+        thread, outcome = self._run_pause(
+            reason="proposal_review", prompt="p", step_action_json=None,
+            error=None, candidates=cands, elements=raw_els)
+        sock_path = self._wait_for_socket()
+        client = ControlClient(sock_path)
+        context = client.request("context")["context"]
+        self.assertEqual(context["candidates"], cands)
+        self.assertEqual(len(context["elements"]), 1)
+        self.assertEqual(context["elements"][0]["n"], 1)
+        self.assertEqual(context["elements"][0]["id"], "dl")
+        client.request("cancel")
+        thread.join(timeout=10)
+        self.assertEqual(outcome["value"], "cancel")
+
+    def test_pause_context_omits_candidates_when_not_passed_and_handles_none_page(self):
+        self.ctx.page = None
+        ctx_no_els = pause.build_pause_context(
+            self.ctx, "manual", "p", None, None, "2099-01-01T00:00:00")
+        self.assertNotIn("candidates", ctx_no_els)
+        self.assertEqual(ctx_no_els["elements"], [])
+
+        ctx_with_els = pause.build_pause_context(
+            self.ctx, "proposal_review", "p", None, None, "2099-01-01T00:00:00",
+            elements=[{"role": "button", "name": "Go",
+                       "rect": {"x": 0, "y": 0, "w": 10, "h": 10},
+                       "locator": {}, "actionTypes": ["click"]}])
+        self.assertEqual(len(ctx_with_els["elements"]), 1)
+        self.assertEqual(ctx_with_els["elements"][0]["n"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

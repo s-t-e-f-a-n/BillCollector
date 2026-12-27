@@ -76,10 +76,11 @@ from .pagestate import PageState
 from .pause import (make_capture_action_handlers, pause_loop,
                     scan_elements)
 from .redaction import (failure_category, failure_record,
-                        launch_failure_record, sanitize_url)
+                        launch_failure_record, sanitize_capture_url,
+                        sanitize_url)
 from . import secrets as secret_store
 from .recipes import _locator_prefix_len, load_recipe, recipe_file_sha256
-from .trainer import train_recipe
+from .trainer import train_recipe, train_recipe_candidates
 from .variables import DateContext, expand_argument, validate_variable_recipe
 from .vault import (
     VAULT_MAX_ATTEMPTS,
@@ -372,16 +373,44 @@ def _start_display_stack(db, run_id, display_number):
 
 
 def _ensure_pdf_preference(profile_dir):
-    """Create the profile's Default/Preferences with the PDF-external
-    preference when missing - the legacy ``init_browser_profile`` preference
-    write without the deletion (the per-task profile is persistent, never
-    wiped, and cookies survive between runs)."""
+    """Ensure the profile's Default/Preferences disables inline PDF viewing,
+    Google Translate prompts, and Chrome Password Manager save bubbles.
+
+    Merges into an existing Preferences JSON without clobbering other keys,
+    so both fresh and existing persistent per-task profiles suppress the
+    Translate and Save-password bubbles (F2 / Q3)."""
     default_dir = profile_dir / "Default"
     default_dir.mkdir(parents=True, exist_ok=True)
     prefs = default_dir / "Preferences"
-    if not prefs.exists():
-        content = {"plugins": {"always_open_pdf_externally": True}}
-        prefs.write_text(json.dumps(content, indent=2), encoding="utf-8")
+    data = {}
+    if prefs.exists():
+        try:
+            loaded = json.loads(prefs.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                data = loaded
+        except (OSError, ValueError):
+            data = {}
+    plugins = data.get("plugins")
+    if not isinstance(plugins, dict):
+        plugins = {}
+        data["plugins"] = plugins
+    plugins["always_open_pdf_externally"] = True
+
+    data["credentials_enable_service"] = False
+    profile = data.get("profile")
+    if not isinstance(profile, dict):
+        profile = {}
+        data["profile"] = profile
+    profile["password_manager_enabled"] = False
+    profile["password_manager_leak_detection"] = False
+
+    translate = data.get("translate")
+    if not isinstance(translate, dict):
+        translate = {}
+        data["translate"] = translate
+    translate["enabled"] = False
+
+    prefs.write_text(json.dumps(data, indent=2), encoding="utf-8")
 
 
 def _set_download_preference(profile_dir, staging_dir):
@@ -1027,11 +1056,91 @@ class _ManualCapture:
         self._cdp_downloads = None  # the independent CDP download listener
         self._started = False
         self._started_at = None
+        self._frozen = False
+        self._graceful_next = False
+
+    @property
+    def graceful_next(self) -> bool:
+        with self._lock:
+            return self._graceful_next
+
+    def set_graceful_next(self, enabled: bool) -> bool:
+        with self._lock:
+            self._graceful_next = bool(enabled)
+            return self._graceful_next
+
+    def toggle_last_graceful(self) -> bool | None:
+        with self._lock:
+            for ev in reversed(self._events):
+                if isinstance(ev, dict) and ev.get("type") in ("click", "change"):
+                    new_val = not bool(ev.get("graceful"))
+                    ev["graceful"] = new_val
+                    return new_val
+            return None
 
     @property
     def active(self):
         """True while the CDP attach is live (the ``status`` payload)."""
         return self._pw is not None
+
+    @property
+    def trainable(self):
+        """True when capture is active and at least one download was recorded."""
+        if not self.active:
+            return False
+        with self._lock:
+            return any(e.get("type") == "download" for e in self._events)
+
+    def recent_events(self, limit: int = 50) -> list[dict]:
+        """Bounded recent capture event summaries for the live session feed."""
+        with self._lock:
+            tail = list(self._events[-limit:]) if limit > 0 else []
+        out = []
+        for ev in tail:
+            if not isinstance(ev, dict):
+                continue
+            ev_type = str(ev.get("type") or "")
+            summary = ""
+            if ev_type == "navigate":
+                summary = str(ev.get("url") or ev.get("title") or "")
+            elif ev_type == "download":
+                summary = str(
+                    ev.get("filename")
+                    or ev.get("suggested_filename")
+                    or ev.get("url")
+                    or ""
+                )
+            else:
+                el = ev.get("el") if isinstance(ev.get("el"), dict) else ev
+                for key in ("text", "name", "label", "aria_label", "id", "tag"):
+                    val = el.get(key)
+                    if val:
+                        summary = str(val)
+                        break
+            if len(summary) > 120:
+                summary = summary[:117] + "..."
+            out.append({"type": ev_type, "summary": summary})
+        return out
+
+    def live_yaml(self, service: str) -> str:
+        """Live developing recipe YAML preview from the events captured so far."""
+        if not self.active:
+            return ""
+        with self._lock:
+            events = list(self._events)
+        if not events:
+            return ""
+        from . import trainer
+        return trainer.preview_yaml(events, service, start_url=self._start_url)
+
+    def freeze(self):
+        """Stop accepting new trace events (idempotent)."""
+        with self._lock:
+            self._frozen = True
+
+    def flush_trace(self):
+        """Persist the current trace to disk (idempotent)."""
+        self._write_trace()
 
     def primary_page(self):
         """The newest not-closed attached page (None while no page is
@@ -1110,6 +1219,8 @@ class _ManualCapture:
         per page. Best-effort per page: a dead page is dropped, the
         capture continues."""
         with self._lock:
+            if self._frozen:
+                return
             pending = self._pending_pages
             self._pending_pages = []
             pages = list(self._pages)
@@ -1149,7 +1260,7 @@ class _ManualCapture:
         self._pw = None
         if pw is not None:
             self._stop_pw(pw)
-        self._write_trace()
+        self.flush_trace()
 
     def download_url_for(self, filename):
         """The CDP download URL of the newest not-yet-consumed download
@@ -1206,7 +1317,7 @@ class _ManualCapture:
             pass
         record = {
             "type": "navigation",
-            "url": sanitize_url(url),
+            "url": sanitize_capture_url(url),
             "title": title,
             "ts": time.time(),
             "elements": scan_elements(page),
@@ -1232,7 +1343,17 @@ class _ManualCapture:
             return
         if not isinstance(event, dict) or not isinstance(event.get("el"), dict):
             return
+        el = event["el"]
+        if isinstance(el.get("href"), str) and el["href"]:
+            el["href"] = sanitize_url(el["href"])
+        if isinstance(el.get("url"), str) and el["url"]:
+            el["url"] = sanitize_url(el["url"])
         with self._lock:
+            if self._frozen:
+                return
+            if event.get("type") == "click" and self._graceful_next:
+                event["graceful"] = True
+                self._graceful_next = False
             self._events.append(event)
 
     def _on_download(self, download):
@@ -1259,7 +1380,8 @@ class _ManualCapture:
                   "ts": time.time()}
         with self._lock:
             self._downloads.append(dict(record))
-            self._events.append(record)
+            if not self._frozen:
+                self._events.append(record)
 
     def _on_new_page(self, page):
         """New page (loop thread): queued for the main-thread pump."""
@@ -1300,6 +1422,9 @@ def _manual_train_proposal(run_id, service, start_url=None):
     silent no-ops (phase A downloads and capture-less sessions have no
     collection flow to train); an untrainable or invalid result is
     reported, with the raw trace kept in the runfiles."""
+    proposal_path = config.RUN_DIR / str(run_id) / MANUAL_PROPOSAL_FILENAME
+    if proposal_path.exists():
+        return
     trace_path = config.RUN_DIR / str(run_id) / MANUAL_TRACE_FILENAME
     try:
         trace = json.loads(trace_path.read_text(encoding="utf-8"))
@@ -1316,7 +1441,6 @@ def _manual_train_proposal(run_id, service, start_url=None):
             "Manual session training failed (run %s): %s - the raw trace "
             "is kept in the run data dir", run_id, error)
         return
-    proposal_path = config.RUN_DIR / str(run_id) / MANUAL_PROPOSAL_FILENAME
     try:
         proposal_path.parent.mkdir(parents=True, exist_ok=True)
         proposal_path.write_text(text, encoding="utf-8")
@@ -1326,7 +1450,51 @@ def _manual_train_proposal(run_id, service, start_url=None):
             run_id, failure_record("recipe_proposal", e))
 
 
-def _run_manual_session(task, db, run_id, display_number, debug, api_url):
+def _review_candidates(run_id, service, start_url=None):
+    """Derive self-describing candidate rows from the frozen capture trace."""
+    trace_path = config.RUN_DIR / str(run_id) / MANUAL_TRACE_FILENAME
+    try:
+        trace = json.loads(trace_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    ok, _error, candidates = train_recipe_candidates(trace, service, start_url)
+    if not ok or not isinstance(candidates, list):
+        return []
+    return candidates
+
+
+def _last_trace_elements(run_id):
+    """Last non-empty navigation-record elements scan from the frozen trace."""
+    trace_path = config.RUN_DIR / str(run_id) / MANUAL_TRACE_FILENAME
+    try:
+        trace = json.loads(trace_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    events = trace.get("events") if isinstance(trace, dict) else None
+    if not isinstance(events, list):
+        return []
+    for event in reversed(events):
+        if isinstance(event, dict) and event.get("type") == "navigation":
+            els = event.get("elements")
+            if isinstance(els, list) and els:
+                return els
+    return []
+
+
+def _reset_profile_dir(profile_dir: Path) -> None:
+    """Wipe and recreate the task's shared browser profile directory
+    (opt-in Re-record reset, W3 / Q2)."""
+    if profile_dir.exists():
+        try:
+            shutil.rmtree(profile_dir)
+        except OSError as e:
+            logger.warning("Could not reset browser profile %s: %s",
+                           profile_dir, e)
+    profile_dir.mkdir(parents=True, exist_ok=True)
+
+
+def _run_manual_session(task, db, run_id, display_number, debug, api_url,
+                        reset_profile: bool = False):
     """One manual task run (task mode ``manual``): a user-driven plain
     browser on the run's display stack, held open until the operator
     finishes.
@@ -1366,6 +1534,8 @@ def _run_manual_session(task, db, run_id, display_number, debug, api_url):
         start_url = task["start_url"] or None
 
     profile_dir = config.profile_dir_for(task["service"], task["user"])
+    if reset_profile:
+        _reset_profile_dir(profile_dir)
     # The per-run staging dir under the run's data dir: the directory the
     # download watcher tracks while the session is open. Chrome 158
     # ignores the --download-path launch flag, so the profile's
@@ -1460,7 +1630,11 @@ def _run_manual_session(task, db, run_id, display_number, debug, api_url):
             "downloads": len(
                 [row for row in rows if row["duplicate_of_id"] is None]),
             "capture": capture.active,
+            "trainable": capture.trainable,
             "credentials": credentials is not None,
+            "events": capture.recent_events(50),
+            "live_yaml": capture.live_yaml(task["service"]),
+            "graceful_next": capture.graceful_next,
         }
 
     def tick():
@@ -1492,9 +1666,18 @@ def _run_manual_session(task, db, run_id, display_number, debug, api_url):
         # and the capture + status actions (3d); capture_start adds the
         # manual Copilot actions to this map at attach time (the pause
         # loop reads the map per request, so the update is live).
-        handlers = {"clipboard": clipboard,
-                    "capture_start": capture_start,
-                    "status": status}
+        handlers = {
+            "clipboard": clipboard,
+            "capture_start": capture_start,
+            "capture_graceful_next": lambda enabled=True: {
+                "graceful_next": capture.set_graceful_next(bool(enabled)),
+            },
+            "capture_graceful_last": lambda: {
+                "graceful": capture.toggle_last_graceful(),
+            },
+            "status": status,
+        }
+        reviewed = False
         outcome = pause_loop(
             ctx, "manual", prompt, None, None,
             deadline_setting="manual_session_deadline_seconds",
@@ -1504,6 +1687,29 @@ def _run_manual_session(task, db, run_id, display_number, debug, api_url):
             handlers=handlers,
             tick=tick,
         )
+        if outcome == "review":
+            capture.freeze()
+            capture.flush_trace()
+            _manual_train_proposal(run_id, task["service"], start_url)
+            candidates = _review_candidates(run_id, task["service"], start_url)
+            trace_elements = _last_trace_elements(run_id)
+            review_prompt = (
+                f"review trained proposal for {task['service']} {task['user']} "
+                "— test candidates, then Finish"
+            )
+            def tick_review():
+                return "browser_closed" if proc.poll() is not None else None
+            outcome = pause_loop(
+                ctx, "proposal_review", review_prompt, None, None,
+                deadline_setting="pause_deadline_seconds",
+                deadline_default=1800,
+                notify_fn=lambda db, run, task: None,
+                handlers=handlers,
+                tick=tick_review,
+                candidates=candidates,
+                elements=trace_elements,
+            )
+            reviewed = True
     finally:
         # Stop tracking before Chrome is killed: a download that finished
         # before the end decision is still tracked (the join waits for an
@@ -1539,6 +1745,8 @@ def _run_manual_session(task, db, run_id, display_number, debug, api_url):
     if outcome == "cancel":
         return files, True, "cancel", False
     if outcome == "timeout":
+        if reviewed:
+            return files, False, None, not rows
         return files, True, "timeout", False
     # resume or browser_closed: the run completed from the runner's view.
     # A resume with zero downloads is the user-confirmed empty portal
@@ -1759,6 +1967,18 @@ def _process_step(bcs, step, collection_actions=None):
             try:
                 processed_args = [process_argument(arg, bcs) for arg in arguments]
                 method_executor = getattr(previous_result, method_name, None)
+                if method_executor is None and method_name == "get_by_id":
+                    kwargs = {}
+                    for d in processed_args:
+                        if isinstance(d, dict):
+                            kwargs.update(d)
+                    id_val = kwargs.get("id")
+                    if not isinstance(id_val, str) or not id_val:
+                        raise ValueError("get_by_id requires a non-empty string id")
+                    escaped = id_val.replace("\\", "\\\\").replace("'", "\\'")
+                    previous_result = previous_result.locator(f"[id='{escaped}']")
+                    page_state.set_error(step_results)
+                    continue
                 if method_executor is None:
                     raise AttributeError(f"Method '{method_name}' not found on {type(previous_result).__name__}.")
                 if callable(method_executor):
@@ -2457,7 +2677,7 @@ def _run_recipe(ctx, recipe):
 
 
 def run_task(task_id: int, debug: bool = False, *, date_from=None,
-             manual: bool = False) -> int:
+             manual: bool = False, reset_profile: bool = False) -> int:
     """Serialize all runner entries, including direct CLI invocations.
 
     A process-held lock survives neither crash nor SIGKILL, and must never be
@@ -2478,11 +2698,13 @@ def run_task(task_id: int, debug: bool = False, *, date_from=None,
             run_kwargs["date_from"] = date_from
         if manual:
             run_kwargs["manual"] = True
+        if reset_profile:
+            run_kwargs["reset_profile"] = True
         return _run_task(task_id, debug, **run_kwargs)
 
 
 def _run_task(task_id: int, debug: bool = False, *, date_from=None,
-              manual: bool = False) -> int:
+              manual: bool = False, reset_profile: bool = False) -> int:
     """Execute one task run (sync Playwright step loop).
 
     Returns the process exit code: 0 on success, 1 on a run failure
@@ -2606,7 +2828,8 @@ def _run_task(task_id: int, debug: bool = False, *, date_from=None,
                     # above never runs and no recipe is required.
                     files, aborted, pause_outcome, empty_proven = \
                         _run_manual_session(
-                            task, db, run_id, display_number, debug, api_url)
+                            task, db, run_id, display_number, debug, api_url,
+                            reset_profile=reset_profile)
                     completed = not aborted
                     rows = db.list_downloads(run_id=run_id)
                     result = run_result(completed, rows, empty_proven,

@@ -855,7 +855,7 @@ def register_dashboard(db: Database, orchestrator: Orchestrator,
                         .mark("quicktask-run")
                     q_run.set_enabled(not blocked and status == "idle")
                     q_rerecord = ui.button(
-                        "Re-record", icon="fiber_manual_record",
+                        "Capture", icon="fiber_manual_record",
                         on_click=_on_q_rerecord,
                     ).props("no-caps dense outline") \
                         .mark("quicktask-rerecord")

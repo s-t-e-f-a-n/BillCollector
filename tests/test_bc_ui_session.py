@@ -346,6 +346,8 @@ class StubControlClient:
         if action == "capture_start":
             self.status_payload["capture"] = True
             return {"capture": True}
+        if action == "locator_test":
+            return {"matches": 1, "visible": True}
         return {}
 
 
@@ -882,7 +884,7 @@ async def test_manual_waiting_shows_the_session_view(user, testdb, tmp_path,
     # The Copilot tab is disabled until capture starts.
     (tab,) = user.find(marker="session-copilot-tab").elements
     assert not tab.enabled
-    await user.should_see(marker="session-copilot-hint")
+    await user.should_see(marker="session-copilot-tooltip")
     # The assist card is present; the Copilot view is not rendered yet.
     await user.should_see(marker="session-assist")
     await user.should_see(marker="session-capture-start")
@@ -1341,6 +1343,362 @@ async def test_running_pause_and_stop_buttons_call_orchestrator(
     user.find(marker="session-running-stop").click()
     await asyncio.sleep(0.05)
     assert stopped == [task]
+
+
+async def test_manual_view_shows_review_button_only_when_trainable(
+        user, testdb, tmp_path, monkeypatch):
+    client = _stub_control(
+        monkeypatch, ELEMENTS, SHOT_B64,
+        status_payload={"downloads": 0, "capture": True,
+                        "trainable": False, "credentials": False},
+    )
+    _task, run, _sock = _seed_manual_waiting(testdb, tmp_path, novnc_port=6082)
+    await _login(user, testdb)
+    await user.open(f"/runs/{run}")
+
+    await _wait(
+        lambda: any(a == "status" for a, _ in client.calls),
+        "initial status poll did not run",
+    )
+    await user.should_not_see(marker="session-review-proposal")
+
+    client.status_payload["trainable"] = True
+    await user.should_see(marker="session-review-proposal", retries=60)
+    user.find(marker="session-review-proposal").click()
+    await _wait(
+        lambda: any(a == "review_proposal" for a, _ in client.calls),
+        "clicking Review proposal did not send review_proposal",
+    )
+
+
+async def test_proposal_review_view_renders_tests_and_writes_evidence_sidecar(
+        user, testdb, tmp_path, monkeypatch):
+    monkeypatch.setattr(config, "RUN_DIR", tmp_path / "runs")
+    client = _stub_control(monkeypatch, ELEMENTS, SHOT_B64)
+    cands = [
+        {
+            "step": 4,
+            "rung": "structural_id",
+            "source": "trainer",
+            "methods": [{"method": "get_by_id", "arguments": [{"id": "dl-1"}]}],
+            "el": {"tag": "a", "role": "link", "name": "PDF",
+                   "label": None, "text": "Rechnung Juli"},
+        },
+        {
+            "step": 4,
+            "rung": "disambiguation",
+            "source": "trainer",
+            "methods": [
+                {"method": "get_by_role",
+                 "arguments": [{"role": "link"}, {"name": "PDF"}, {"exact": True}]},
+                {"method": "filter", "arguments": [{"has_text": "Rechnung Juli"}]},
+                {"method": "first"},
+            ],
+            "el": {"tag": "a", "role": "link", "name": "PDF",
+                   "label": None, "text": "Rechnung Juli"},
+        },
+    ]
+    ctx_payload = {
+        "candidates": cands,
+        "elements": [{"n": 1, "role": "link", "name": "PDF"}],
+    }
+    _task, run, _sock = _seed_waiting(
+        testdb, tmp_path, novnc_port=6082, pause_reason="proposal_review",
+    )
+    testdb.update_run(run, pause_context=json.dumps(ctx_payload))
+
+    await _login(user, testdb)
+    await user.open(f"/runs/{run}")
+
+    await user.should_see(marker="session-proposal-review")
+    (rung0,) = user.find(marker="session-review-rung-4-0").elements
+    assert rung0.text == "structural_id"
+    (chain1,) = user.find(marker="session-review-chain-4-1").elements
+    assert "filter(" in chain1.text and "|>" in chain1.text
+    await user.should_see("Step 4 · tag=a, role=link, name=PDF, text=Rechnung Juli")
+
+    user.find(marker="session-review-test-4-1").click()
+    await _wait(
+        lambda: any(a == "locator_test" for a, _ in client.calls),
+        "Test button did not send locator_test",
+    )
+    loc_calls = [args for a, args in client.calls if a == "locator_test"]
+    assert loc_calls[0] == {"locator": {"methods": cands[1]["methods"]}}
+
+    evidence_path = config.RUN_DIR / str(run) / session.REVIEW_EVIDENCE_FILENAME
+    await _wait(
+        lambda: evidence_path.exists(),
+        "review_evidence.json was not written after Test",
+    )
+    entries = json.loads(evidence_path.read_text(encoding="utf-8"))
+    assert entries[-1]["type"] == "test"
+    assert entries[-1]["rung"] == "disambiguation"
+    assert entries[-1]["matches"] == 1
+
+    # Best-effort sidecar: a failing write must not break Finish or the hold.
+    monkeypatch.setattr(
+        session, "append_review_evidence",
+        lambda *_a, **_kw: None,
+    )
+    user.find(marker="session-review-finish").click()
+    await _wait(
+        lambda: any(a == "resume" for a, _ in client.calls),
+        "Finish run did not send resume",
+    )
+
+
+async def test_waiting_reason_flip_manual_to_proposal_review_rerenders(
+        user, testdb, tmp_path, monkeypatch):
+    _stub_control(monkeypatch, ELEMENTS, SHOT_B64)
+    _task, run, _sock = _seed_manual_waiting(testdb, tmp_path, novnc_port=6082)
+    await _login(user, testdb)
+    await user.open(f"/runs/{run}")
+
+    await user.should_see(marker="session-finish")
+    testdb.update_run(
+        run,
+        pause_reason="proposal_review",
+        pause_context=json.dumps({"candidates": [], "elements": []}),
+    )
+    await user.should_see(marker="session-proposal-review", retries=60)
+
+
+def test_append_review_evidence_swallows_write_error(tmp_path, monkeypatch, caplog):
+    bad_root = tmp_path / "not_a_dir"
+    bad_root.write_text("file", encoding="utf-8")
+    monkeypatch.setattr(config, "RUN_DIR", bad_root)
+    with caplog.at_level("WARNING"):
+        session.append_review_evidence(99, {"type": "test", "step": 1})
+    assert any("review_evidence" in rec.message or "evidence" in rec.message.lower()
+               for rec in caplog.records)
+
+
+def test_no_proposal_reason_distinguishes_no_capture_no_download_and_unmappable(
+        tmp_path, monkeypatch):
+    monkeypatch.setattr(config, "RUN_DIR", tmp_path)
+    base = {"id": 501, "pause_reason": "manual", "result": "success"}
+
+    assert session.no_proposal_reason({**base, "pause_reason": "step_failed"}) is None
+    assert session.no_proposal_reason({**base, "result": "cancelled"}) is None
+
+    reason_no_trace = session.no_proposal_reason(base)
+    assert reason_no_trace is not None and "capture was not started" in reason_no_trace
+
+    run_dir = tmp_path / "501"
+    run_dir.mkdir(parents=True)
+    trace = run_dir / "capture_trace.json"
+    trace.write_text(json.dumps([{"type": "click"}]), encoding="utf-8")
+    reason_no_dl = session.no_proposal_reason(base)
+    assert reason_no_dl is not None and "no download was recorded" in reason_no_dl
+
+    trace.write_text(
+        json.dumps([{"type": "click"}, {"type": "download"}]),
+        encoding="utf-8",
+    )
+    reason_unmappable = session.no_proposal_reason(base)
+    assert reason_unmappable is not None and "could not be mapped" in reason_unmappable
+
+    (run_dir / session.MANUAL_PROPOSAL_FILENAME).write_text("steps: []\n")
+    assert session.no_proposal_reason(base) is None
+
+
+async def test_manual_finish_with_proposal_auto_navigates_to_editor(
+        user, testdb, tmp_path, monkeypatch):
+    _stub_control(monkeypatch, ELEMENTS, SHOT_B64)
+    monkeypatch.setattr(config, "RUN_DIR", tmp_path / "runs")
+    task, run, _sock = _seed_manual_waiting(testdb, tmp_path, novnc_port=6082)
+    run_dir = config.RUN_DIR / str(run)
+    run_dir.mkdir(parents=True, exist_ok=True)
+    (run_dir / session.MANUAL_PROPOSAL_FILENAME).write_text("steps: []\n")
+
+    nav_targets: list[str] = []
+    monkeypatch.setattr(
+        session.ui.navigate, "to",
+        lambda target, **_kw: nav_targets.append(target),
+    )
+
+    await _login(user, testdb)
+    await user.open(f"/runs/{run}")
+    await user.should_see(marker="session-finish")
+
+    testdb.update_run(
+        run,
+        result="success",
+        ended_at="2026-12-26 23:35:00",
+    )
+    task_row = testdb.get_task(task)
+    expected = f"/recipes/{task_row['service']}?proposal={run}"
+    await _wait(
+        lambda: expected in nav_targets,
+        f"Expected auto-navigation to {expected}, got {nav_targets}",
+    )
+
+
+async def test_manual_finish_without_proposal_stays_on_ended_view_with_reason(
+        user, testdb, tmp_path, monkeypatch):
+    _stub_control(monkeypatch, ELEMENTS, SHOT_B64)
+    monkeypatch.setattr(config, "RUN_DIR", tmp_path / "runs")
+    _task, run, _sock = _seed_manual_waiting(testdb, tmp_path, novnc_port=6082)
+
+    await _login(user, testdb)
+    await user.open(f"/runs/{run}")
+    await user.should_see(marker="session-finish")
+
+    testdb.update_run(
+        run,
+        result="success",
+        ended_at="2026-12-26 23:35:00",
+    )
+    await user.should_see(marker="session-no-proposal", retries=60)
+    await user.should_see(marker="session-no-proposal-reason")
+
+
+async def test_proposal_review_shows_explanatory_copy_and_generated_proposal_preview(
+        user, testdb, tmp_path, monkeypatch):
+    _stub_control(monkeypatch, ELEMENTS, SHOT_B64)
+    monkeypatch.setattr(config, "RUN_DIR", tmp_path / "runs")
+    _task, run, _sock = _seed_waiting(
+        testdb, tmp_path, novnc_port=6082, pause_reason="proposal_review",
+    )
+    testdb.update_run(
+        run,
+        pause_context=json.dumps({"candidates": [], "elements": []}),
+    )
+    run_dir = config.RUN_DIR / str(run)
+    run_dir.mkdir(parents=True, exist_ok=True)
+    (run_dir / session.MANUAL_PROPOSAL_FILENAME).write_text(
+        "service: svc-a\nsteps:\n  - action: goto\n",
+        encoding="utf-8",
+    )
+
+    await _login(user, testdb)
+    await user.open(f"/runs/{run}")
+
+    await user.should_see(marker="session-review-help")
+    await user.should_see(marker="session-review-proposal-preview")
+    await user.should_see(marker="session-review-next-step")
+    (yaml_el,) = user.find(marker="session-review-proposal-yaml").elements
+    assert "action: goto" in yaml_el.text
+
+
+def test_manual_capture_recent_events_summarizes_and_bounds():
+    from billcollector import runner
+    cap = runner._ManualCapture(run_id=77, start_url="https://example.test")
+    cap._events = [
+        {"type": "navigate", "url": "https://example.test/login"},
+        {"type": "click", "el": {"text": "Sign in", "tag": "button"}},
+        {"type": "download", "filename": "invoice_2026.pdf"},
+    ]
+    all_ev = cap.recent_events(limit=50)
+    assert all_ev == [
+        {"type": "navigate", "summary": "https://example.test/login"},
+        {"type": "click", "summary": "Sign in"},
+        {"type": "download", "summary": "invoice_2026.pdf"},
+    ]
+    bounded = cap.recent_events(limit=2)
+    assert len(bounded) == 2
+    assert bounded[0]["type"] == "click"
+    assert bounded[1]["type"] == "download"
+
+    cap._pw = object()
+    live = cap.live_yaml("suewag")
+    assert "serviceName: suewag" in live
+    assert "goto" in live
+
+
+async def test_manual_waiting_renders_live_capture_feed_and_updates_from_status(
+        user, testdb, tmp_path, monkeypatch):
+    status_state = {
+        "downloads": 0,
+        "capture": False,
+        "trainable": False,
+        "credentials": True,
+        "events": [],
+    }
+    client = _stub_control(
+        monkeypatch, ELEMENTS, SHOT_B64, status_payload=status_state)
+    _task, run, _sock = _seed_manual_waiting(testdb, tmp_path, novnc_port=6082)
+
+    await _login(user, testdb)
+    await user.open(f"/runs/{run}")
+
+    await user.should_see(marker="session-capture-feed")
+    await user.should_see(marker="session-capture-feed-hint")
+    (count_el,) = user.find(marker="session-capture-feed-count").elements
+    assert count_el.text == "0"
+
+    client.status_payload["capture"] = True
+    client.status_payload["events"] = [
+        {"type": "navigate", "summary": "https://portal.example/invoices"},
+        {"type": "click", "summary": "Download PDF"},
+    ]
+    client.status_payload["live_yaml"] = (
+        "$schema: recipe-pw-schema.yaml\nservices:\n  - serviceName: svc-m\n"
+        "    steps:\n      - step: 1\n"
+    )
+    await user.should_see(marker="session-capture-yaml", retries=60)
+    (yaml_el,) = user.find(marker="session-capture-yaml").elements
+    assert "serviceName: svc-m" in yaml_el.content
+    assert "bg-amber-500/20" in yaml_el.content
+    await user.should_see(marker="session-capture-graceful-next")
+    await user.should_see(marker="session-capture-graceful-last")
+    (count_el,) = user.find(marker="session-capture-feed-count").elements
+    assert count_el.text == "2"
+
+
+def test_reset_profile_dir_wipes_and_recreates_directory(tmp_path):
+    from billcollector import runner
+    prof = tmp_path / "profile_suewag"
+    (prof / "Default").mkdir(parents=True)
+    stale = prof / "Default" / "Cookies"
+    stale.write_text("old-session", encoding="utf-8")
+
+    runner._reset_profile_dir(prof)
+
+    assert prof.is_dir()
+    assert not stale.exists()
+
+
+def test_ensure_pdf_preference_disables_password_and_translate_bubbles(tmp_path):
+    from billcollector import runner
+    prof = tmp_path / "profile_suewag"
+    (prof / "Default").mkdir(parents=True)
+    prefs_file = prof / "Default" / "Preferences"
+    prefs_file.write_text(
+        json.dumps({"existing_key": "keep", "profile": {"name": "Task"}}),
+        encoding="utf-8",
+    )
+
+    runner._ensure_pdf_preference(prof)
+
+    data = json.loads(prefs_file.read_text(encoding="utf-8"))
+    assert data["existing_key"] == "keep"
+    assert data["profile"]["name"] == "Task"
+    assert data["plugins"]["always_open_pdf_externally"] is True
+    assert data["credentials_enable_service"] is False
+    assert data["profile"]["password_manager_enabled"] is False
+    assert data["profile"]["password_manager_leak_detection"] is False
+    assert data["translate"]["enabled"] is False
+
+
+async def test_manual_waiting_shows_single_capture_button_with_tooltip(
+        user, testdb, tmp_path, monkeypatch):
+    status_state = {
+        "downloads": 0,
+        "capture": False,
+        "trainable": False,
+        "credentials": True,
+        "events": [],
+    }
+    _stub_control(monkeypatch, ELEMENTS, SHOT_B64, status_payload=status_state)
+    _task, run, _sock = _seed_manual_waiting(testdb, tmp_path, novnc_port=6082)
+
+    await _login(user, testdb)
+    await user.open(f"/runs/{run}")
+
+    await user.should_see(marker="session-capture-start")
+    await user.should_see(marker="session-capture-tooltip")
+    await user.should_not_see(marker="session-capture-banner")
 
 
 if __name__ == "__main__":

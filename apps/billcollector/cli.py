@@ -40,6 +40,8 @@ def _build_parser() -> argparse.ArgumentParser:
                        help="read a one-run YYYY-MM-DD start date from stdin")
     p_run.add_argument("--manual", action="store_true",
                        help="run once in manual capture mode without changing the task's saved mode")
+    p_run.add_argument("--reset-profile", action="store_true",
+                       help="wipe the task's shared browser profile before launching the manual session")
 
     p_doctor = sub.add_parser(
         "doctor", help="propose a recipe fix for a pause context "
@@ -139,8 +141,10 @@ def main(argv=None) -> int:
         if args.date_from_stdin:
             return runner.run_task(args.task_id, args.debug,
                                    date_from=sys.stdin.read(11),
-                                   manual=args.manual)
-        return runner.run_task(args.task_id, args.debug, manual=args.manual)
+                                   manual=args.manual,
+                                   reset_profile=args.reset_profile)
+        return runner.run_task(args.task_id, args.debug, manual=args.manual,
+                               reset_profile=args.reset_profile)
 
     if args.command == "doctor":
         # Lazy import: requests is only needed for the offline doctor.

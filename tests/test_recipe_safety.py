@@ -328,3 +328,33 @@ def test_reserved_methods_pass_the_dispatch_check_to_their_own_contracts():
         {'method': 'wait_user', 'arguments': [{'prompt': 'continue'}]}]}
     state = runner._process_step(bcs, step)
     assert not state.error_status
+
+
+def test_get_by_id_is_in_safety_constants():
+    assert 'get_by_id' in recipe_safety.SAFETY_METHOD_ALLOWLIST
+    assert 'get_by_id' in recipe_safety.LOCATOR_METHODS
+    assert 'id' in recipe_safety.LOCATOR_TARGET_KEYS
+
+
+def test_get_by_id_step_passes_validate_recipe():
+    recipe = document([
+        {'method': 'get_by_id', 'arguments': [{'id': 'download-invoice'}]},
+        {'method': 'click'},
+    ])
+    ok, error, data = validate_recipe(yaml.safe_dump(recipe))
+    assert ok, error
+    assert data is not None
+
+
+def test_get_by_id_control_word_is_rejected():
+    recipe = document([
+        {'method': 'get_by_id', 'arguments': [{'id': 'zahlen-now'}]},
+        {'method': 'click'},
+    ])
+    ok, error, data = validate_recipe(yaml.safe_dump(recipe))
+    assert not ok
+    assert data is None
+    assert error.startswith(recipes.SAFETY_CONTRACT_ERROR)
+    assert 'get_by_id' in error
+    assert "'zahlen'" in error
+    assert 'zahlen-now' not in error

@@ -1178,12 +1178,20 @@ def _render_contribute_section(db: Database, service: str,
                             "w-full max-h-40 overflow-auto text-xs") \
                             .mark("recipe-contribute-index-entry")
                     if mode_a and target is not None:
-                        country_select = ui.select(
-                            ["(unset)"] + list(iso_countries.ISO_COUNTRY_CODES),
-                            value=preview_country or "(unset)",
-                            label="Country (where the service operates)",
-                        ).props("outlined dense").classes("text-xs") \
-                            .mark("recipe-contribute-country")
+                        with ui.row().classes("w-full items-center gap-3"):
+                            country_select = ui.select(
+                                ["(unset)"] + list(iso_countries.ISO_COUNTRY_CODES),
+                                value=preview_country or "(unset)",
+                                label="Country",
+                            ).props("outlined dense").classes(
+                                "text-xs min-w-[7rem]"
+                            ).mark("recipe-contribute-country")
+                            ui.label(
+                                "Please select the country where this portal "
+                                "operates so other users can find it in the "
+                                "catalog."
+                            ).classes("text-xs text-slate-400 flex-1") \
+                                .mark("recipe-contribute-country-hint")
                     status_lbl = ui.label("").classes("text-xs text-slate-300") \
                         .mark("recipe-contribute-status")
                     hint_lbl = ui.label("").classes(
@@ -2043,8 +2051,10 @@ def register_recipe_editor(db: Database, orchestrator: Orchestrator) -> None:
                                     target_task = t
                                     break
 
-                        async def on_test_run(_e=None,
-                                              tid=target_task["id"]) -> None:
+                        selected_tid = {"id": target_task["id"]}
+
+                        async def on_test_run(_e=None) -> None:
+                            tid = selected_tid["id"]
                             prev_runs = db.list_runs(tid)
                             prev_id = prev_runs[0]["id"] if prev_runs else 0
                             started = await orchestrator.start_run(tid)
@@ -2053,7 +2063,7 @@ def register_recipe_editor(db: Database, orchestrator: Orchestrator) -> None:
                                     "Not started (already running/waiting?)",
                                     type="warning")
                                 return
-                            ui.notify("Test run started", type="positive")
+                            ui.notify("Run started", type="positive")
                             for _ in range(25):
                                 cur_runs = db.list_runs(tid)
                                 if cur_runs and cur_runs[0]["id"] > prev_id:
@@ -2061,12 +2071,17 @@ def register_recipe_editor(db: Database, orchestrator: Orchestrator) -> None:
                                     return
                                 await asyncio.sleep(0.1)
 
-                        async def on_rerecord(_e=None,
-                                              tid=target_task["id"]) -> None:
+                        async def start_rerecord(
+                                tid=None,
+                                reset_profile: bool = False) -> None:
+                            tid = selected_tid["id"] if tid is None else tid
                             prev_runs = db.list_runs(tid)
                             prev_id = prev_runs[0]["id"] if prev_runs else 0
+                            kwargs = {"manual": True}
+                            if reset_profile:
+                                kwargs["reset_profile"] = True
                             started = await orchestrator.start_run(
-                                tid, manual=True)
+                                tid, **kwargs)
                             if not started:
                                 ui.notify(
                                     "Not started (already running/waiting?)",
@@ -2083,14 +2098,127 @@ def register_recipe_editor(db: Database, orchestrator: Orchestrator) -> None:
                                     return
                                 await asyncio.sleep(0.1)
 
-                        ui.button(
-                            "Test run", icon=ACTION_ICONS["run"],
+                        def on_rerecord(_e=None) -> None:
+                            tid = selected_tid["id"]
+                            with ui.dialog() as dlg, ui.card().classes(
+                                    "w-[28rem] bg-slate-900 border "
+                                    "border-slate-700 gap-3") \
+                                    .mark("recipe-rerecord-dialog"):
+                                ui.label("Capture recipe").classes(
+                                    "text-h6 text-slate-100")
+                                ui.label(
+                                    "Starts a manual browser session for this "
+                                    "task. Click Start capture in the session "
+                                    "before navigating and downloading."
+                                ).classes("text-sm text-slate-300")
+                                reset_switch = ui.switch(
+                                    "Reset browser profile", value=False
+                                ).mark("recipe-rerecord-reset-profile")
+                                ui.label(
+                                    "Optional: wipes the shared browser "
+                                    "profile before launch. This drops the "
+                                    "persisted login that automatic runs rely "
+                                    "on; your new login will be saved back to "
+                                    "the same profile."
+                                ).classes("text-xs text-slate-400") \
+                                    .mark("recipe-rerecord-reset-hint")
+                                with ui.row().classes(
+                                        "w-full justify-end gap-2 mt-2"):
+                                    ui.button(
+                                        "Cancel", on_click=dlg.close
+                                    ).props("no-caps flat") \
+                                        .mark("recipe-rerecord-cancel")
+
+                                    async def _confirm(_e=None) -> None:
+                                        do_reset = bool(reset_switch.value)
+                                        dlg.close()
+                                        await start_rerecord(
+                                            tid=tid, reset_profile=do_reset)
+
+                                    ui.button(
+                                        "Start capture",
+                                        icon="fiber_manual_record",
+                                        on_click=_confirm,
+                                    ).props("no-caps color=primary") \
+                                        .mark("recipe-rerecord-confirm")
+                            dlg.open()
+
+                        run_arrow_btn = ui.button(
+                            icon=ACTION_ICONS["run"],
                             on_click=on_test_run,
-                        ).props("no-caps outline").mark("recipe-test-run")
+                        ).props("outline").mark("recipe-test-run")
+                        with run_arrow_btn:
+                            ui.tooltip("Run")
+                        if any((t["user"] or "").strip() for t in service_tasks):
+                            user_options = {
+                                t["id"]: (t["user"] or "—")
+                                for t in service_tasks
+                            }
+                            ui.select(
+                                user_options,
+                                value=target_task["id"],
+                                on_change=lambda e: selected_tid.__setitem__(
+                                    "id", e.value),
+                            ).props("dense outlined options-dense") \
+                                .classes("min-w-[10rem]") \
+                                .mark("recipe-run-user")
                         ui.button(
-                            "Re-record", icon="fiber_manual_record",
+                            "Capture", icon="fiber_manual_record",
                             on_click=on_rerecord,
                         ).props("no-caps outline").mark("recipe-rerecord")
+                    delete_target = (
+                        save_path if save_path.exists()
+                        else (path if path.exists() else None)
+                    )
+                    if delete_target is not None:
+                        def on_delete_recipe(_e=None,
+                                             target=delete_target) -> None:
+                            with ui.dialog() as dlg, ui.card().classes(
+                                    "w-[26rem] bg-slate-900 border "
+                                    "border-slate-700 gap-3") \
+                                    .mark("recipe-delete-dialog"):
+                                ui.label(f"Delete recipe '{service}'?").classes(
+                                    "text-h6 text-slate-100")
+                                ui.label(
+                                    f"Removes the local recipe file "
+                                    f"({target.name}). Tasks using this "
+                                    f"service are kept, but automatic runs "
+                                    f"will need a recipe again."
+                                ).classes("text-sm text-slate-300")
+                                with ui.row().classes(
+                                        "w-full justify-end gap-2 mt-2"):
+                                    ui.button(
+                                        "Cancel", on_click=dlg.close
+                                    ).props("no-caps flat") \
+                                        .mark("recipe-delete-cancel")
+
+                                    def _confirm_delete(_e=None) -> None:
+                                        dlg.close()
+                                        try:
+                                            target.unlink(missing_ok=True)
+                                        except OSError as exc:
+                                            ui.notify(
+                                                f"Delete failed: {exc}",
+                                                type="negative")
+                                            return
+                                        ui.notify(
+                                            f"Deleted {target.name}",
+                                            type="positive")
+                                        ui.navigate.to("/recipes")
+
+                                    ui.button(
+                                        "Delete", icon="delete",
+                                        on_click=_confirm_delete,
+                                    ).props("no-caps color=negative") \
+                                        .mark("recipe-delete-confirm")
+                            dlg.open()
+
+                        ui.space()
+                        ui.button(
+                            "Delete", icon="delete",
+                            on_click=on_delete_recipe,
+                        ).props("no-caps outline color=negative") \
+                            .mark("recipe-delete")
                 run_section = ui.column().classes("w-full")
 
             if has_split:
@@ -2361,29 +2489,7 @@ def register_recipe_editor(db: Database, orchestrator: Orchestrator) -> None:
             show_goto_repair(not ok and is_goto_contract_error(error))
 
         def build_run_section() -> None:
-            """After a successful save: one run button per task of the
-            service (the D3 action, one click away): a play icon plus the
-            username as the label (data, not a verb)."""
             run_section.clear()
-            current = [t for t in db.list_tasks() if t["service"] == service]
-            if not current:
-                return
-            with run_section:
-                ui.label("Run now:").classes("text-subtitle1")
-                with ui.row().classes("gap-2"):
-                    for task in current:
-                        btn = ui.button(task["user"] or "—",
-                                        icon=ACTION_ICONS["run"]).mark("recipe-run-now")
-
-                        async def on_run(_e=None, tid=task["id"],
-                                         label=task["user"] or "—") -> None:
-                            started = await orchestrator.start_run(tid)
-                            if not started:
-                                ui.notify(
-                                    f"{label}: not started (already "
-                                    "running/waiting?)", type="warning")
-
-                        btn.on("click", on_run)
 
         def on_save(_e=None) -> bool:
             """Save = validate -> save_recipe (the local recipe file only;

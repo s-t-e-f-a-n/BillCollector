@@ -33,7 +33,7 @@ from .methods import _RESERVED as RESERVED_METHODS
 SAFETY_METHOD_ALLOWLIST = frozenset({
     # locators
     'locator', 'get_by_role', 'get_by_label', 'get_by_text', 'get_by_title',
-    'get_by_placeholder', 'get_by_test_id',
+    'get_by_placeholder', 'get_by_test_id', 'get_by_id',
     # chain-continuing
     'first', 'last', 'nth', 'filter', 'get', 'content_frame', 'frame_locator',
     # read-only
@@ -61,12 +61,13 @@ PRESS_KEY_ALLOWLIST = frozenset({'Enter', 'Tab'})
 # control words.
 LOCATOR_METHODS = frozenset({
     'locator', 'get_by_role', 'get_by_label', 'get_by_text', 'get_by_title',
-    'get_by_placeholder', 'get_by_test_id',
+    'get_by_placeholder', 'get_by_test_id', 'get_by_id',
 })
 
 # The argument keys of LOCATOR_METHODS that carry a targeting string.
 LOCATOR_TARGET_KEYS = frozenset({
     'text', 'name', 'label', 'title', 'placeholder', 'test_id', 'selector',
+    'id',
 })
 
 # Imperative/commitment control words in the provider languages (DE/EN/

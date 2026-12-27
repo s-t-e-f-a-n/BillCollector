@@ -100,35 +100,38 @@ class ProtocolVersionTests(unittest.TestCase):
         self.server.close()
         self.tmp.cleanup()
 
-    def test_protocol_version_is_v3(self):
-        self.assertEqual(PROTOCOL_VERSION, 3)
+    def test_protocol_version_is_v4(self):
+        self.assertEqual(PROTOCOL_VERSION, 4)
 
     def test_old_version_request_is_rejected(self):
-        # A v2 client (pre-locator-test) must get a clean error, not a
-        # misrouted action.
-        def send():
-            self._old = _raw_request(
-                self.sock_path, {"v": 2, "action": "resume", "args": {}})
+        for old_v in (2, 3):
+            holder = {}
 
-        t = threading.Thread(target=send)
-        t.start()
-        deadline = time.time() + 10
-        while "old" not in self.__dict__ and time.time() < deadline:
-            self.server.poll(0.05)
-        t.join(timeout=10)
-        self.assertFalse(t.is_alive())
-        self.assertFalse(self._old["ok"])
-        self.assertIn("unsupported protocol version", self._old["error"])
+            def send(v=old_v, out=holder):
+                out["resp"] = _raw_request(
+                    self.sock_path, {"v": v, "action": "resume", "args": {}})
+
+            t = threading.Thread(target=send)
+            t.start()
+            deadline = time.time() + 10
+            while "resp" not in holder and time.time() < deadline:
+                self.server.poll(0.05)
+            t.join(timeout=10)
+            self.assertFalse(t.is_alive())
+            self.assertFalse(holder["resp"]["ok"])
+            self.assertIn("unsupported protocol version", holder["resp"]["error"])
 
 
 class ReservedActionTests(unittest.TestCase):
-    def test_resume_and_cancel_cannot_be_handlers(self):
+    def test_resume_cancel_and_review_proposal_cannot_be_handlers(self):
         path = str(Path(tempfile.mkdtemp()) / "c.sock")
         try:
             with self.assertRaises(ValueError):
                 ControlServer(path, {"resume": lambda: {}})
             with self.assertRaises(ValueError):
                 ControlServer(path, {"cancel": lambda: {}})
+            with self.assertRaises(ValueError):
+                ControlServer(path, {"review_proposal": lambda: {}})
         finally:
             shutil.rmtree(Path(path).parent, ignore_errors=True)
 
@@ -251,6 +254,24 @@ class ManualSessionActionTests(ProtocolBase):
         t.join(timeout=10)
         self.assertFalse(t.is_alive())
         self.assertTrue(self.server.resume_requested)
+
+    def test_review_proposal_reserved_action_flags_the_server(self):
+        resp = {}
+
+        def until():
+            return self.server.review_requested
+
+        def client():
+            resp["resp"] = ControlClient(self.sock_path).request("review_proposal")
+
+        t = threading.Thread(target=client)
+        t.start()
+        self._serve(until=until)
+        t.join(timeout=10)
+        self.assertFalse(t.is_alive())
+        self.assertTrue(resp["resp"]["ok"])
+        self.assertEqual(resp["resp"]["v"], PROTOCOL_VERSION)
+        self.assertTrue(self.server.review_requested)
 
     def test_handler_exception_is_reported_not_raised(self):
         def boom(**args):

@@ -180,6 +180,30 @@ _ELEMENT_LINES_CAP = 120
 _PAGE_TEXT_CAP = 8000
 
 
+def _format_locator_summary(loc):
+    if isinstance(loc, dict) and isinstance(loc.get("methods"), list):
+        parts = []
+        for entry in loc["methods"]:
+            if not isinstance(entry, dict):
+                continue
+            m = entry.get("method") or ""
+            raw_args = entry.get("arguments") or []
+            if not raw_args:
+                parts.append(m)
+            else:
+                arg_parts = []
+                for item in raw_args:
+                    if isinstance(item, dict):
+                        arg_parts.extend(f"{k}={v!r}" for k, v in item.items())
+                    else:
+                        arg_parts.append(repr(item))
+                parts.append(f"{m}({', '.join(arg_parts)})")
+        return " |> ".join(parts)
+    args = ", ".join(f"{k}={v!r}"
+                     for k, v in (loc.get("arguments") or {}).items())
+    return f"{loc.get('locatorType')}({args})"
+
+
 def build_prompt(service, pause, recipe_text):
     """The (system, user) prompt pair. Text-only by design."""
     step = pause.get("step") or {}
@@ -191,13 +215,11 @@ def build_prompt(service, pause, recipe_text):
     for e in visible[:_ELEMENT_LINES_CAP]:
         rect = e["rect"]
         loc = e.get("locator") or {}
-        args = ", ".join(f"{k}={v!r}"
-                         for k, v in (loc.get("arguments") or {}).items())
         element_lines.append(
             f"{e.get('n')}: {e.get('role')} | {e.get('name')} "
             f"| {int(rect.get('x', 0))},{int(rect.get('y', 0))},"
             f"{int(rect.get('w', 0))},{int(rect.get('h', 0))} "
-            f"| {loc.get('locatorType')}({args})")
+            f"| {_format_locator_summary(loc)}")
     page_text = (pause.get("page_text") or "")[:_PAGE_TEXT_CAP]
     error = json.dumps(pause.get("error"), ensure_ascii=False)
     system = (
@@ -209,9 +231,9 @@ def build_prompt(service, pause, recipe_text):
         "a snapshot of the page at failure time. Propose the minimal "
         "corrected step.\n"
         "Method vocabulary (Playwright sync API as used by the runner): "
-        "locators get_by_role, get_by_label, get_by_text, get_by_title, "
+        "locators get_by_id, get_by_role, get_by_label, get_by_text, get_by_title, "
         "get_by_placeholder, get_by_test_id, locator; chain-continuing "
-        "first, nth, last, content_frame; actions click, fill, press; "
+        "filter, first, nth, last, content_frame; actions click, fill, press; "
         "page-level goto, close; expect_download wraps the download "
         "steps. A step is {step, description, methods} plus an optional "
         "\"graceful\": true flag: a graceful step gets one attempt and "

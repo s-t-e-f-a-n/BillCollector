@@ -24,7 +24,7 @@ YILY_TIMEOUT = 5
 YILY_MAX_ATTEMPTS = 3
 YILY_RETRY_BACKOFF = 2
 _VARIABLE_RE = re.compile(r"^[A-Z0-9_]{1,255}$")
-_SERVICE_ID_RE = re.compile(r"^[A-Za-z0-9_]+$")
+_SERVICE_ID_RE = re.compile(r"^[a-z0-9_]+$")
 _MAX_VARIABLE_PREFIX_LENGTH = 244  # leaves room for the longest field name
 
 
@@ -40,9 +40,10 @@ def variable_prefix(service):
     """Return a collision-safe, readable Yily prefix for one service.
 
     Yily uppercases names and replaces whitespace with underscores. To avoid
-    silently merging distinct service IDs, accept only IDs whose normalization
-    is one-to-one (ASCII letters, digits and underscores), and reserve ``FREE``
-    for BillCollector's existing ``freebox`` -> ``FREE_*`` compatibility name.
+    silently merging distinct service IDs, accept only lowercase IDs whose
+    normalization is one-to-one (ASCII letters, digits and underscores), and
+    reserve ``FREE`` for BillCollector's existing ``freebox`` -> ``FREE_*``
+    compatibility name.
     """
     if (not isinstance(service, str) or not service
             or service != service.strip()):
@@ -50,15 +51,15 @@ def variable_prefix(service):
     service_id = service
     if not _SERVICE_ID_RE.fullmatch(service_id):
         raise ValueError(
-            "Yily service IDs must contain only ASCII letters, digits, "
-            "and underscores")
+            "Yily service IDs must contain only lowercase ASCII letters, "
+            "digits, and underscores")
     canonical = service_id.upper()
     # The catalog identifies the Freebox recipe as ``freebox``; its Yily
     # variables use the familiar service name ``FREE_*``.
     if canonical == "FREEBOX":
         canonical = "FREE"
     elif canonical == "FREE":
-        raise ValueError("FREE is reserved for the freebox service")
+        raise ValueError("free is reserved for the freebox service")
     if len(canonical) + 1 > _MAX_VARIABLE_PREFIX_LENGTH:
         raise ValueError("Yily service ID is too long for variable names")
     prefix = canonical

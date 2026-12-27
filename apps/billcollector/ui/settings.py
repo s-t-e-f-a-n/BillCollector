@@ -450,18 +450,21 @@ def register_settings(db: Database) -> None:
 
                             yily_check.on("click", on_yily_check)
                             with ui.expansion(
-                                    "Task-derived Yily variable names",
+                                    "Service-level Yily variable names",
                                     icon="key").classes("w-full"):
+                                ui.label(
+                                    "Tasks for the same service share these "
+                                    "Yily variables.").classes(
+                                        "text-xs text-slate-400")
                                 tasks = db.list_tasks()
                                 if not tasks:
                                     ui.label("No tasks configured yet") \
                                         .classes("text-xs text-slate-400")
-                                for task in tasks:
-                                    names = yily.variable_names(
-                                        task["service"], task["user"])
-                                    title = (f"{task['service']} / "
-                                             f"{task['user'] or '(no username)'}")
-                                    with ui.expansion(title).classes("w-full"):
+                                services = dict.fromkeys(
+                                    task["service"] for task in tasks)
+                                for service in services:
+                                    names = yily.variable_names(service)
+                                    with ui.expansion(service).classes("w-full"):
                                         for key in ("username", "password",
                                                     "totp_secret", "uri"):
                                             ui.label(names[key]).classes(

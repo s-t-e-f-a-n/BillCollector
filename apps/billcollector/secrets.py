@@ -45,7 +45,7 @@ def task_check(db, service, user, status=None, deadline=None):
                                       deadline=deadline)
     url, environment_id = config.yily_settings(db)
     return yily.task_item_check(url, environment_id, config.yily_token(),
-                                service, user, deadline=deadline)
+                                service, deadline=deadline)
 
 
 def fetch_credentials(db, service, user):
@@ -55,7 +55,7 @@ def fetch_credentials(db, service, user):
         return vault.fetch_credentials(url, service, user)
     url, environment_id = config.yily_settings(db)
     return yily.fetch_credentials(url, environment_id, config.yily_token(),
-                                  service, user)
+                                  service)
 
 
 def fetch_totp(db, service, user, credentials=None):
@@ -63,7 +63,7 @@ def fetch_totp(db, service, user, credentials=None):
     if provider(db) == "yily":
         url, environment_id = config.yily_settings(db)
         return yily.fetch_totp(url, environment_id, config.yily_token(),
-                               service, user)
+                               service)
     url, _host = config.vault_settings(db)
     item_id = (credentials or {}).get("item_id")
     if not url or not item_id:

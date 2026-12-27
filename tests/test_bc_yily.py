@@ -11,19 +11,22 @@ import pytest
 from billcollector import yily
 
 
-def test_variable_names_are_stable_and_identity_sensitive():
-    first = yily.variable_names("Bank", "Alice")
-    assert first == yily.variable_names("Bank", "Alice")
-    assert first["username"] == (
-        "BC_EF1B6190310DDEF72FFA0602466673BFCF9FA269F6F8DC8B67E0D2DFF79F2F93"
-        "_USERNAME")
-    assert first["username"].startswith("BC_")
+def test_variable_names_are_readable_and_service_scoped():
+    first = yily.variable_names("Bank")
+    assert first == yily.variable_names("Bank")
+    assert first["username"] == "BANK_USERNAME"
     assert first["username"].endswith("_USERNAME")
     assert first["password"].endswith("_PASSWORD")
     assert first["totp_secret"].endswith("_TOTP_SECRET")
     assert first["uri"].endswith("_URI")
-    assert first["username"] != yily.variable_names("bank", "Alice")["username"]
-    assert first["username"] != yily.variable_names("Bank", "alice")["username"]
+    assert first["username"] == yily.variable_names("bank")["username"]
+    assert first["username"] != yily.variable_names("Other Bank")["username"]
+    assert yily.variable_names("freebox") == {
+        "username": "FREE_USERNAME",
+        "password": "FREE_PASSWORD",
+        "totp_secret": "FREE_TOTP_SECRET",
+        "uri": "FREE_URI",
+    }
 
 
 def test_totp_matches_rfc6238_sha1_vector():
@@ -149,11 +152,11 @@ def test_non_loopback_http_is_rejected_before_network():
 
 
 def test_task_check_reports_only_required_names():
-    names = yily.variable_names("Bank", "Alice")
+    names = yily.variable_names("Bank")
     with mock.patch.object(yily, "read_values", return_value={
             names["username"]: "alice"}) as read:
         result = yily.task_item_check(
-            "https://secrets.example", "env-1", "token", "Bank", "Alice")
+            "https://secrets.example", "env-1", "token", "Bank")
     assert result["state"] == "missing"
     assert result["missing_names"] == [names["password"]]
     read.assert_called_once_with(
@@ -162,7 +165,7 @@ def test_task_check_reports_only_required_names():
 
 
 def test_fetch_credentials_returns_compatible_shape_and_generated_totp():
-    names = yily.variable_names("Bank", "Alice")
+    names = yily.variable_names("Bank")
     with mock.patch.object(yily, "read_values", return_value={
             names["username"]: "alice",
             names["password"]: "synthetic-password",
@@ -171,7 +174,7 @@ def test_fetch_credentials_returns_compatible_shape_and_generated_totp():
             names["uri"]: "https://bank.example"}), \
             mock.patch.object(yily, "_totp_code", return_value="123456"):
         result = yily.fetch_credentials(
-            "https://secrets.example", "env-1", "token", "Bank", "Alice")
+            "https://secrets.example", "env-1", "token", "Bank")
     assert result == {
         "item_id": None,
         "user": "alice",

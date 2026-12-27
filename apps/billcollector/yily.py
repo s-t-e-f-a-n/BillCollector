@@ -34,18 +34,23 @@ class YilyAPIError(VaultAPIError):
         self.status = status
 
 
-def variable_prefix(service, user):
-    """Return the stable prefix for one exact service/user identity."""
-    if not isinstance(service, str) or not isinstance(user, str):
-        raise ValueError("service and user must be strings")
-    identity = service.encode("utf-8") + b"\0" + user.encode("utf-8")
-    digest = hashlib.sha256(identity).hexdigest().upper()
-    return f"BC_{digest}_"
+def variable_prefix(service):
+    """Return the readable Yily variable prefix for one service."""
+    if not isinstance(service, str) or not service.strip():
+        raise ValueError("service must be a non-empty string")
+    prefix = re.sub(r"[^A-Z0-9]+", "_", service.strip().upper()).strip("_")
+    # The catalog identifies the Freebox recipe as ``freebox``; its Yily
+    # variables use the familiar service name ``FREE_*``.
+    if prefix == "FREEBOX":
+        prefix = "FREE"
+    if not prefix:
+        raise ValueError("service must contain a letter or digit")
+    return f"{prefix}_"
 
 
-def variable_names(service, user):
-    """Return the required and optional Yily variable names for a task."""
-    prefix = variable_prefix(service, user)
+def variable_names(service):
+    """Return the required and optional Yily variable names for a service."""
+    prefix = variable_prefix(service)
     return {
         "username": prefix + "USERNAME",
         "password": prefix + "PASSWORD",
@@ -208,10 +213,9 @@ def check_connection(base_url, environment_id, token, deadline=None):
     raise YilyAPIError("Yily connection check failed after retries")
 
 
-def task_item_check(base_url, environment_id, token, service, user,
-                    deadline=None):
-    """Return task readiness without exposing any Yily values."""
-    names = variable_names(service, user)
+def task_item_check(base_url, environment_id, token, service, deadline=None):
+    """Return service readiness without exposing any Yily values."""
+    names = variable_names(service)
     try:
         values = read_values(
             base_url, environment_id, token,
@@ -249,9 +253,9 @@ def _totp_code(seed, at=None):
     return f"{binary % 1_000_000:06d}"
 
 
-def fetch_credentials(base_url, environment_id, token, service, user):
-    """Read one task's values and return the shape expected by the runner."""
-    names = variable_names(service, user)
+def fetch_credentials(base_url, environment_id, token, service):
+    """Read one service's values and return the runner's credential shape."""
+    names = variable_names(service)
     values = read_values(base_url, environment_id, token, list(names.values()))
     if names["username"] not in values or names["password"] not in values:
         raise YilyAPIError("required Yily credential variables are missing")
@@ -265,9 +269,9 @@ def fetch_credentials(base_url, environment_id, token, service, user):
     }
 
 
-def fetch_totp(base_url, environment_id, token, service, user):
+def fetch_totp(base_url, environment_id, token, service):
     """Fetch and generate a fresh TOTP code without caching the seed."""
-    name = variable_names(service, user)["totp_secret"]
+    name = variable_names(service)["totp_secret"]
     values = read_values(base_url, environment_id, token, [name])
     seed = values.get(name)
     if seed is None:

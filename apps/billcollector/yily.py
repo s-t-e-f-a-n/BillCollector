@@ -41,9 +41,7 @@ def variable_prefix(service):
 
     Yily uppercases names and replaces whitespace with underscores. To avoid
     silently merging distinct service IDs, accept only lowercase IDs whose
-    normalization is one-to-one (ASCII letters, digits and underscores), and
-    reserve ``FREE`` for BillCollector's existing ``freebox`` -> ``FREE_*``
-    compatibility name.
+    normalization is one-to-one (ASCII letters, digits and underscores).
     """
     if (not isinstance(service, str) or not service
             or service != service.strip()):
@@ -54,12 +52,6 @@ def variable_prefix(service):
             "Yily service IDs must contain only lowercase ASCII letters, "
             "digits, and underscores")
     canonical = service_id.upper()
-    # The catalog identifies the Freebox recipe as ``freebox``; its Yily
-    # variables use the familiar service name ``FREE_*``.
-    if canonical == "FREEBOX":
-        canonical = "FREE"
-    elif canonical == "FREE":
-        raise ValueError("free is reserved for the freebox service")
     if len(canonical) + 1 > _MAX_VARIABLE_PREFIX_LENGTH:
         raise ValueError("Yily service ID is too long for variable names")
     prefix = canonical

@@ -12,6 +12,9 @@ On the first start (while the task list is still empty), the `[Playwright]` sect
 
 - `BW_API_URL=<http-URL of your local bw serve API, e.g., http://<local-ip>:8087>`; it must resolve only to loopback/private addresses, HTTPS is refused
 - `BW_API_HOST=127.0.0.1:8087` (optional): Host header for a `bw serve` in another container
+- `YILY_API_URL` (optional): default Yily server URL; it can also be set in Settings
+- `YILY_ENVIRONMENT_ID` (optional): default Yily environment ID; it can also be set in Settings
+- `YILY_READ_TOKEN` (optional): read-scoped Yily PAT, loaded at startup and never stored in the Settings database or sent to the browser
 - `BC_UI_HOST`: daemon UI bind host (default `127.0.0.1`; set `0.0.0.0` inside the container)
 - `BC_UI_PASSWORD` (optional): seeds the UI password hash on the first start (a hash set via the UI is never overwritten)
 - `NTFY_HOST`: push server for the ntfy notifications (default `https://ntfy.sh`)
@@ -21,6 +24,22 @@ On the first start (while the task list is still empty), the `[Playwright]` sect
 - `VAULT_HOST` is no longer used, see [vault_transport.md](vault_transport.md)
 
 The vault API can also be configured from the UI (the onboarding wizard's vault step or the Settings page, fields `vault_api_url` / `vault_api_host`): a non-empty Settings value wins over the environment, so a wrong URL can be fixed from the browser even though `apps/.env` is mounted read-only. An empty value falls back to the environment (legacy env-only deployments are unchanged).
+
+### Yily
+
+Vaultwarden remains the default secrets provider. To select the optional Yily
+provider, configure the Yily server URL and environment ID in Settings (or set
+`YILY_API_URL` and `YILY_ENVIRONMENT_ID` in `apps/.env`) and provide a
+read-scoped `YILY_READ_TOKEN` there. The token is read at startup; it is not
+stored in the Settings database or returned to the browser.
+
+Yily variable prefixes are the uppercase form of the service ID. IDs must be
+trimmed lowercase ASCII letters, digits, or underscores. For `freebox`, create
+`FREEBOX_USERNAME` and `FREEBOX_PASSWORD`; an `example_service` ID would use
+`EXAMPLE_SERVICE_USERNAME` and `EXAMPLE_SERVICE_PASSWORD`. `TOTP_SECRET` and
+`URI` are optional suffixes. Tasks for the same service share one credential
+set, so multiple accounts for one service cannot be addressed separately in
+Yily.
 
 ### Container Semantics
 

@@ -22,11 +22,14 @@ def test_variable_names_are_readable_and_service_scoped():
     assert first["username"] == yily.variable_names("bank")["username"]
     assert first["username"] != yily.variable_names("Other Bank")["username"]
     assert yily.variable_names("freebox") == {
-        "username": "FREE_USERNAME",
-        "password": "FREE_PASSWORD",
-        "totp_secret": "FREE_TOTP_SECRET",
-        "uri": "FREE_URI",
+        "username": "FREEBOX_USERNAME",
+        "password": "FREEBOX_PASSWORD",
+        "totp_secret": "FREEBOX_TOTP_SECRET",
+        "uri": "FREEBOX_URI",
     }
+    assert yily.variable_names("free")["username"] == "FREE_USERNAME"
+    assert (yily.variable_names("free")["username"]
+            != yily.variable_names("freebox")["username"])
 
 
 def test_totp_matches_rfc6238_sha1_vector():

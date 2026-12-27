@@ -10,7 +10,7 @@
 - **Live run view** - every run is watchable live over noVNC in the browser, with the executing recipe step highlighted as the run advances.
 - **Pause and step in** - a run that fails pauses and asks for your help: solve the CAPTCHA, click the right element, repair the recipe in the editor, and resume.
 - **Recipe catalog + Contribute / Push** - verified maintainer and community recipes with run evidence; publish your own through the quality-gated one-click or copy-paste PR paths.
-- **Vaultwarden / Bitwarden integration** - login data is fetched at run time from your vault through the Bitwarden API and substituted into the browser session in memory.
+- **Vaultwarden / Bitwarden and optional Yily** - Vaultwarden stays the default; Yily can supply service credentials through its read-only API, with values used in memory.
 - **Manual tasks** - for portals that cannot be automated: a user-driven browser session over noVNC, with optional capture that trains a recipe proposal.
 - **Optional ntfy notifications** - opt-in pushes with deep links to the live session; run your own push server in the same stack if you like.
 - **Docker** - a reference Compose service with a pinned seccomp profile, and a one-command installer for the published image.
@@ -25,10 +25,17 @@ Your server runs the BillCollector daemon (in Docker), which exposes a download 
 
 BillCollector runs entirely on your hardware and keeps your data there:
 
-- **Credentials never touch disk or the image.** Login data is read from your Vaultwarden vault at run time through the Bitwarden API and substituted into the browser session in memory; nothing is written into the image, the download folder, or the local database.
+- **Portal credentials stay out of the image and database.** Login data is read from the selected provider at run time and substituted into the browser session in memory. Yily is optional and uses a read-only `YILY_READ_TOKEN` from host-side `apps/.env`.
 - **No telemetry.** The daemon sends no usage, run, or diagnostic data anywhere. Its only outbound calls are to the portals it collects from, your vault API, and - when you opt in - the ntfy push server.
 - **Notifications are opt-in.** A fresh installation sends no pushes; you enable them by setting an ntfy topic in Settings, and you can run your own push server instead of the public ntfy.sh.
 - **Your documents stay yours.** Collected documents land in a local download folder you own, ready for consumption by your own document management system.
+
+Yily variable names use the uppercased service ID as a prefix: for example,
+`freebox` uses `FREEBOX_USERNAME` and `FREEBOX_PASSWORD`. Service IDs must be
+trimmed lowercase ASCII letters, digits, or underscores. `USERNAME` and
+`PASSWORD` are required; `TOTP_SECRET` and `URI` are optional. Tasks for one
+service share one Yily credential set. See
+[Yily configuration](doc/CONFIGURATION.md#yily).
 
 ## Quick Start
 
@@ -65,7 +72,7 @@ First launch: open the UI (default `http://<your-host>:8766/`), walk the onboard
 |---|---|
 | [doc/PREREQUISITES.md](doc/PREREQUISITES.md) | Docker, Vaultwarden, and the optional public-HTTPS setup (Duck DNS + Nginx Proxy Manager + Let's Encrypt). |
 | [doc/QUICKSTART.md](doc/QUICKSTART.md) | Install the daemon (published image or from source), start it, and check the first run. |
-| [doc/CONFIGURATION.md](doc/CONFIGURATION.md) | Daemon mode and environment variables, Vaultwarden/Bitwarden, the per-service config (INI, vault item, recipe), and ntfy notifications. |
+| [doc/CONFIGURATION.md](doc/CONFIGURATION.md) | Daemon mode and environment variables, Vaultwarden/Bitwarden and Yily, the per-service config (INI, vault item, recipe), and ntfy notifications. |
 | [doc/WEB_UI.md](doc/WEB_UI.md) | What every UI page does: login, onboarding, dashboard, tasks, recipes, the live session, downloads, and settings. |
 | [doc/MANUAL_TASKS.md](doc/MANUAL_TASKS.md) | Manual-mode tasks: user-driven browser sessions over noVNC, and capture into recipe proposals. |
 | [doc/MIGRATION.md](doc/MIGRATION.md) | Moving a cron setup to the daemon, and the deprecated legacy batch mode. |

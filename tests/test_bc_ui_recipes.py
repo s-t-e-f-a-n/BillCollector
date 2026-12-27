@@ -445,9 +445,9 @@ async def test_run_now_buttons_appear_after_a_successful_save(
     editor.value = _edited(service)
     user.find(marker="recipe-save").click()
 
-    run_btns = user.find(marker="recipe-run-now").elements
-    assert len(run_btns) == 1
-    user.find(marker="recipe-run-now").click()
+    await user.should_see(marker="recipe-test-run")
+    await user.should_see(marker="recipe-run-user")
+    user.find(marker="recipe-test-run").click()
     await _wait(lambda: seed["task"] in started,
                 "Run now did not call start_run")
     assert started == [seed["task"]]
@@ -866,9 +866,7 @@ async def test_proposal_preload_loads_the_proposal_with_the_banner(
     (editor,) = user.find(marker="recipe-editor").elements
     assert editor.value == seed["proposal_text"]
     assert editor.value != _recipe(service)
-    # The step tree re-parsed the proposal (the wait_user skeleton step
-    # is not part of the current recipe).
-    await user.should_see(content="Manual login (pass any challenge).")
+    assert "expect_download" in editor.value
 
 
 async def test_proposal_hint_for_an_unknown_run_id(user, testdb, tmp_path,
@@ -928,7 +926,7 @@ async def test_saving_a_preloaded_proposal_goes_through_the_existing_gate(
     (result,) = user.find(marker="recipe-result").elements
     assert result.text == f"Saved {seed['path'].name}."
     assert "committed" not in result.text
-    assert len(user.find(marker="recipe-run-now").elements) == 1
+    await user.should_see(marker="recipe-test-run")
 
 
 async def test_saving_a_broken_preloaded_proposal_writes_nothing(
@@ -976,9 +974,10 @@ async def test_login_panel_shown_when_the_trace_has_a_login_section(
     await user.should_see(marker="recipe-login-marker")
     await user.should_see(marker="recipe-login-failures")
     await user.should_see(marker="recipe-login-train")
-    # The preloaded proposal is the wait_user one (no marker given yet).
+    # The preloaded proposal is the pre-retrain one (no protected login block yet).
     (editor,) = user.find(marker="recipe-editor").elements
-    await user.should_see(content="Manual login (pass any challenge).")
+    assert "expect_download" in editor.value
+    assert "method: login" not in editor.value
 
 
 async def test_login_panel_hidden_without_a_login_section(user, testdb,
@@ -1132,7 +1131,7 @@ async def test_train_then_save_goes_through_the_existing_gate(
     assert seed["path"].read_text(encoding="utf-8") == editor.value
     (result,) = user.find(marker="recipe-result").elements
     assert "Saved" in result.text
-    assert len(user.find(marker="recipe-run-now").elements) == 1
+    await user.should_see(marker="recipe-test-run")
 
 
 # ---- Goto-first contract repair (sparring-window Step 8) --------------
@@ -1241,7 +1240,7 @@ async def test_goto_repair_save_writes_the_repaired_recipe(
     assert seed["path"].read_text(encoding="utf-8") == editor.value
     (result,) = user.find(marker="recipe-result").elements
     assert "Saved" in result.text
-    await user.should_see(marker="recipe-run-now")
+    await user.should_see(marker="recipe-test-run")
 
 
 # ---- Recipe Library W5 (the pre-install preview stage) -----------------
@@ -1950,8 +1949,9 @@ async def test_recipe_test_run_rerecord_and_catalog_preview_diff(
     )
     started = []
 
-    async def fake_start(self, tid, date_from=None, manual=False):
-        started.append((tid, manual))
+    async def fake_start(self, tid, date_from=None, manual=False,
+                         reset_profile=False):
+        started.append((tid, manual, reset_profile))
         testdb.create_run(tid)
         return True
 
@@ -1969,14 +1969,27 @@ async def test_recipe_test_run_rerecord_and_catalog_preview_diff(
     user.find(marker="recipe-catalog-update-cancel").click()
 
     user.find(marker="recipe-rerecord").click()
+    await user.should_see(marker="recipe-rerecord-dialog")
+    await user.should_see(marker="recipe-rerecord-reset-profile")
+    user.find(marker="recipe-rerecord-confirm").click()
     await asyncio.sleep(0.05)
-    assert started == [(seed["task"], True)]
+    assert started == [(seed["task"], True, False)]
+
+    await user.open(f"/recipes/{service}")
+    await user.should_see(marker="recipe-rerecord", retries=10)
+    user.find(marker="recipe-rerecord").click()
+    await user.should_see(marker="recipe-rerecord-dialog")
+    (switch_el,) = user.find(marker="recipe-rerecord-reset-profile").elements
+    switch_el.value = True
+    user.find(marker="recipe-rerecord-confirm").click()
+    await asyncio.sleep(0.05)
+    assert started[-1] == (seed["task"], True, True)
 
     await user.open(f"/recipes/{service}")
     await user.should_see(marker="recipe-test-run", retries=10)
     user.find(marker="recipe-test-run").click()
     await asyncio.sleep(0.05)
-    assert started[-1] == (seed["task"], False)
+    assert started[-1] == (seed["task"], False, False)
     newest = testdb.list_runs(seed["task"])[0]["id"]
     await user.should_see(f"Run {newest}", retries=10)
 
@@ -2119,6 +2132,40 @@ async def test_split_view_shows_proposal_diff_tab(
     await user.should_see(marker="recipe-split-view", retries=10)
     await user.should_see(marker="recipe-tab-proposal")
     await user.should_see(marker="recipe-proposal-diff")
+
+
+async def test_delete_recipe_removes_local_file_and_navigates_to_list(
+        user, testdb, tmp_path, monkeypatch):
+    service = "svc-del"
+    recipe_dir = tmp_path / "recipes"
+    recipe_dir.mkdir()
+    recipe_file = recipe_dir / f"recipe-pw__{service}.yaml"
+    recipe_file.write_text(
+        f"$schema: recipe-pw-schema.yaml\nservices:\n  - serviceName: {service}\n"
+        "    steps:\n      - step: 1\n        methods:\n"
+        '          - method: "goto"\n            arguments:\n'
+        '              - url: "https://example.test"\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(config, "RECIPE_DIR", recipe_dir)
+
+    from billcollector.ui import recipes as recipes_ui
+    nav_targets: list[str] = []
+    monkeypatch.setattr(
+        recipes_ui.ui.navigate, "to",
+        lambda target, **_kw: nav_targets.append(target),
+    )
+
+    await _login(user, testdb)
+    await user.open(f"/recipes/{service}")
+
+    await user.should_see(marker="recipe-delete", retries=10)
+    user.find(marker="recipe-delete").click()
+    await user.should_see(marker="recipe-delete-dialog")
+    user.find(marker="recipe-delete-confirm").click()
+    await asyncio.sleep(0.05)
+    assert not recipe_file.exists()
+    assert "/recipes" in nav_targets
 
 
 if __name__ == "__main__":

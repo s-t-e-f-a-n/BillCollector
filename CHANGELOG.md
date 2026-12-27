@@ -9,6 +9,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [v0.10.0] - 2026-12-27
+
 ### Added
 
 - Structural training candidates and opt-in live proposal review hold:
@@ -64,10 +66,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Manual capture: a one-shot **Re-record in Manual Mode** (an auto task gets
   the full manual view without changing its saved mode) and a **Save & Resume
   Run** action on the live editor, so an in-pause repair can be saved and
-  resumed without the Save -> navigate back -> Resume round-trip. The managed
-  display uses `x11vnc -shared` so a human noVNC tab and the automation client
-  can attach at once, and both manual and auto Chromium launches suppress the
-  Google Translate and "Save password?" popups.
+  resumed without the Save -> navigate back -> Resume round-trip. The session
+  page shows a live preview of the recipe YAML the capture is building, with
+  the newest step highlighted as it appears. The managed display uses
+  `x11vnc -shared` so a human noVNC tab and the automation client can attach
+  at once, and both manual and auto Chromium launches suppress the Google
+  Translate and "Save password?" popups.
 - Recipe version transport & compatibility gating: every recipe contribution
   now carries `BillCollector-Version`, `Recipe-Schema` and `Verified-At`
   trailers (the meaningless bare local run ID is dropped from upstream-facing

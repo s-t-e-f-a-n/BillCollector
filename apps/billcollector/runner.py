@@ -77,6 +77,7 @@ from .pause import (make_capture_action_handlers, pause_loop,
                     scan_elements)
 from .redaction import (failure_category, failure_record,
                         launch_failure_record, sanitize_url)
+from . import secrets as secret_store
 from .recipes import _locator_prefix_len, load_recipe, recipe_file_sha256
 from .trainer import train_recipe
 from .variables import DateContext, expand_argument, validate_variable_recipe
@@ -237,7 +238,7 @@ def run_result(completed: bool, rows: list, empty_proven: bool,
 
 
 def _fresh_otp(bcs):
-    """{{OTP}} resolution: re-fetch the item's current TOTP from the vault.
+    """{{OTP}} resolution: re-fetch the task's current TOTP from its provider.
 
     TOTP codes are only accepted for the current +/-1 time window; a code
     fetched at run start can go stale before the recipe submits it (a
@@ -247,15 +248,13 @@ def _fresh_otp(bcs):
     run-start credential when the item has no TOTP or the fetch fails.
     """
     try:
-        item = getattr(bcs, "vault_item_id", None) or bcs.vault_item_name
-        totp_item = get_totp(f"{bcs.api_url}/object/totp/{item}")
+        value = secret_store.fetch_totp(
+            bcs.secret_db, bcs.task_service, bcs.task_user,
+            {"item_id": getattr(bcs, "vault_item_id", None)})
     except VaultAPIError as e:
         logger.warning("OTP re-fetch failed (%s); using run-start credential",
                        failure_record("get_totp", e))
         return bcs.otp_fallback
-    if totp_item is None:
-        return bcs.otp_fallback
-    value = get_json_property_value(totp_item, "data_data")
     return value if value is not None else bcs.otp_fallback
 
 
@@ -295,6 +294,9 @@ class _RunContext:
         )
         # Extra attributes used by _fresh_otp at substitution time.
         self.bcs.api_url = api_url
+        self.bcs.secret_db = db
+        self.bcs.task_service = task["service"]
+        self.bcs.task_user = task["user"]
         self.bcs.vault_item_name = f"{task['service']} {task['user']}".strip()
         self.bcs.vault_item_id = creds.get("item_id")
         self.bcs.otp_fallback = creds.get("otp")
@@ -315,16 +317,21 @@ def _ensure_logging():
 
 
 def _vault_preflight(task, db):
-    """Production vault preflight for one task: the effective (Settings or
-    env) API URL, a pinned local target, an ``unlocked`` status, and the
-    task's credentials.
+    """Credential preflight for one task using its selected provider.
 
-    The effective (url, host) pair from ``config.vault_settings`` is
-    exported into ``os.environ`` before the vault calls, so the vault
-    transport's ``BW_API_HOST`` read (and any other env-only consumer in
-    this process) sees the same values the preflight validated. Returns
-    the credentials dict; raises VaultAPIError/VaultTransportError on any
-    failure (the caller maps that to a failed run)."""
+    Vaultwarden retains its existing pinned local target, status and
+    credential lookup. Yily uses its configured API and read-only PAT.
+    Returns the credentials dict; raises VaultAPIError/VaultTransportError
+    on any failure (the caller maps that to a failed run)."""
+    if secret_store.provider(db) == "yily":
+        if not secret_store.configured(db):
+            raise VaultAPIError("Yily settings are incomplete")
+        ok, state = secret_store.status(db)
+        if not ok or state != "unlocked":
+            raise VaultAPIError("Yily connection check failed")
+        return secret_store.fetch_credentials(
+            db, task["service"], task["user"])
+
     api_url, api_host = config.vault_settings(db)
     if not api_url:
         raise VaultTransportError(
@@ -657,19 +664,15 @@ def _x11_clipboard(value):
     raise RuntimeError("xclip failed to set the clipboard")
 
 
-def _manual_clipboard_value(db, credentials, field):
+def _manual_clipboard_value(db, credentials, field, task=None):
     """Resolve one clipboard-assist field to its value.
 
     ``username`` and ``password`` come from the session-start preflight
     cache (locked decision 5: the static fields are not re-fetched per
-    click); ``otp`` triggers a fresh ``vault.get_totp`` at click time (a
-    TOTP's 30 s validity makes the preflight copy unusable) and unwraps
-    the TOTP endpoint's response body to the 6-digit ``data.data`` code
-    (the same extraction as the auto path's ``{{OTP}}`` resolution).
+    click); ``otp`` is freshly fetched from the selected provider at click
+    time because a TOTP's 30 s validity can make the preflight copy stale.
     Raises a clean error - the value is never part of any message - when
-    the field is unavailable: no preflight credentials (the vault was
-    absent at session start), a field missing from the vault item, or a
-    failed TOTP fetch."""
+    credentials are unavailable or the selected provider has no TOTP."""
     if field not in ("username", "password", "otp"):
         raise ValueError(f"unknown clipboard field {field!r}")
     if credentials is None:
@@ -687,16 +690,22 @@ def _manual_clipboard_value(db, credentials, field):
         if not value:
             raise RuntimeError("the vault item has no password")
         return value
-    api_url, _ = config.vault_settings(db)
-    if not api_url:
-        raise RuntimeError("vault API URL is not set")
-    totp = get_totp(f"{api_url}/object/totp/{credentials.get('item_id')}")
+    if secret_store.provider(db) == "yily":
+        if task is None:
+            raise RuntimeError("Yily task identity is unavailable")
+        totp = secret_store.fetch_totp(
+            db, task["service"], task["user"], credentials)
+    else:
+        api_url, _ = config.vault_settings(db)
+        if not api_url:
+            raise RuntimeError("vault API URL is not set")
+        response = get_totp(
+            f"{api_url}/object/totp/{credentials.get('item_id')}")
+        totp = get_json_property_value(response, "data_data") \
+            if response else None
     if not totp:
-        raise RuntimeError("the vault item has no TOTP entry")
-    value = get_json_property_value(totp, "data_data")
-    if value is None:
-        raise RuntimeError("the vault item has no TOTP entry")
-    return value
+        raise RuntimeError("the secrets provider has no TOTP entry")
+    return totp
 
 
 class _ManualDownloadAdapter:
@@ -1413,7 +1422,8 @@ def _run_manual_session(task, db, run_id, display_number, debug, api_url):
         lands on the daemon display's X11 CLIPBOARD via xclip; the response
         carries the protocol frame only, never the value (the operator
         pastes with Ctrl+V in the noVNC view)."""
-        value = _manual_clipboard_value(db, credentials, field)
+        value = _manual_clipboard_value(
+            db, credentials, field, task=task)
         _x11_clipboard(value)
         return {}
 

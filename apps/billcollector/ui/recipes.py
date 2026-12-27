@@ -109,6 +109,7 @@ from nicegui import ui
 from nicegui.core import get_loop
 
 from .. import catalog, config, gitcommit, iso_countries, recipe_yaml
+from .. import secrets as secret_store
 from .. import recipes as recipe_mod
 from .. import version as bc_version
 from ..control import ControlClient, ControlError
@@ -121,7 +122,6 @@ from ..recipes import (apply_candidate_to_step, is_goto_contract_error,
                         validate_recipe)
 from ..runner import MANUAL_PROPOSAL_FILENAME, MANUAL_TRACE_FILENAME
 from ..trainer import train_recipe, trace_has_login_section
-from ..vault import fetch_credentials
 from .auth import require_auth
 from .layout import build_layout
 from .runfiles import runfile_url
@@ -749,11 +749,11 @@ def _vault_login_url(db: Database, service: str, tasks: list) -> str:
     task = next((t for t in tasks if t["user"]), None)
     if task is None:
         return ""
-    api_url, _ = config.vault_settings(db)
-    if not api_url:
+    if not secret_store.configured(db):
         return ""
     try:
-        credentials = fetch_credentials(api_url, service, task["user"])
+        credentials = secret_store.fetch_credentials(
+            db, service, task["user"])
     except Exception:
         return ""
     url = credentials.get("url") if isinstance(credentials, dict) else None

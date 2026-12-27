@@ -307,6 +307,38 @@ async def test_vault_fields_round_trip_and_allow_empty(user, testdb):
     assert _field(user, "vault_api_host").value == "vault.local"
 
 
+async def test_yily_provider_settings_save_without_replacing_vaultwarden(
+        user, testdb, monkeypatch):
+    """Yily is selected through the existing Vault settings card; its
+    configuration saves while existing Vaultwarden values are preserved."""
+    monkeypatch.setenv("YILY_READ_TOKEN", "yily_synthetic_read_token")
+    testdb.set_setting("vault_api_url", "http://127.0.0.1:8087")
+    testdb.set_setting("vault_api_host", "vault.local")
+    monkeypatch.setattr(
+        sc, "run_setup_check",
+        lambda *args, **kwargs: {
+            "vault": "not configured",
+            "catalog": {"state": "disabled", "count": None,
+                        "error": None},
+            "tasks": [],
+        })
+    await _login(user, testdb)
+    await user.open("/settings")
+
+    (provider,) = user.find(marker="set-secrets-provider").elements
+    provider.value = "yily"
+    _field(user, "yily_api_url").value = "https://yily.example.test"
+    _field(user, "yily_environment_id").value = "bc-test"
+    user.find(marker="set-save-vault").click()
+
+    assert user.notify.contains("Settings saved")
+    assert testdb.get_setting("secrets_provider") == "yily"
+    assert testdb.get_setting("yily_api_url") == "https://yily.example.test"
+    assert testdb.get_setting("yily_environment_id") == "bc-test"
+    assert testdb.get_setting("vault_api_url") == "http://127.0.0.1:8087"
+    assert testdb.get_setting("vault_api_host") == "vault.local"
+
+
 async def test_password_change_rejects_the_old_and_accepts_the_new(
         user, testdb):
     """The change form (its own action, not the single Save) writes the

@@ -1497,6 +1497,39 @@ def test_run_setup_check_shapes_the_result(tmp_path, monkeypatch):
         db.close()
 
 
+def test_run_setup_check_uses_yily_and_reports_deterministic_names(
+        tmp_path, monkeypatch):
+    db = Database(path=tmp_path / "bc-yily.db")
+    task_id = db.create_task("Bank", "Alice", enabled=True)
+    names = ["BC_SYNTHETIC_USERNAME", "BC_SYNTHETIC_PASSWORD"]
+    checks = []
+    monkeypatch.setattr(sc.secret_store, "provider", lambda _db: "yily")
+    monkeypatch.setattr(sc.secret_store, "configured", lambda _db: True)
+    monkeypatch.setattr(sc.secret_store, "status",
+                        lambda _db, deadline=None: (True, "unlocked"))
+
+    def task_check(_db, service, user, status=None, deadline=None):
+        checks.append((service, user, status))
+        return {"state": "missing", "match_count": 0,
+                "missing_names": names}
+
+    monkeypatch.setattr(sc.secret_store, "task_check", task_check)
+    _stub_catalog(monkeypatch, entries=[])
+    try:
+        result = run_setup_check(db)
+        row = result["tasks"][0]
+        assert result["provider"] == "yily"
+        assert result["vault"] == "unlocked"
+        assert row["id"] == task_id
+        assert row["provider"] == "yily"
+        assert row["missing_names"] == names
+        assert setup_vault_cell(row)[0] == \
+            "missing: create BC_SYNTHETIC_USERNAME, BC_SYNTHETIC_PASSWORD"
+        assert checks == [("Bank", "Alice", (True, "unlocked"))]
+    finally:
+        db.close()
+
+
 def test_run_setup_check_deadline_bounds_the_network_parts(tmp_path,
                                                            monkeypatch):
     """The deadline bound (D2c): with a near deadline and a stub that

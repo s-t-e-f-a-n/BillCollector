@@ -1,0 +1,275 @@
+"""Read-only Yily API client for BillCollector.
+
+This module mirrors the small HTTP-client role of :mod:`vault` without
+embedding or invoking Yily's CLI. Values are fetched by name on demand and
+never cached or logged. The read PAT is supplied by the caller so this
+module remains independent of BillCollector's configuration and UI.
+"""
+
+import base64
+import hashlib
+import hmac
+import logging
+import re
+import time
+from urllib.parse import quote, urlsplit, urlunsplit
+
+import requests
+
+from .vault import VaultAPIError
+
+logger = logging.getLogger(__name__)
+
+YILY_TIMEOUT = 5
+YILY_MAX_ATTEMPTS = 3
+YILY_RETRY_BACKOFF = 2
+_VARIABLE_RE = re.compile(r"^[A-Z0-9_]{1,255}$")
+
+
+class YilyAPIError(VaultAPIError):
+    """A bounded Yily API failure; never includes request or response data."""
+
+    def __init__(self, message, status=None):
+        super().__init__(message)
+        self.status = status
+
+
+def variable_prefix(service, user):
+    """Return the stable prefix for one exact service/user identity."""
+    if not isinstance(service, str) or not isinstance(user, str):
+        raise ValueError("service and user must be strings")
+    identity = service.encode("utf-8") + b"\0" + user.encode("utf-8")
+    digest = hashlib.sha256(identity).hexdigest().upper()
+    return f"BC_{digest}_"
+
+
+def variable_names(service, user):
+    """Return the required and optional Yily variable names for a task."""
+    prefix = variable_prefix(service, user)
+    return {
+        "username": prefix + "USERNAME",
+        "password": prefix + "PASSWORD",
+        "totp_secret": prefix + "TOTP_SECRET",
+        "uri": prefix + "URI",
+    }
+
+
+def _base_url(value):
+    raw = str(value or "").strip().rstrip("/")
+    parsed = urlsplit(raw)
+    if (parsed.scheme not in ("http", "https") or not parsed.hostname
+            or parsed.username or parsed.password or parsed.query
+            or parsed.fragment):
+        raise YilyAPIError("invalid Yily server URL")
+    if parsed.scheme == "http" and parsed.hostname not in (
+            "localhost", "127.0.0.1", "::1"):
+        raise YilyAPIError("Yily requires HTTPS outside loopback")
+    # Keep an optional reverse-proxy path while removing duplicate slashes.
+    path = parsed.path.rstrip("/")
+    return urlunsplit((parsed.scheme, parsed.netloc, path, "", ""))
+
+
+def read_values(base_url, environment_id, token, names, deadline=None):
+    """Read named values with Yily's read-only batch endpoint.
+
+    The response data is returned only to the caller. Errors deliberately
+    omit the URL, PAT, request payload and server response body.
+    """
+    if not token:
+        raise YilyAPIError("Yily read token is not configured")
+    if not isinstance(environment_id, str) or not environment_id.strip():
+        raise YilyAPIError("Yily environment ID is not configured")
+    if not names or any(not isinstance(n, str) or not _VARIABLE_RE.fullmatch(n)
+                        for n in names):
+        raise YilyAPIError("invalid Yily variable selection")
+    if len(set(names)) != len(names) or len(names) > 1000:
+        raise YilyAPIError("invalid Yily variable selection")
+    base = _base_url(base_url)
+    endpoint = (f"{base}/api/v1/environments/"
+                f"{quote(environment_id.strip(), safe='')}/variables/values")
+    payload = {"variables": [{"name": name} for name in names]}
+    for attempt in range(1, YILY_MAX_ATTEMPTS + 1):
+        if deadline is not None and time.monotonic() >= deadline:
+            raise YilyAPIError("Yily request deadline passed")
+        timeout = YILY_TIMEOUT
+        if deadline is not None:
+            timeout = min(timeout, max(0.1, deadline - time.monotonic()))
+        try:
+            response = requests.post(
+                endpoint,
+                json=payload,
+                headers={"Authorization": f"Bearer {token}"},
+                timeout=timeout,
+                allow_redirects=False,
+            )
+        except requests.exceptions.RequestException as exc:
+            logger.warning("Yily request failed (network error: %s)",
+                           type(exc).__name__)
+            response = None
+        else:
+            if 300 <= response.status_code < 400:
+                raise YilyAPIError("Yily redirect refused",
+                                   status=response.status_code)
+            if response.status_code in (401, 403):
+                raise YilyAPIError("Yily authorization failed",
+                                   status=response.status_code)
+            if response.status_code == 404:
+                raise YilyAPIError("Yily environment was not found",
+                                   status=response.status_code)
+            if 400 <= response.status_code < 500:
+                raise YilyAPIError("Yily request was rejected",
+                                   status=response.status_code)
+            if response.status_code < 500:
+                try:
+                    body = response.json()
+                    data = body.get("data") if isinstance(body, dict) else None
+                    if isinstance(body, dict) and data is None \
+                            and response.status_code == 200:
+                        # Yily omits `data` for an empty result map; its SDK
+                        # contract treats absent variables as omitted too.
+                        data = {}
+                    if (response.status_code != 200
+                            or not isinstance(body, dict)
+                            or not isinstance(data, dict)
+                            or not all(isinstance(k, str)
+                                       and isinstance(v, str)
+                                       for k, v in data.items())):
+                        raise ValueError
+                except (TypeError, ValueError):
+                    raise YilyAPIError("invalid Yily response",
+                                       status=response.status_code) from None
+                return data
+            logger.warning("Yily server error (%s)", response.status_code)
+        if attempt < YILY_MAX_ATTEMPTS:
+            delay = YILY_RETRY_BACKOFF * attempt
+            if deadline is not None:
+                delay = min(delay, max(0.0, deadline - time.monotonic()))
+            if delay > 0:
+                time.sleep(delay)
+    raise YilyAPIError("Yily request failed after retries")
+
+
+def check_connection(base_url, environment_id, token, deadline=None):
+    """Verify URL, environment and read PAT without requesting secret values."""
+    if not token:
+        raise YilyAPIError("Yily read token is not configured")
+    if not isinstance(environment_id, str) or not environment_id.strip():
+        raise YilyAPIError("Yily environment ID is not configured")
+    base = _base_url(base_url)
+    endpoint = (f"{base}/api/v1/environments/"
+                f"{quote(environment_id.strip(), safe='')}")
+    for attempt in range(1, YILY_MAX_ATTEMPTS + 1):
+        if deadline is not None and time.monotonic() >= deadline:
+            raise YilyAPIError("Yily request deadline passed")
+        timeout = YILY_TIMEOUT
+        if deadline is not None:
+            timeout = min(timeout, max(0.1, deadline - time.monotonic()))
+        try:
+            response = requests.get(
+                endpoint,
+                headers={"Authorization": f"Bearer {token}"},
+                timeout=timeout,
+                allow_redirects=False,
+            )
+        except requests.exceptions.RequestException as exc:
+            logger.warning("Yily connection check failed (network error: %s)",
+                           type(exc).__name__)
+            response = None
+        else:
+            if 300 <= response.status_code < 400:
+                raise YilyAPIError("Yily redirect refused",
+                                   status=response.status_code)
+            if response.status_code in (401, 403):
+                raise YilyAPIError("Yily authorization failed",
+                                   status=response.status_code)
+            if response.status_code == 404:
+                raise YilyAPIError("Yily environment was not found",
+                                   status=response.status_code)
+            if 400 <= response.status_code < 500:
+                raise YilyAPIError("Yily request was rejected",
+                                   status=response.status_code)
+            if response.status_code < 500:
+                try:
+                    body = response.json()
+                    data = body.get("data") if isinstance(body, dict) else None
+                    if response.status_code != 200 or not isinstance(data, dict):
+                        raise ValueError
+                except (TypeError, ValueError):
+                    raise YilyAPIError("invalid Yily response",
+                                       status=response.status_code) from None
+                return True
+            logger.warning("Yily server error (%s)", response.status_code)
+        if attempt < YILY_MAX_ATTEMPTS:
+            delay = YILY_RETRY_BACKOFF * attempt
+            if deadline is not None:
+                delay = min(delay, max(0.0, deadline - time.monotonic()))
+            if delay > 0:
+                time.sleep(delay)
+    raise YilyAPIError("Yily connection check failed after retries")
+
+
+def task_item_check(base_url, environment_id, token, service, user,
+                    deadline=None):
+    """Return task readiness without exposing any Yily values."""
+    names = variable_names(service, user)
+    try:
+        values = read_values(
+            base_url, environment_id, token,
+            [names["username"], names["password"]], deadline=deadline)
+    except YilyAPIError:
+        return {"state": "unreachable", "match_count": None,
+                "missing": []}
+    missing = [key for key in ("username", "password")
+               if names[key] not in values]
+    if missing:
+        return {"state": "missing", "match_count": 0,
+                "missing": missing,
+                "missing_names": [names[key] for key in missing]}
+    return {"state": "ok", "match_count": 1, "missing": [],
+            "missing_names": []}
+
+
+def _totp_code(seed, at=None):
+    """Generate a 6-digit, 30-second RFC 6238 code from a Base32 seed."""
+    if not isinstance(seed, str) or not seed.strip():
+        return None
+    normalized = re.sub(r"[\s-]", "", seed).upper()
+    try:
+        key = base64.b32decode(
+            normalized + "=" * ((8 - len(normalized) % 8) % 8),
+            casefold=True,
+        )
+    except (ValueError, TypeError):
+        raise YilyAPIError("invalid TOTP seed in Yily") from None
+    timestamp = time.time() if at is None else at
+    counter = int(timestamp) // 30
+    digest = hmac.new(key, counter.to_bytes(8, "big"), hashlib.sha1).digest()
+    offset = digest[-1] & 0x0F
+    binary = int.from_bytes(digest[offset:offset + 4], "big") & 0x7FFFFFFF
+    return f"{binary % 1_000_000:06d}"
+
+
+def fetch_credentials(base_url, environment_id, token, service, user):
+    """Read one task's values and return the shape expected by the runner."""
+    names = variable_names(service, user)
+    values = read_values(base_url, environment_id, token, list(names.values()))
+    if names["username"] not in values or names["password"] not in values:
+        raise YilyAPIError("required Yily credential variables are missing")
+    seed = values.get(names["totp_secret"])
+    return {
+        "item_id": None,
+        "user": values[names["username"]],
+        "password": values[names["password"]],
+        "otp": _totp_code(seed) if seed else None,
+        "url": values.get(names["uri"]),
+    }
+
+
+def fetch_totp(base_url, environment_id, token, service, user):
+    """Fetch and generate a fresh TOTP code without caching the seed."""
+    name = variable_names(service, user)["totp_secret"]
+    values = read_values(base_url, environment_id, token, [name])
+    seed = values.get(name)
+    if seed is None:
+        return None
+    return _totp_code(seed)

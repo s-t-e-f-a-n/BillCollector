@@ -60,7 +60,7 @@ Following diagram depicts the complete BillCollector Ecosystem:
 
 Your server runs the BillCollector daemon (in Docker, per the [Quick Start](#quick-start)), which exposes a download folder to the server's file system. The daemon integrates Chromium (via Playwright) to interact with the service provider's online portal; its scheduler fires each task on its own cron expression, and every run is visible live in the web UI.
 
-For each run, BillCollector scripts the service, gets the secret login data from Vaultwarden via the Bitwarden API, accesses the web service via the configured Playwright recipes, and downloads the documents.
+For each run, BillCollector scripts the service, gets the secret login data from the configured secrets provider (Vaultwarden by default, or optional Yily), accesses the web service via the configured Playwright recipes, and downloads the documents.
 
 Every step of every service run is recorded in a local SQLite database (`apps/db/bc.db`): the method chain that was executed, the interactive elements that were found on the page, and the result. This makes failed runs diagnosable and is the foundation for the planned self-healing/assisted-repair features. A failed service/user pair aborts only its own run: the remaining services continue, every started run is finalized in the DB, and the process exits with code 1 if any pair failed. A second concurrent start of the legacy batch path (overlapping cron starts, two manual runs) is rejected by a `flock` guard; the daemon rejects a double start of a task by its run claim.
 
@@ -70,7 +70,7 @@ With a document-processing document management system (DMS) such as Paperless ng
 
 BillCollector runs entirely on your hardware and keeps your data there:
 
-- **Credentials never touch disk or the image.** Login data is read from your Vaultwarden vault at run time through the Bitwarden API and substituted into the browser session in memory; nothing is written into the image, the download folder, or the local database.
+- **Credentials never touch disk or the image.** Login data is read from the selected provider at run time and substituted into the browser session in memory; nothing is written into the image, the download folder, or the local database. Yily is optional and uses a read-only personal access token from the host-side `apps/.env` file.
 - **No telemetry.** The daemon sends no usage, run, or diagnostic data anywhere. Its only outbound calls are to the portals it collects from, your vault API, and - when you opt in - the ntfy push server.
 - **Notifications are opt-in.** A fresh installation sends no pushes; you enable them by setting an ntfy topic in Settings, and you can run your own push server instead of the public ntfy.sh.
 - **Your documents stay yours.** Collected documents land in a local download folder you own, ready for consumption by your own document management system.
@@ -129,6 +129,8 @@ Why Vaultwarden?
 2. It is compatible with the Bitwarden Vault Management API integrated in the [Bitwarden CLI](https://github.com/bitwarden/cli) which BillCollector uses for login data retrieval.
 3. It stores your login data safely.
 4. It is feature-rich, including the management of Time-Based One-Time (TOTP) passwords.
+
+Vaultwarden remains the default provider. As an optional alternative, BillCollector can read credentials from [Yily](https://github.com/yannick2009/yily) through its HTTP API. Select the provider and configure the Yily server URL and environment ID in Settings; set `YILY_READ_TOKEN` in the host-side `apps/.env` file. The token is read at startup and is not stored in BillCollector's database. Yily variable names for each task are shown in Settings and are derived from the exact service/user pair. `USERNAME` and `PASSWORD` are required; `TOTP_SECRET` and `URI` are optional. Existing Vaultwarden configuration and tasks continue to work when Yily is not selected.
 
 > 💡 **Tip**  
 > On [Vaultwarden Docker](https://github.com/s-t-e-f-a-n/Vaultwarden), you'll get the Vaultwarden and the Bitwarden CLI as a `Dockerfile` and a `docker-compose.yml`. Follow the installation guide over there.
@@ -503,7 +505,7 @@ The BillCollector configuration for each web service from which you want to retr
 
 **The in-app catalog.** The [`/recipes` page](#using-the-web-ui) merges the local recipe files with the catalog: every listed entry appears as a row (origin badge, version, **Install** or **Update** action, **New task** deep link), and a service page without a local file shows a read-only pre-install view (metadata, the step summary, a trust note) before you install. Install and update fetch the recipe file, run the full validation gate (schema + method chain + goto-first), and only then write it - to the overlay when it is configured, else to the built-in recipe dir - so a recipe that fails validation is never written, and an update overwrites a local file only after a confirmation. At startup, the app re-installs from the catalog the recipe of every task whose local file is missing (missing files only, sha256-pinned, logged - so the built-in slimming keeps your existing tasks running without action). The catalog is on by default; it can be disabled or pointed at your own source in [Settings](#using-the-web-ui).
 
-**Activating a recipe.** 1. Install it from the catalog (or add the YAML yourself via the editor/overlay). 2. Create the task (service + user). 3. Store the vault item named exactly `<service> <user>` (the service's Vaultwarden `Name` + one space + the task's user, case-sensitive - the vault preflight requires exactly one item with that name). 4. Run.
+**Activating a recipe.** 1. Install it from the catalog (or add the YAML yourself via the editor/overlay). 2. Create the task (service + user). 3. With Vaultwarden selected, store the vault item named exactly `<service> <user>` (the service's Vaultwarden `Name` + one space + the task's user, case-sensitive - the vault preflight requires exactly one item with that name). With Yily selected, create the task-specific variables listed under Settings. 4. Run.
 
 **Trust note.** Installing validates the recipe against the engine's contract (schema, the [method surface](doc/RECIPE_METHODS.md), goto-first) - the contract carries no code-execution surface, but the recipe still runs with the task's vault credentials against the portal. Read community recipes before installing (the pre-install view and the origin badge are for that): `maintainer` marks the official seed recipes, `community` marks contributions.
 

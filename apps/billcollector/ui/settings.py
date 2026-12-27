@@ -55,6 +55,8 @@ from fastapi import Request
 from nicegui import ui
 
 from .. import catalog, config
+from .. import secrets as secret_store
+from .. import yily
 from ..db import Database
 from .auth import MIN_PASSWORD_LENGTH, hash_password, require_auth, set_password_hash
 from .layout import build_layout
@@ -91,6 +93,11 @@ FIELDS = (
      "Empty: use the BW_API_URL environment value."),
     ("vault_api_host", "Vault API host", "optional_text",
      "Optional Host header override; empty: the URL's host."),
+    ("secrets_provider", "Secrets provider", "optional_text", ""),
+    ("yily_api_url", "Yily server URL", "optional_text",
+     "Yily base URL. HTTPS is required outside loopback."),
+    ("yily_environment_id", "Yily environment ID", "optional_text",
+     "Environment containing the task-derived credential variables."),
     ("recipe_catalog_url", "Catalog URL", "optional_text",
      "Empty: the built-in URL (the official recipes repo)."),
     ("recipe_contribute_repo", "Contribute repo", "optional_text",
@@ -114,7 +121,8 @@ TAB_LABELS = {key: label for key, label, _icon in TABS}
 TAB_FIELDS = {
     "general": ("ntfy_topic", "ui_base_url", "pause_deadline_seconds",
                 "manual_session_deadline_seconds", "max_concurrency"),
-    "vault": ("vault_api_url", "vault_api_host", "download_dir"),
+    "vault": ("secrets_provider", "vault_api_url", "vault_api_host",
+              "yily_api_url", "yily_environment_id", "download_dir"),
     "catalog": ("recipe_catalog_url", "recipe_contribute_repo"),
     "system": ("display_start", "vnc_password"),
 }
@@ -233,6 +241,13 @@ def register_settings(db: Database) -> None:
                             invalid.append(key)
                         else:
                             values[key] = stored
+                    if (tab_key == "vault"
+                            and values.get("secrets_provider") == "yily"):
+                        for key in ("yily_api_url", "yily_environment_id"):
+                            if not values.get(key):
+                                invalid.append(key)
+                        if not config.yily_token():
+                            invalid.append("YILY_READ_TOKEN")
                     if invalid:
                         ui.notify(f"invalid: {', '.join(invalid)}",
                                   type="negative")
@@ -290,42 +305,45 @@ def register_settings(db: Database) -> None:
             # ---- Vault & Delivery ----------------------------------------
             with ui.tab_panel("vault").classes("p-0"):
                 with ui.column().classes("w-full gap-6"):
-                    # An empty field falls back to the environment: the
-                    # hint then shows the currently effective environment
-                    # value (re-read on page load only).
-                    vault_env = dict(
-                        zip(("vault_api_url", "vault_api_host"),
-                            config.vault_settings(db)))
                     with ui.card().classes("w-full"):
-                        ui.label("Vault").classes("text-subtitle1")
-                        with ui.column().classes("w-full gap-4"):
+                        ui.label("Secrets provider").classes("text-subtitle1")
+                        provider_select = ui.select(
+                            {"vaultwarden": "Vaultwarden",
+                             "yily": "Yily"},
+                            value=config.secrets_provider(db),
+                            label="Provider",
+                        ).classes("w-72").mark("set-secrets-provider")
+                        controls["secrets_provider"] = provider_select
+                        ui.label(
+                            "Vaultwarden remains the default. Yily is an "
+                            "optional read-only provider."
+                        ).classes("text-xs text-slate-400")
+
+                        # The existing Vaultwarden configuration and sync
+                        # action stay intact and are shown only for that
+                        # provider.
+                        vault_fields = ui.column().classes("w-full gap-4")
+                        with vault_fields:
+                            vault_env = dict(
+                                zip(("vault_api_url", "vault_api_host"),
+                                    config.vault_settings(db)))
                             for key, env_name in (("vault_api_url",
                                                    "BW_API_URL"),
                                                   ("vault_api_host",
                                                    "BW_API_HOST")):
                                 k, label, kind, hint = _field_spec(key)
-                                stored = (db.get_setting(key) or "") \
-                                    .strip()
+                                stored = (db.get_setting(key) or "").strip()
                                 env_value = vault_env[key]
                                 if not stored and env_value:
                                     hint = (f"Empty: using the {env_name} "
-                                            f"environment value "
-                                            f"({env_value}).")
+                                            f"environment value ({env_value}).")
                                 elif (not stored and not env_value
                                       and key == "vault_api_url"):
-                                    hint = ("Empty: no BW_API_URL "
-                                            "environment value set.")
+                                    hint = "Empty: no BW_API_URL environment value set."
                                 controls[key] = field_row(
                                     label, k, kind, hint)
-                            # The "Sync vault" action: forces a resync
-                            # of the local bw serve cache (the shared
-                            # setup_check.request_sync worker -
-                            # skip-if-busy across both surfaces), then a
-                            # setup re-check refreshes the module cache;
-                            # the header pill picks up the fresh result
-                            # on its next trigger.
                             with ui.row().classes(
-                                "w-full items-center gap-3"):
+                                    "w-full items-center gap-3"):
                                 sync_btn = ui.button(
                                     "Sync vault", icon="sync") \
                                     .props("flat dense no-caps") \
@@ -333,11 +351,9 @@ def register_settings(db: Database) -> None:
                                 with sync_btn:
                                     ui.tooltip(
                                         "Force a resync of the local bw "
-                                        "serve cache; a new setup check "
-                                        "follows")
+                                        "serve cache; a new setup check follows")
                                 sync_status = ui.label("").classes(
-                                    "text-xs") \
-                                    .mark("set-vault-sync-status")
+                                    "text-xs").mark("set-vault-sync-status")
 
                             def on_vault_sync(_e=None) -> None:
                                 sync_btn.disable()
@@ -348,13 +364,11 @@ def register_settings(db: Database) -> None:
                                     try:
                                         with client:
                                             sync_btn.enable()
-                                            if outcome.get("state") \
-                                                    == "ok":
-                                                stamp = datetime.now() \
-                                                    .strftime("%H:%M:%S")
+                                            if outcome.get("state") == "ok":
+                                                stamp = datetime.now().strftime(
+                                                    "%H:%M:%S")
                                                 sync_status.set_text(
-                                                    f"Vault synced "
-                                                    f"{stamp}") \
+                                                    f"Vault synced {stamp}") \
                                                     .classes(
                                                         "text-xs "
                                                         "text-emerald-400")
@@ -369,13 +383,91 @@ def register_settings(db: Database) -> None:
                                         pass
 
                                 def schedule_sync(outcome) -> None:
-                                    loop.call_soon_threadsafe(
-                                        apply_sync, outcome)
+                                    loop.call_soon_threadsafe(apply_sync, outcome)
 
                                 request_sync(db, on_sync=schedule_sync,
                                              on_recheck=None)
 
                             sync_btn.on("click", on_vault_sync)
+                        vault_fields.bind_visibility_from(
+                            provider_select, "value", value="vaultwarden")
+
+                        yily_fields = ui.column().classes("w-full gap-4")
+                        with yily_fields:
+                            yily_effective = dict(zip(
+                                ("yily_api_url", "yily_environment_id"),
+                                config.yily_settings(db)))
+                            for key in ("yily_api_url",
+                                        "yily_environment_id"):
+                                _k, label, kind, hint = _field_spec(key)
+                                controls[key] = field_row(
+                                    label, key, kind, hint)
+                                if not db.get_setting(key):
+                                    controls[key].value = yily_effective[key]
+                            token_state = ui.label(
+                                "Read token configured in apps/.env"
+                                if config.yily_token()
+                                else "YILY_READ_TOKEN is not configured in apps/.env"
+                            ).classes("text-xs text-slate-400") \
+                                .mark("set-yily-token-status")
+                            ui.label(
+                                "The token is loaded at startup and is never "
+                                "stored in the Settings database or sent to "
+                                "the browser. Set it in the host-side "
+                                "apps/.env file."
+                            ).classes("text-xs text-slate-400")
+                            with ui.row().classes("items-center gap-3"):
+                                yily_check = ui.button(
+                                    "Test Yily connection", icon="link") \
+                                    .props("flat dense no-caps") \
+                                    .mark("set-yily-check")
+                                yily_check_status = ui.label("").classes(
+                                    "text-xs").mark("set-yily-check-status")
+
+                            async def on_yily_check(_e=None) -> None:
+                                yily_check.disable()
+                                yily_check_status.set_text("Checking…") \
+                                    .classes("text-xs text-amber-300")
+                                url, environment_id = (
+                                    str(controls["yily_api_url"].value or "")
+                                    .strip(),
+                                    str(controls["yily_environment_id"].value
+                                        or "").strip())
+                                try:
+                                    await asyncio.to_thread(
+                                        secret_store.check_yily_connection,
+                                        url, environment_id,
+                                        config.yily_token())
+                                except VaultAPIError as exc:
+                                    yily_check_status.set_text(str(exc)) \
+                                        .classes("text-xs text-rose-400")
+                                else:
+                                    yily_check_status.set_text(
+                                        "Yily reachable and authorized") \
+                                        .classes("text-xs text-emerald-400")
+                                finally:
+                                    yily_check.enable()
+
+                            yily_check.on("click", on_yily_check)
+                            with ui.expansion(
+                                    "Task-derived Yily variable names",
+                                    icon="key").classes("w-full"):
+                                tasks = db.list_tasks()
+                                if not tasks:
+                                    ui.label("No tasks configured yet") \
+                                        .classes("text-xs text-slate-400")
+                                for task in tasks:
+                                    names = yily.variable_names(
+                                        task["service"], task["user"])
+                                    title = (f"{task['service']} / "
+                                             f"{task['user'] or '(no username)'}")
+                                    with ui.expansion(title).classes("w-full"):
+                                        for key in ("username", "password",
+                                                    "totp_secret", "uri"):
+                                            ui.label(names[key]).classes(
+                                                "text-xs font-mono text-slate-300")
+                        yily_fields.bind_visibility_from(
+                            provider_select, "value", value="yily")
 
                     with ui.card().classes("w-full"):
                         ui.label("Delivery").classes("text-subtitle1")

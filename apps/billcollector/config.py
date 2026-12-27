@@ -73,6 +73,8 @@ if not os.environ.get("PLAYWRIGHT_BROWSERS_PATH"):
 # Defaults. Runtime-overridable via the Settings table (db.get_setting).
 # Values are strings to match the TEXT Settings table; parse at the call site.
 DEFAULT_SETTINGS = {
+    # Existing installs keep the legacy provider unless the operator opts in.
+    "secrets_provider": "vaultwarden",
     "pause_deadline_seconds": "1800",    # 30 min hold before a pause aborts
     # A manual session hold is a working session, not a stuck run: the
     # operator is expected to log in and download in the browser, so the
@@ -148,6 +150,38 @@ def vault_settings(db) -> tuple[str, str]:
         return str(os.environ.get(env_name) or "").strip()
     return (resolve("vault_api_url", "BW_API_URL"),
             resolve("vault_api_host", "BW_API_HOST"))
+
+
+def secrets_provider(db) -> str:
+    """The selected read-only credential provider (Vaultwarden by default)."""
+    if db is None:
+        return "vaultwarden"
+    provider = str(db.get_setting("secrets_provider") or "vaultwarden") \
+        .strip().lower()
+    if provider not in ("vaultwarden", "yily"):
+        raise ValueError("unsupported secrets provider")
+    return provider
+
+
+def yily_settings(db) -> tuple[str, str]:
+    """The effective Yily base URL and environment ID.
+
+    Non-secret settings follow the existing Settings-over-environment rule.
+    The read PAT is deliberately excluded and is read separately from the
+    process environment only.
+    """
+    def resolve(key: str, env_name: str) -> str:
+        value = db.get_setting(key)
+        if value is not None and str(value).strip():
+            return str(value).strip()
+        return str(os.environ.get(env_name) or "").strip()
+    return (resolve("yily_api_url", "YILY_API_URL"),
+            resolve("yily_environment_id", "YILY_ENVIRONMENT_ID"))
+
+
+def yily_token() -> str:
+    """Return the runtime read PAT; callers must never persist or expose it."""
+    return str(os.environ.get("YILY_READ_TOKEN") or "").strip()
 
 
 def chromium_args() -> list[str]:

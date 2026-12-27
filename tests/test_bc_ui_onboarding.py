@@ -339,6 +339,8 @@ async def test_vault_check_reports_unlocked(user, onboarding, testdb,
     url_input.value = VAULT_URL
     user.find(marker="onb-vault-check").click()
 
+    await _wait(lambda: pinned == [VAULT_URL],
+                "the Vaultwarden URL check did not run")
     assert pinned == [VAULT_URL]
     assert user.notify.contains("Vault reachable and unlocked")
 
@@ -437,7 +439,7 @@ async def test_vault_save_writes_the_settings(user, onboarding, testdb,
 
     assert testdb.get_setting("vault_api_url") == VAULT_URL
     assert testdb.get_setting("vault_api_host") == "vault.local"
-    assert user.notify.contains("Vault settings saved")
+    assert user.notify.contains("Secrets provider settings saved")
     assert not warning.visible
 
 

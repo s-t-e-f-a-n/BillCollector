@@ -63,6 +63,7 @@ from fastapi import Request
 from nicegui import ui
 
 from .. import catalog, config
+from .. import secrets as secret_store
 from ..db import Database
 from ..orchestrator import Orchestrator
 from ..scheduler import TaskScheduler
@@ -135,27 +136,75 @@ def register_onboarding(db: Database, orchestrator: Orchestrator,
         with stepper:
             # ---- Step 1: Vault --------------------------------------------
             with ui.step("Vault", "Vault"):
-                ui.label("Vaultwarden (bw serve) API").classes("text-subtitle1")
+                provider_input = ui.select(
+                    {"vaultwarden": "Vaultwarden", "yily": "Yily"},
+                    label="Secrets provider",
+                    value=config.secrets_provider(db),
+                ).classes("w-96").mark("onb-secrets-provider")
                 ui.label(
-                    "The local vault API the runs read their portal "
-                    "credentials from (must be a local http:// URL)."
+                    "Vaultwarden remains the default. Yily is optional and "
+                    "uses a read-only personal access token."
                 ).classes("text-slate-400")
-                vault_url_input = ui.input(
-                    label="Vault API URL", value=effective_url) \
-                    .classes("w-96").mark("onb-vault-url")
-                vault_host_input = ui.input(
-                    label="Vault API host (optional)", value=effective_host) \
-                    .classes("w-96").mark("onb-vault-host")
-                vault_warning = ui.label(
-                    "No vault API URL (neither saved nor in the "
-                    "environment): task runs will fail at the vault "
-                    "preflight until you set one. You can continue and "
-                    "fix it later in Settings."
-                ).classes("text-amber-200 text-sm").mark("onb-vault-warning")
+                vault_fields = ui.column().classes("w-full gap-3")
+                with vault_fields:
+                    ui.label("Vaultwarden (bw serve) API").classes(
+                        "text-subtitle1")
+                    ui.label(
+                        "The local vault API the runs read their portal "
+                        "credentials from (must be a local http:// URL)."
+                    ).classes("text-slate-400")
+                    vault_url_input = ui.input(
+                        label="Vault API URL", value=effective_url) \
+                        .classes("w-96").mark("onb-vault-url")
+                    vault_host_input = ui.input(
+                        label="Vault API host (optional)",
+                        value=effective_host) \
+                        .classes("w-96").mark("onb-vault-host")
+                    vault_warning = ui.label(
+                        "No vault API URL (neither saved nor in the "
+                        "environment): task runs will fail at the vault "
+                        "preflight until you set one. You can continue and "
+                        "fix it later in Settings."
+                    ).classes("text-amber-200 text-sm") \
+                        .mark("onb-vault-warning")
+
+                yily_url, yily_environment = config.yily_settings(db)
+                yily_fields = ui.column().classes("w-full gap-3")
+                with yily_fields:
+                    ui.label("Yily connection").classes("text-subtitle1")
+                    yily_url_input = ui.input(
+                        label="Yily server URL", value=yily_url) \
+                        .classes("w-96").mark("onb-yily-url")
+                    yily_environment_input = ui.input(
+                        label="Yily environment ID", value=yily_environment) \
+                        .classes("w-96").mark("onb-yily-environment")
+                    ui.label(
+                        "Read token: " + ("configured in apps/.env"
+                                          if config.yily_token()
+                                          else "not configured in apps/.env")
+                    ).classes("text-xs text-slate-400") \
+                        .mark("onb-yily-token-status")
+                    yily_warning = ui.label(
+                        "Set YILY_READ_TOKEN in the host-side apps/.env "
+                        "file. The token is not stored in BillCollector's "
+                        "database or sent to the browser."
+                    ).classes("text-amber-200 text-sm") \
+                        .mark("onb-yily-warning")
+
+                vault_fields.bind_visibility_from(
+                    provider_input, "value", value="vaultwarden")
+                yily_fields.bind_visibility_from(
+                    provider_input, "value", value="yily")
 
                 def refresh_warning() -> None:
-                    vault_warning.visible = \
-                        not str(vault_url_input.value or "").strip()
+                    if provider_input.value == "yily":
+                        yily_warning.visible = not bool(
+                            str(yily_url_input.value or "").strip()
+                            and str(yily_environment_input.value or "").strip()
+                            and config.yily_token())
+                    else:
+                        vault_warning.visible = \
+                            not str(vault_url_input.value or "").strip()
 
                 refresh_warning()
 
@@ -173,6 +222,22 @@ def register_onboarding(db: Database, orchestrator: Orchestrator,
                     transport reads BW_API_HOST from the environment);
                     the previous values are restored afterwards, so
                     unsaved values never leak into later runs."""
+                    if provider_input.value == "yily":
+                        async def check_yily() -> None:
+                            try:
+                                await asyncio.to_thread(
+                                    secret_store.check_yily_connection,
+                                    str(yily_url_input.value or "").strip(),
+                                    str(yily_environment_input.value or "")
+                                    .strip(), config.yily_token())
+                            except VaultAPIError as exc:
+                                ui.notify(str(exc), type="negative")
+                                return
+                            ui.notify("Yily reachable and authorized",
+                                      type="positive")
+
+                        asyncio.create_task(check_yily())
+                        return
                     api_url = str(vault_url_input.value or "").strip()
                     if not api_url:
                         ui.notify("Enter a vault API URL to check",
@@ -209,12 +274,19 @@ def register_onboarding(db: Database, orchestrator: Orchestrator,
                                   "vault in Vaultwarden", type="warning")
 
                 def on_vault_save(_e=None) -> None:
+                    db.set_setting("secrets_provider", provider_input.value)
                     db.set_setting("vault_api_url",
                                    str(vault_url_input.value or "").strip())
                     db.set_setting("vault_api_host",
                                    str(vault_host_input.value or "").strip())
+                    db.set_setting("yily_api_url",
+                                   str(yily_url_input.value or "").strip())
+                    db.set_setting("yily_environment_id",
+                                   str(yily_environment_input.value or "")
+                                   .strip())
                     refresh_warning()
-                    ui.notify("Vault settings saved", type="positive")
+                    ui.notify("Secrets provider settings saved",
+                              type="positive")
 
                 check_btn.on("click", on_check)
                 save_btn.on("click", on_vault_save)
@@ -273,8 +345,15 @@ def register_onboarding(db: Database, orchestrator: Orchestrator,
                         f"{task['service']} {task['user'] or ''}".strip())
                     state = check["state"]
                     if state == "ok":
-                        return "vault item OK", "text-emerald-400"
+                        return ("Yily credentials OK" if
+                                secret_store.provider(db) == "yily"
+                                else "vault item OK", "text-emerald-400")
                     if state == "missing":
+                        if secret_store.provider(db) == "yily":
+                            missing = ", ".join(check.get(
+                                "missing_names", ()))
+                            return (f"missing Yily variable(s): {missing}",
+                                    "text-amber-300")
                         return (f"no vault item: create one named exactly "
                                 f"'{item_name}'", "text-amber-300")
                     if state == "multiple":
@@ -284,7 +363,9 @@ def register_onboarding(db: Database, orchestrator: Orchestrator,
                     if state == "locked":
                         return ("vault locked: unlock it in Vaultwarden",
                                 "text-amber-300")
-                    return ("vault unreachable: fix the URL in the Vault "
+                    return ("Yily unreachable: check the connection settings"
+                            if secret_store.provider(db) == "yily" else
+                            "vault unreachable: fix the URL in the Vault "
                             "step", "text-rose-400")
 
                 def refresh_recipe_cell(task, row) -> None:
@@ -463,7 +544,7 @@ def register_onboarding(db: Database, orchestrator: Orchestrator,
                     import_btn = ui.button("Import from INI",
                                            icon="upload_file") \
                         .mark("onb-import-ini")
-                    check_all_btn = ui.button("Check vault items",
+                    check_all_btn = ui.button("Check credential items",
                                               icon="fact_check") \
                         .mark("onb-check-all")
 
@@ -490,44 +571,62 @@ def register_onboarding(db: Database, orchestrator: Orchestrator,
                     if not tasks:
                         ui.notify("No tasks to check", type="warning")
                         return
-                    api_url, api_host = config.vault_settings(db)
-                    if not api_url:
+                    provider = secret_store.provider(db)
+                    provider_name = ("Vault" if provider == "vaultwarden"
+                                     else "Yily")
+                    if not secret_store.configured(db):
                         ui.notify(
-                            "No vault API URL configured: complete the "
-                            "Vault step first", type="warning")
+                            "No vault API URL configured" if provider ==
+                            "vaultwarden" else
+                            "Yily connection settings are incomplete",
+                            type="warning")
                         return
-                    saved_env = {name: os.environ.get(name)
-                                 for name in ("BW_API_URL", "BW_API_HOST")}
-                    os.environ["BW_API_URL"] = api_url
-                    os.environ["BW_API_HOST"] = api_host
-                    try:
+                    if provider == "vaultwarden":
+                        api_url, api_host = config.vault_settings(db)
+                        saved_env = {name: os.environ.get(name)
+                                     for name in ("BW_API_URL", "BW_API_HOST")}
+                        os.environ["BW_API_URL"] = api_url
+                        os.environ["BW_API_HOST"] = api_host
                         try:
-                            ok, state = bitwarden_api_check_status(api_url)
-                        except (VaultTransportError, VaultAPIError):
-                            ok, state = False, None
-                    finally:
-                        for name, value in saved_env.items():
-                            if value is None:
-                                os.environ.pop(name, None)
-                            else:
-                                os.environ[name] = value
-                    if not ok or state == "locked":
+                            try:
+                                ok, state = bitwarden_api_check_status(api_url)
+                            except (VaultTransportError, VaultAPIError):
+                                ok, state = False, None
+                        finally:
+                            for name, value in saved_env.items():
+                                if value is None:
+                                    os.environ.pop(name, None)
+                                else:
+                                    os.environ[name] = value
+                    else:
+                        api_url = None
+                        ok, state = secret_store.status(db)
+                    if not ok or (provider == "vaultwarden"
+                                  and state == "locked"):
                         for task in tasks:
                             readiness[task["id"]] = {
-                                "state": "locked" if state == "locked"
+                                "state": "locked" if provider == "vaultwarden"
+                                and state == "locked"
                                 else "unreachable",
                                 "match_count": None}
                         render_tasks()
                         ui.notify(
                             "Vault locked: unlock it in Vaultwarden and "
-                            "check again" if state == "locked" else
-                            "Vault unreachable: the status check failed",
+                            "check again" if provider == "vaultwarden"
+                            and state == "locked" else
+                            f"{provider_name} unreachable: the status "
+                            "check failed",
                             type="warning")
                         return
                     for task in tasks:
-                        readiness[task["id"]] = vault_item_check(
-                            api_url, task["service"], task["user"],
-                            status=(ok, state))
+                        if provider == "vaultwarden":
+                            readiness[task["id"]] = vault_item_check(
+                                api_url, task["service"], task["user"],
+                                status=(ok, state))
+                        else:
+                            readiness[task["id"]] = secret_store.task_check(
+                                db, task["service"], task["user"],
+                                status=(ok, state))
                     render_tasks()
                     checks = [readiness[task["id"]] for task in tasks]
                     counts = {}
@@ -538,7 +637,7 @@ def register_onboarding(db: Database, orchestrator: Orchestrator,
                         f"{n} {state}"
                         for state, n in sorted(counts.items()))
                     ui.notify(
-                        f"Vault check: {summary}",
+                        f"{provider_name} check: {summary}",
                         type="positive"
                         if counts == {"ok": len(tasks)} else "warning")
 
@@ -806,13 +905,22 @@ def register_onboarding(db: Database, orchestrator: Orchestrator,
                 missing = sum(
                     1 for t in tasks
                     if not config.recipe_path_for(t["service"]).exists())
-                vault_state, _host = config.vault_settings(db)
-                vault_note = vault_state or (
-                    "not configured (runs will fail at the vault preflight)")
+                provider = secret_store.provider(db)
+                if provider == "yily":
+                    provider_url, provider_env = config.yily_settings(db)
+                    provider_note = (f"{provider_url} / {provider_env}"
+                                     if provider_url and provider_env else
+                                     "not configured (runs will fail at "
+                                     "the Yily preflight)")
+                else:
+                    provider_url, _host = config.vault_settings(db)
+                    provider_note = provider_url or (
+                        "not configured (runs will fail at the vault "
+                        "preflight)")
                 ui.label(
                     f"{len(tasks)} task(s), {enabled} enabled, "
                     f"{missing} with a missing recipe file. "
-                    f"Vault API URL: {vault_note}."
+                    f"{provider.title()} settings: {provider_note}."
                 ).classes("text-sm").mark("onb-summary")
                 ui.label(
                     "After finishing you can change everything in "

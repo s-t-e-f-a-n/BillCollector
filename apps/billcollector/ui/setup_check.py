@@ -5,9 +5,9 @@ The "what is wrong" answer for an upgraded install: the wizard
 auto-completes on those, so the readiness check lives in the shared
 header's **System** pill (``layout.build_layout``) and runs
 system-wide (all tasks). The checks mirror the run preflight, bounded
-and soft - one vault status check for all tasks (whose result is
-passed into the O1 ``vault_item_check`` helper: one item search per
-task, match state only, never credential values), the per-task recipe
+and soft - one selected-provider status check for all tasks (whose result
+feeds one per-task readiness check, names/state only, never credential
+values), the per-task recipe
 presence (the effective path, auto-only: a manual task needs no
 recipe), the login-block state, and the catalog reachability (the same
 bounded index fetch the wizard uses). The state words returned by
@@ -61,6 +61,7 @@ from pathlib import Path
 from nicegui import ui
 
 from .. import catalog, config
+from .. import secrets as secret_store
 from ..config import resolve_recipe_path
 from ..db import Database
 from ..vault import (
@@ -115,9 +116,9 @@ def run_setup_check(db: Database, service: str = "All",
     exported into the process environment for the check only and
     restored afterwards (the onboarding "Check vault items" pattern).
     Every failure degrades into a state word - the check never raises.
-    Returns ``{"vault", "catalog", "tasks"}``: the vault state, the
-    catalog state, and one row per task in the filtered set (the same
-    filters build_rows uses).
+    Returns ``{"vault", "provider", "catalog", "tasks"}``: the
+    selected provider's state, the provider key, the catalog state, and
+    one row per task in the filtered set (the same filters build_rows uses).
 
     ``deadline`` (monotonic seconds, optional) bounds the network parts:
     each network call is gated on the deadline, and a call whose budget
@@ -131,10 +132,23 @@ def run_setup_check(db: Database, service: str = "All",
              if (service == "All" or t["service"] == service)
              and (status == "All" or t["status"] == status)]
 
+    selected_provider = secret_store.provider(db)
     api_url, api_host = config.vault_settings(db)
     vault_state = "not configured"
     checked_status = None
-    if api_url and _deadline_passed(deadline):
+    if selected_provider == "yily":
+        if not secret_store.configured(db):
+            vault_state = "not configured"
+        elif _deadline_passed(deadline):
+            vault_state = "unreachable"
+        else:
+            try:
+                checked_status = secret_store.status(db, deadline=deadline)
+                vault_state = ("unlocked" if checked_status == (True, "unlocked")
+                               else "unreachable")
+            except (VaultTransportError, VaultAPIError):
+                vault_state = "unreachable"
+    elif api_url and _deadline_passed(deadline):
         vault_state = "unreachable"
     elif api_url:
         saved_env = {name: os.environ.get(name)
@@ -194,18 +208,28 @@ def run_setup_check(db: Database, service: str = "All",
     for t in tasks:
         if (checked_status is not None
                 and not _deadline_passed(deadline)):
-            if deadline is None:
-                check = vault_item_check(api_url, t["service"], t["user"],
-                                         status=checked_status)
-            else:
-                check = vault_item_check(api_url, t["service"], t["user"],
-                                         status=checked_status,
-                                         deadline=deadline)
+            try:
+                if selected_provider == "yily":
+                    check = secret_store.task_check(
+                        db, t["service"], t["user"], status=checked_status,
+                        deadline=deadline)
+                elif deadline is None:
+                    check = vault_item_check(
+                        api_url, t["service"], t["user"],
+                        status=checked_status)
+                else:
+                    check = vault_item_check(
+                        api_url, t["service"], t["user"],
+                        status=checked_status, deadline=deadline)
+            except (VaultTransportError, VaultAPIError):
+                check = {"state": "unreachable", "match_count": None}
             item_state = check["state"]
             match_count = check["match_count"]
+            missing_names = check.get("missing_names", [])
         else:
             item_state = vault_state
             match_count = None
+            missing_names = []
         recipe_state, login_state = _local_row_fields(t)
         rows.append({
             "id": t["id"],
@@ -214,10 +238,13 @@ def run_setup_check(db: Database, service: str = "All",
             "task": f"{t['service']} / {t['user'] or '—'}",
             "vault": item_state,
             "match_count": match_count,
+            "missing_names": missing_names,
+            "provider": selected_provider,
             "recipe": recipe_state,
             "login": login_state,
         })
-    return {"vault": vault_state, "catalog": catalog_state, "tasks": rows}
+    return {"vault": vault_state, "provider": selected_provider,
+            "catalog": catalog_state, "tasks": rows}
 
 
 def _local_row_fields(t: dict) -> tuple[str, str]:
@@ -265,9 +292,11 @@ def local_refresh(db: Database) -> dict | None:
         if cached_row is None:
             item_state = cached["vault"]
             match_count = None
+            missing_names = []
         else:
             item_state = cached_row["vault"]
             match_count = cached_row["match_count"]
+            missing_names = cached_row.get("missing_names", [])
         recipe_state, login_state = _local_row_fields(t)
         rows.append({
             "id": t["id"],
@@ -276,10 +305,14 @@ def local_refresh(db: Database) -> dict | None:
             "task": f"{t['service']} / {t['user'] or '—'}",
             "vault": item_state,
             "match_count": match_count,
+            "missing_names": missing_names,
+            "provider": cached.get("provider", "vaultwarden"),
             "recipe": recipe_state,
             "login": login_state,
         })
-    return {"vault": cached["vault"], "catalog": cached["catalog"],
+    return {"vault": cached["vault"],
+            "provider": cached.get("provider", "vaultwarden"),
+            "catalog": cached["catalog"],
             "tasks": rows}
 
 
@@ -437,15 +470,21 @@ def reset_state() -> None:
         sync_in_flight = False
 
 
-def setup_vault_line(vault_state: str) -> tuple[str, str]:
+def setup_vault_line(vault_state: str,
+                     provider: str = "vaultwarden") -> tuple[str, str]:
     """The panel's vault line: (text, css color class)."""
+    label = "Yily" if provider == "yily" else "Vault"
     if vault_state == "unlocked":
+        if provider == "yily":
+            return "Yily: connected and ready", "text-emerald-400"
         return "Vault: reachable and unlocked", "text-emerald-400"
     if vault_state == "locked":
         return "Vault: locked — unlock it in Vaultwarden", "text-amber-300"
     if vault_state == "unreachable":
-        return ("Vault: unreachable — the status check failed",
+        return (f"{label}: unreachable — the status check failed",
                 "text-rose-400")
+    if provider == "yily":
+        return "Yily: not configured — set it in Settings", "text-rose-400"
     return "Vault: no API URL configured — set it in Settings", \
         "text-rose-400"
 
@@ -467,8 +506,13 @@ def setup_vault_cell(row: dict) -> tuple[str, str]:
     The same actionable words the wizard's Tasks step uses (O1) - the
     match state only, never credential values."""
     state = row["vault"]
+    provider = row.get("provider", "vaultwarden")
+    label = "Yily variables" if provider == "yily" else "vault item"
     if state == "ok":
-        return "vault item OK", "text-emerald-400"
+        return f"{label} OK", "text-emerald-400"
+    if state == "missing" and provider == "yily":
+        names = ", ".join(row.get("missing_names", []))
+        return f"missing: create {names}", "text-amber-300"
     if state in ("missing", "multiple"):
         item_name = f"{row['service']} {row['user'] or ''}".strip()
         if state == "missing":
@@ -477,11 +521,19 @@ def setup_vault_cell(row: dict) -> tuple[str, str]:
         return (f"{row['match_count']} vault items match '{item_name}': "
                 "rename so exactly one exists", "text-amber-300")
     if state == "locked":
-        return "vault locked: unlock it in Vaultwarden", "text-amber-300"
+        return ("vault locked: unlock it in Vaultwarden",
+                "text-amber-300")
     if state == "unreachable":
-        return ("vault unreachable: check the URL in Settings",
+        if provider != "yily":
+            return ("vault unreachable: check the URL in Settings",
+                    "text-rose-400")
+        return (f"{('Yily' if provider == 'yily' else 'Vault')} unreachable: "
+                "check the connection in Settings",
                 "text-rose-400")
-    return "vault not configured (Settings)", "text-rose-400"
+    if provider != "yily":
+        return "vault not configured (Settings)", "text-rose-400"
+    return (f"{('Yily' if provider == 'yily' else 'Vault')} not configured "
+            "(Settings)", "text-rose-400")
 
 
 def setup_recipe_cell(row: dict) -> tuple[str, str]:
@@ -551,7 +603,8 @@ def render_setup_content(result: dict) -> None:
     if checked_at_wall is not None:
         ui.label(f"Checked {checked_at_wall:%H:%M:%S}") \
             .classes("text-slate-400").mark("setup-checked-at")
-    vault_text, vault_css = setup_vault_line(result["vault"])
+    vault_text, vault_css = setup_vault_line(
+        result["vault"], result.get("provider", "vaultwarden"))
     ui.label(vault_text).classes(f"m-2 {vault_css}") \
         .mark("setup-vault")
     catalog_text, catalog_css = setup_catalog_line(result["catalog"])

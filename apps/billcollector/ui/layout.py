@@ -61,6 +61,7 @@ from nicegui import app as nicegui_app
 from nicegui import ui
 
 from .. import __is_release__, __version__, __version_note__
+from .. import secrets as secret_store
 from ..db import Database
 from . import setup_check
 from .setup_check import (
@@ -302,6 +303,8 @@ def build_layout(active: str = "", daemon_running: bool = True,
                     request_sync requests the setup re-check, whose
                     completion re-renders the panel through the usual
                     updater - no extra wiring."""
+                    if secret_store.provider(db) != "vaultwarden":
+                        return
                     sync_btn.disable()
                     sync_status.set_text("Syncing vault…") \
                         .classes("text-xs text-amber-300")
@@ -358,6 +361,9 @@ def build_layout(active: str = "", daemon_running: bool = True,
                                         "Sync vault", icon="sync") \
                                         .props("flat dense no-caps") \
                                         .mark("setup-sync-btn")
+                                    sync_btn.set_visibility(
+                                        secret_store.provider(db)
+                                        == "vaultwarden")
                                     with sync_btn:
                                         ui.tooltip(
                                             "Force a resync of the "

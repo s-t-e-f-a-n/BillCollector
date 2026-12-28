@@ -1,0 +1,27 @@
+services:
+  - serviceName: synthetic
+    steps:
+      - step: 1
+        methods:
+          - method: goto
+            arguments:
+              - url: https://fixture.invalid/
+      - step: 2
+        methods:
+          - method: download_filtered_rows
+            arguments:
+              - rows: {selector: ".invoice"}
+                contract: {cell_selector: ".contract"}
+                billing_date: {cell_selector: ".date", format: DD/MM/YYYY}
+                key_attribute: data-bc-invoice-key
+                filters:
+                  - {selector: "#contract", control: select, from: contract}
+                  - {selector: "#year", control: select, from: year}
+                  - {selector: "#month", control: select, from: month_2d}
+                  - {selector: "#format", control: input, value: "PDF"}
+                submit: {selector: "#download"}
+                incremental: true
+                unpack: pdf
+                max_items: 10
+                timeout_ms: 15000
+                event_window_ms: 150

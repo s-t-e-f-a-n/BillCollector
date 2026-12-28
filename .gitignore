@@ -8,6 +8,7 @@ __pycache__
 *.log
 *.html
 !tests/mock_portal/templates/*.html
+!tests/fixtures/*.html
 Downloads
 browser/
 db/

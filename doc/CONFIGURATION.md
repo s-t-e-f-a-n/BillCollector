@@ -24,6 +24,14 @@ The daemon uses one global credential provider, selected in Settings and during 
 
 Vaultwarden's API can also be configured from the UI (fields `vault_api_url` / `vault_api_host`): a non-empty Settings value wins over the environment, so a wrong URL can be fixed from the browser even though `apps/.env` is mounted read-only. An empty value falls back to the environment (legacy env-only deployments are unchanged).
 
+### Optional Yily provider
+
+Yily is an opt-in, read-only provider for daemon runs. Vaultwarden remains the default and its settings are retained when switching providers. Configure the server URL and environment ID in Settings or onboarding; values saved in Settings override `YILY_API_URL` and `YILY_ENVIRONMENT_ID` from the host-side `apps/.env` or process environment. Keep the read-scoped `YILY_READ_TOKEN` only in that host-side file or process environment. The browser and Settings database never receive the PAT. Use a dedicated Yily environment for BillCollector and a read-only PAT scoped to it; the token can read every variable its Yily scope grants access to, so its blast radius is the whole selected environment. Rotate it in Yily and replace the host-side value, then restart the daemon.
+
+For each exact stored task `(service, user)` pair, create `USERNAME` and `PASSWORD` variables with these names shown in the UI. Optional fields are `URI`, `TOTP_SECRET`, `TOTP_ALGORITHM`, `TOTP_DIGITS`, and `TOTP_PERIOD`. Names use `BC1_<uppercase SHA-256 hex>_<FIELD>`, hashing the exact UTF-8 service and username strings separated by one NUL byte; an empty username is valid. Do not trim or change case in task identities. Username and password values must be non-empty. TOTP defaults to SHA-1, six digits, and 30 seconds; supported overrides are SHA-1/SHA-256/SHA-512, six/eight digits, and 30/60 seconds. BillCollector reads the TOTP seed only when it needs a fresh code and does not store or return the seed.
+
+Use an HTTPS Yily URL with normal TLS verification. Plain HTTP is accepted only for literal loopback IP addresses. URLs with embedded credentials and redirects are refused. Configure the selected provider only after all enabled tasks are ready; switching back to Vaultwarden keeps its saved configuration. Yily does not need the **Sync vault** action because it does not use the Bitwarden cache.
+
 ### Container Semantics
 
 From the compose file (`docker-compose.yml`):

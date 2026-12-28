@@ -52,7 +52,7 @@ from datetime import datetime
 from fastapi import Request
 from nicegui import ui
 
-from .. import catalog, config, secrets as secret_store
+from .. import catalog, secrets as secret_store
 from ..db import Database
 from .auth import MIN_PASSWORD_LENGTH, hash_password, require_auth, set_password_hash
 from .layout import build_layout
@@ -181,9 +181,10 @@ def register_settings(db: Database) -> None:
         # The per-field inputs, collected for the per-tab Saves (the
         # catalog switch is read directly).
         controls: dict = {}
+        provider_controls: dict[str, dict] = {}
 
         def field_row(label: str, key: str, kind: str, hint: str,
-                      restart: bool = False):
+                      restart: bool = False, value=None):
             """One field row: the label (``w-48``) + the input (``w-72``)
             + the hint line below the input (``text-xs``, muted).
             ``restart`` adds the amber ``Restart required`` badge next
@@ -200,12 +201,14 @@ def register_settings(db: Database) -> None:
                                 .classes("w-72").mark(f"set-{key}")
                         elif kind == "password":
                             control = ui.input(
-                                value=db.get_setting(key) or "") \
+                                value=(db.get_setting(key) or "")
+                                if value is None else value) \
                                 .props("type=password").classes("w-72") \
                                 .mark(f"set-{key}")
                         else:
                             control = ui.input(
-                                value=db.get_setting(key) or "") \
+                                value=(db.get_setting(key) or "")
+                                if value is None else value) \
                                 .classes("w-72").mark(f"set-{key}")
                         if restart:
                             ui.label("Restart required").classes(
@@ -248,8 +251,12 @@ def register_settings(db: Database) -> None:
                     for key in active_keys:
                         kind = (provider_field_kinds.get(key)
                                 or _field_spec(key)[2])
+                        if tab_key == "vault" and key in provider_field_kinds:
+                            control = provider_controls[active.key][key]
+                        else:
+                            control = controls[key]
                         stored = _validate(key, kind,
-                                           controls[key].value)
+                                           control.value)
                         if stored is None:
                             invalid.append(key)
                         else:
@@ -266,9 +273,7 @@ def register_settings(db: Database) -> None:
                             for field in active.settings_fields})
                         db.set_setting("credential_provider", provider_key)
                     for key, stored in values.items():
-                        if tab_key != "vault" or key not in {
-                                "credential_provider", "vault_api_url",
-                                "vault_api_host"}:
+                        if tab_key != "vault" or key in {"download_dir"}:
                             db.set_setting(key, stored)
                     if tab_key == "catalog":
                         db.set_setting("recipe_catalog_enabled",
@@ -321,7 +326,6 @@ def register_settings(db: Database) -> None:
             # ---- Credentials & Delivery ----------------------------------
             with ui.tab_panel("vault").classes("p-0"):
                 with ui.column().classes("w-full gap-6"):
-                    selected_provider = secret_store.provider(db)
                     with ui.card().classes("w-full"):
                         ui.label("Credential provider").classes("text-subtitle1")
                         with ui.column().classes("w-full gap-4"):
@@ -330,82 +334,115 @@ def register_settings(db: Database) -> None:
                             controls["credential_provider"] = field_row(
                                 label, k, kind, hint)
                             ui.label(
-                                "The selected provider is shared by all tasks."
+                                "One provider is shared by all tasks. Before switching, "
+                                "check that every enabled task is ready in the selected "
+                                "provider. Vaultwarden settings stay saved so you can "
+                                "switch back."
                             ).classes("text-xs text-slate-400")
-                            hints = selected_provider.settings_hints()
-                            for setting in selected_provider.settings_fields:
-                                controls[setting.key] = field_row(
-                                    setting.label, setting.key, setting.kind,
-                                    hints.get(setting.key, setting.hint))
-                            # The "Sync vault" action: forces a resync
-                            # of the local bw serve cache (the shared
-                            # setup_check.request_sync worker -
-                            # skip-if-busy across both surfaces), then a
-                            # setup re-check refreshes the module cache;
-                            # the header pill picks up the fresh result
-                            # on its next trigger.
-                            with ui.row().classes(
-                                "w-full items-center gap-3"):
-                                sync_btn = None
-                                sync_status = None
-                                if selected_provider.sync_label:
-                                    sync_btn = ui.button(
-                                        selected_provider.sync_label,
-                                        icon="sync") \
-                                        .props("flat dense no-caps") \
-                                        .mark("set-vault-sync")
-                                    with sync_btn:
-                                        ui.tooltip(
-                                            "Run the provider's sync action; "
-                                            "a setup check follows")
-                                    sync_status = ui.label("").classes(
-                                        "text-xs") \
-                                        .mark("set-vault-sync-status")
+                            for provider_key, provider_label in \
+                                    secret_store.provider_choices().items():
+                                active = secret_store.provider(db, provider_key)
+                                effective = active.effective_settings()
+                                provider_controls[provider_key] = {}
+                                with ui.column().classes("w-full gap-3") as section:
+                                    hints = active.settings_hints()
+                                    for setting in active.settings_fields:
+                                        provider_controls[provider_key][setting.key] = field_row(
+                                            setting.label, setting.key, setting.kind,
+                                            hints.get(setting.key, setting.hint),
+                                            value=effective.get(setting.key, ""))
+                                    if active.sync_label:
+                                        with ui.row().classes(
+                                                "w-full items-center gap-3"):
+                                            sync_btn = ui.button(
+                                                active.sync_label,
+                                                icon="sync") \
+                                                .props("flat dense no-caps") \
+                                                .mark("set-vault-sync")
+                                            sync_status = ui.label("").classes(
+                                                "text-xs").mark(
+                                                    "set-vault-sync-status")
+                                            with sync_btn:
+                                                ui.tooltip(
+                                                    "Run the provider's sync action; "
+                                                    "a setup check follows")
 
-                            def on_vault_sync(_e=None) -> None:
-                                if sync_btn is None or sync_status is None:
-                                    return
-                                sync_label = selected_provider.sync_label or "provider"
-                                sync_subject = ("Vault" if sync_label == "Sync vault"
-                                                else sync_label)
-                                sync_btn.disable()
-                                sync_status.set_text(
-                                    f"Syncing {sync_subject.lower()}…") \
-                                    .classes("text-xs text-amber-300")
+                                        def on_vault_sync(_e=None,
+                                                          sync_btn=sync_btn,
+                                                          sync_status=sync_status,
+                                                          active=active) -> None:
+                                            if secret_store.provider_key(db) != active.key:
+                                                ui.notify(
+                                                    "Save the selected provider before syncing",
+                                                    type="warning")
+                                                return
+                                            sync_subject = ("Vault" if
+                                                active.sync_label == "Sync vault"
+                                                else active.sync_label or "provider")
+                                            sync_btn.disable()
+                                            sync_status.set_text(
+                                                f"Syncing {sync_subject.lower()}…") \
+                                                .classes("text-xs text-amber-300")
 
-                                def apply_sync(outcome) -> None:
-                                    try:
-                                        with client:
-                                            sync_btn.enable()
-                                            if outcome.get("state") \
-                                                    == "ok":
-                                                stamp = datetime.now() \
-                                                    .strftime("%H:%M:%S")
-                                                sync_status.set_text(
-                                                    f"{sync_subject} synced "
-                                                    f"{stamp}") \
-                                                    .classes(
-                                                        "text-xs "
-                                                        "text-emerald-400")
-                                            else:
-                                                sync_status.set_text(
-                                                    f"{sync_subject} sync failed: "
-                                                    f"{outcome.get('error')}") \
-                                                    .classes(
-                                                        "text-xs "
-                                                        "text-rose-400")
-                                    except Exception:
-                                        pass
+                                            def apply_sync(outcome) -> None:
+                                                try:
+                                                    with client:
+                                                        sync_btn.enable()
+                                                        if outcome.get("state") == "ok":
+                                                            stamp = datetime.now().strftime("%H:%M:%S")
+                                                            sync_status.set_text(
+                                                                f"{sync_subject} synced {stamp}") \
+                                                                .classes("text-xs text-emerald-400")
+                                                        else:
+                                                            sync_status.set_text(
+                                                                f"{sync_subject} sync failed: "
+                                                                f"{outcome.get('error')}") \
+                                                                .classes("text-xs text-rose-400")
+                                                except Exception:
+                                                    pass
 
-                                def schedule_sync(outcome) -> None:
-                                    loop.call_soon_threadsafe(
-                                        apply_sync, outcome)
+                                            def schedule_sync(outcome) -> None:
+                                                loop.call_soon_threadsafe(apply_sync, outcome)
 
-                                request_sync(db, on_sync=schedule_sync,
-                                             on_recheck=None)
+                                            request_sync(db, on_sync=schedule_sync,
+                                                         on_recheck=None)
 
-                            if sync_btn is not None:
-                                sync_btn.on("click", on_vault_sync)
+                                        sync_btn.on("click", on_vault_sync)
+                                section.bind_visibility_from(
+                                    controls["credential_provider"], "value",
+                                    value=provider_key)
+
+                    with ui.card().classes("w-full"):
+                        ui.label("Task credential names").classes("text-subtitle1")
+                        ui.label(
+                            "Copy the names for the selected provider. Yily names "
+                            "are derived from each task's exact service and user."
+                        ).classes("text-xs text-slate-400")
+                        with ui.column().classes("w-full gap-2") as yily_names_panel:
+                            yily_provider = secret_store.provider(db, "yily")
+                            for task in db.list_tasks():
+                                try:
+                                    names = yily_provider.task_variable_names(
+                                        task["service"], task["user"])
+                                except secret_store.CredentialProviderError:
+                                    ui.label(
+                                        f"#{task['id']} task identity cannot be "
+                                        "represented by Yily names").classes(
+                                            "text-rose-400 text-sm")
+                                    continue
+                                with ui.expansion(
+                                        f"#{task['id']} · {task['service']} / "
+                                        f"{task['user'] or '—'}"):
+                                    for field_name, variable_name in names.items():
+                                        ui.input(
+                                            label=field_name.upper(),
+                                            value=variable_name) \
+                                            .props("readonly dense") \
+                                            .classes("w-full") \
+                                            .mark(f"set-yily-name-{task['id']}-{field_name}")
+                        yily_names_panel.bind_visibility_from(
+                            controls["credential_provider"], "value",
+                            value="yily")
 
                     with ui.card().classes("w-full"):
                         ui.label("Delivery").classes("text-subtitle1")

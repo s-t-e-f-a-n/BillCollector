@@ -1,4 +1,4 @@
-"""Provider-neutral credential contract with Vaultwarden as the first adapter."""
+"""Provider-neutral credential contract and adapter compatibility tests."""
 
 import json
 
@@ -20,7 +20,8 @@ def test_vaultwarden_is_the_default_global_provider():
     db = Settings()
     assert secrets.provider_key(db) == "vaultwarden"
     assert secrets.provider(db).key == "vaultwarden"
-    assert secrets.provider_choices() == {"vaultwarden": "Vaultwarden"}
+    assert secrets.provider_choices() == {
+        "vaultwarden": "Vaultwarden", "yily": "Yily"}
 
 
 def test_unknown_provider_selection_fails_closed():

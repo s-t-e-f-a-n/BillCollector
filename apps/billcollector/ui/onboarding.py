@@ -103,7 +103,6 @@ def register_onboarding(db: Database, orchestrator: Orchestrator,
         ).classes("text-slate-400")
 
         selected_provider = secret_store.provider(db)
-        effective_provider_settings = selected_provider.effective_settings()
 
         # The recipe catalog index (O2): fetched once per page load in a
         # worker thread (the bounded 10 s fetch must not block the event
@@ -130,28 +129,38 @@ def register_onboarding(db: Database, orchestrator: Orchestrator,
                     value=selected_provider.key,
                     label="Credential provider") \
                     .classes("w-96").mark("onb-credential-provider")
-                ui.label(f"{selected_provider.label} credential store") \
+                ui.label("Credential provider settings") \
                     .classes("text-subtitle1")
                 ui.label(
                     "One credential provider is used by all tasks. "
-                    "Task service and user identities stay unchanged."
+                    "Task service and user identities stay unchanged. "
+                    "Before switching, check that every enabled task is ready "
+                    "in the selected provider; Vaultwarden settings stay saved "
+                    "so you can switch back."
                 ).classes("text-slate-400")
-                provider_inputs = {}
-                provider_hints = selected_provider.settings_hints()
-                for setting in selected_provider.settings_fields:
-                    legacy_mark = {
-                        "vault_api_url": "onb-vault-url",
-                        "vault_api_host": "onb-vault-host",
-                    }.get(setting.key)
-                    setting_input = ui.input(
-                        label=setting.label,
-                        value=effective_provider_settings.get(setting.key, "")) \
-                        .classes("w-96").mark(
-                            legacy_mark or f"onb-provider-{setting.key}")
-                    provider_inputs[setting.key] = setting_input
-                    hint = provider_hints.get(setting.key, setting.hint)
-                    if hint:
-                        ui.label(hint).classes("text-xs text-slate-400")
+                provider_inputs: dict[str, dict] = {}
+                for provider_key in secret_store.provider_choices():
+                    active = secret_store.provider(db, provider_key)
+                    effective = active.effective_settings()
+                    provider_inputs[provider_key] = {}
+                    with ui.column().classes("w-full gap-2") as section:
+                        provider_hints = active.settings_hints()
+                        for setting in active.settings_fields:
+                            legacy_mark = {
+                                "vault_api_url": "onb-vault-url",
+                                "vault_api_host": "onb-vault-host",
+                            }.get(setting.key)
+                            setting_input = ui.input(
+                                label=setting.label,
+                                value=effective.get(setting.key, "")) \
+                                .classes("w-96").mark(
+                                    legacy_mark or f"onb-provider-{setting.key}")
+                            provider_inputs[provider_key][setting.key] = setting_input
+                            hint = provider_hints.get(setting.key, setting.hint)
+                            if hint:
+                                ui.label(hint).classes("text-xs text-slate-400")
+                    section.bind_visibility_from(
+                        provider_select, "value", value=provider_key)
                 provider_warning = ui.label(
                     "Credential provider settings are incomplete. Runs may "
                     "fail until the provider is configured; you can continue "
@@ -159,7 +168,8 @@ def register_onboarding(db: Database, orchestrator: Orchestrator,
                 ).classes("text-amber-200 text-sm").mark("onb-vault-warning")
 
                 def refresh_warning() -> None:
-                    provider_warning.visible = not selected_provider.configured()
+                    active = secret_store.provider(db, str(provider_select.value))
+                    provider_warning.visible = not active.configured()
 
                 refresh_warning()
 
@@ -174,7 +184,8 @@ def register_onboarding(db: Database, orchestrator: Orchestrator,
                     provider = secret_store.provider(
                         db, str(provider_select.value))
                     values = {key: str(control.value or "").strip()
-                              for key, control in provider_inputs.items()}
+                              for key, control in
+                              provider_inputs[provider.key].items()}
                     if any(not values.get(key)
                            for key in provider.required_settings):
                         ui.notify(provider.check_prompt, type="negative")
@@ -190,32 +201,32 @@ def register_onboarding(db: Database, orchestrator: Orchestrator,
                     if not ok:
                         message = ("Vault check failed: the status endpoint "
                                    "did not answer"
-                                   if selected_provider.key == "vaultwarden"
-                                   else f"{selected_provider.label} check failed")
+                                   if provider.key == "vaultwarden"
+                                   else f"{provider.label} check failed")
                         ui.notify(message, type="negative")
                         return
-                    if status == "unlocked":
+                    if status != "locked":
                         message = ("Vault reachable and unlocked"
-                                   if selected_provider.key == "vaultwarden"
-                                   else f"{selected_provider.label} reachable and ready")
+                                   if provider.key == "vaultwarden"
+                                   else f"{provider.label} reachable and ready")
                         ui.notify(message, type="positive")
                     else:
                         message = (
                             "Vault reachable but locked: unlock the vault in "
-                            "Vaultwarden" if selected_provider.key == "vaultwarden"
-                            else f"{selected_provider.label} is locked; unlock it and check again")
+                            "Vaultwarden" if provider.key == "vaultwarden"
+                            else f"{provider.label} is locked; check the provider")
                         ui.notify(message, type="warning")
 
                 def on_provider_save(_e=None) -> None:
                     provider_key = str(provider_select.value)
                     provider = secret_store.provider(db, provider_key)
                     values = {key: str(control.value or "").strip()
-                              for key, control in provider_inputs.items()}
+                              for key, control in provider_inputs[provider_key].items()}
                     provider.save_settings(values)
                     db.set_setting("credential_provider", provider_key)
                     refresh_warning()
                     ui.notify(("Vault settings saved"
-                               if selected_provider.key == "vaultwarden"
+                               if provider.key == "vaultwarden"
                                else "Credential provider settings saved"),
                               type="positive")
 
@@ -273,39 +284,48 @@ def register_onboarding(db: Database, orchestrator: Orchestrator,
                 def readiness_text(task, check):
                     """Actionable label text + color class for one state."""
                     state = check["state"]
+                    active_provider = secret_store.provider(
+                        db, str(provider_select.value))
                     if state == "ok":
-                        if selected_provider.key == "vaultwarden":
+                        if active_provider.key == "vaultwarden":
                             return "vault item OK", "text-emerald-400"
                         return "credentials ready", "text-emerald-400"
                     if state == "missing":
-                        if selected_provider.key == "vaultwarden":
+                        if active_provider.key == "vaultwarden":
                             item_name = (f"{task['service']} "
                                          f"{task['user'] or ''}").strip()
                             return (f"no vault item: create one named "
                                     f"exactly '{item_name}'",
                                     "text-amber-300")
-                        return (f"credentials missing in "
-                                f"{selected_provider.label}", "text-amber-300")
+                        missing = ", ".join(check.get("missing", []))
+                        return (f"credentials missing in {active_provider.label}"
+                                + (f": {missing}" if missing else ""),
+                                "text-amber-300")
+                    if state == "invalid":
+                        invalid = ", ".join(check.get("invalid", []))
+                        return ("invalid required values"
+                                + (f": {invalid}" if invalid else ""),
+                                "text-rose-400")
                     if state == "multiple":
-                        if selected_provider.key == "vaultwarden":
+                        if active_provider.key == "vaultwarden":
                             item_name = (f"{task['service']} "
                                          f"{task['user'] or ''}").strip()
                             return (f"{check['match_count']} vault items "
                                     f"match '{item_name}': rename so exactly "
                                     "one exists", "text-amber-300")
                         return (f"{check['match_count']} credential records "
-                                f"match in {selected_provider.label}",
+                                f"match in {active_provider.label}",
                                 "text-amber-300")
                     if state == "locked":
-                        if selected_provider.key == "vaultwarden":
+                        if active_provider.key == "vaultwarden":
                             return ("vault locked: unlock it in Vaultwarden",
                                     "text-amber-300")
-                        return (f"{selected_provider.label} is locked",
+                        return (f"{active_provider.label} is locked",
                                 "text-amber-300")
-                    if selected_provider.key == "vaultwarden":
+                    if active_provider.key == "vaultwarden":
                         return ("vault unreachable: fix the URL in the "
                                 "Vault step", "text-rose-400")
-                    return (f"{selected_provider.label} unreachable: "
+                    return (f"{active_provider.label} unreachable: "
                             "check provider settings in the Credentials step",
                             "text-rose-400")
 
@@ -400,6 +420,16 @@ def register_onboarding(db: Database, orchestrator: Orchestrator,
                         text, css = readiness_text(task, check)
                     row["readiness"].set_text(text)
                     row["readiness"].classes(replace=f"w-72 text-sm {css}")
+
+                def on_provider_changed(_e=None) -> None:
+                    readiness.clear()
+                    refresh_warning()
+                    for task in db.list_tasks():
+                        row = task_rows.get(task["id"])
+                        if row is not None:
+                            refresh_readiness(task, row)
+
+                provider_select.on_value_change(on_provider_changed)
 
                 def make_task_row(task) -> None:
                     """Build one task row inside tasks_box and register

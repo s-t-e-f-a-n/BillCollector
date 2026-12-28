@@ -178,7 +178,7 @@ def test_blocked_direct_runner_stops_before_recipe_vault_or_display(db, monkeypa
     monkeypatch.setattr(config, "DB_FILE", db.path)
     with mock.patch.object(runner, "_install_signal_handlers"), \
             mock.patch.object(runner, "load_recipe") as recipe, \
-            mock.patch.object(runner, "_vault_preflight") as vault, \
+            mock.patch.object(runner, "_credential_preflight") as vault, \
             mock.patch.object(runner.display, "allocate_display") as display:
         assert runner.run_task(task) == 1
     recipe.assert_not_called()
@@ -867,10 +867,20 @@ def input_login(browser_ctx):
         });
         </script>
     """)
+    ctx.db.set_setting("vault_api_url", "http://127.0.0.1:1")
+    ctx.bcs.credentials = runner.Credentials(
+        username="synthetic", password="synthetic-password",
+        totp="stale-code", provider_context="synthetic")
+    ctx.bcs.credential_provider = runner.secret_store.provider(ctx.db)
+    ctx.bcs.task_service = ctx.task["service"]
+    ctx.bcs.task_user = ctx.task["user"]
+    ctx.pause_count = 0
+    ctx.last_pause_context = None
+    ctx.last_pause_deadline = None
     ctx.bcs.api_url = "http://127.0.0.1:1"
     ctx.bcs.vault_item_name = "synthetic"
     ctx.bcs.otp_fallback = "stale-code"
-    with mock.patch.object(runner, "get_totp", return_value='{"data":{"data":"123456"}}') as otp:
+    with mock.patch.object(runner.secret_store.vault, "get_totp", return_value='{"data":{"data":"123456"}}') as otp:
         yield ctx, submissions, otp
 
 
@@ -1073,7 +1083,7 @@ def test_unsupported_test_id_option_rejected_before_runtime(db, monkeypatch):
     monkeypatch.setattr(config, "DB_FILE", db.path)
     with mock.patch.object(runner, "_install_signal_handlers"), \
             mock.patch.object(runner, "load_recipe", return_value=(True, None, None, recipe)), \
-            mock.patch.object(runner, "_vault_preflight") as vault, \
+            mock.patch.object(runner, "_credential_preflight") as vault, \
             mock.patch.object(runner.display, "allocate_display") as display:
         assert runner.run_task(task) == 1
     vault.assert_not_called()

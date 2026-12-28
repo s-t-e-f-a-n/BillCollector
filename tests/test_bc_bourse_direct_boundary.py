@@ -100,7 +100,7 @@ def test_load_save_and_run_start_do_not_execute_adapter(catalog, tmp_path, monke
     resource = Mock(side_effect=runner.display.DisplayError('synthetic stop'))
     monkeypatch.setattr(runner.display, 'allocate_display', resource)
     denied = Mock(side_effect=AssertionError('must not reach vault/browser'))
-    monkeypatch.setattr(runner, '_vault_preflight', denied)
+    monkeypatch.setattr(runner, '_credential_preflight', denied)
     monkeypatch.setattr(runner, 'sync_playwright', denied)
     assert runner.run_task(task) == 1
     resource.assert_called_once()
@@ -161,7 +161,7 @@ def test_bad_adapter_rejected_at_all_gates(catalog, tmp_path, monkeypatch, corru
     db.close()
     denied = Mock(side_effect=AssertionError('must not acquire resources'))
     monkeypatch.setattr(runner.display, 'allocate_display', denied)
-    monkeypatch.setattr(runner, '_vault_preflight', denied)
+    monkeypatch.setattr(runner, '_credential_preflight', denied)
     monkeypatch.setattr(runner, 'sync_playwright', denied)
     assert runner.run_task(task) == 1
     denied.assert_not_called()
@@ -457,7 +457,7 @@ def test_full_run_start_reaches_frozen_adapter(catalog, portal, tmp_path, monkey
         ctx.page = ctx.context.new_page()
         ctx.bcs.page = ctx.page
 
-    monkeypatch.setattr(runner, '_vault_preflight', synthetic_credentials)
+    monkeypatch.setattr(runner, '_credential_preflight', synthetic_credentials)
     monkeypatch.setattr(runner, '_launch_browser', isolated_browser)
     assert runner.run_task(task_id) == (1 if mode == 'empty' else 0)
     db = Database()

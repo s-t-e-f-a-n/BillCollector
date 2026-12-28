@@ -191,7 +191,7 @@ def test_bind_then_download_all_records_source_keys(portal, tmp_path, monkeypatc
     db.set_setting("pause_deadline_seconds", "2")
     task_id = db.create_task("bindportal", "user1", recipe_file=str(path))
     # No real API call; the recipe has no login step.
-    monkeypatch.setattr(runner, "get_totp", lambda url: json.dumps({"data": {"data": "123456"}}))
+    monkeypatch.setattr(runner.secret_store.vault, "get_totp", lambda url: json.dumps({"data": {"data": "123456"}}))
 
     def launch(ctx, playwright):
         profile = config.profile_dir_for(ctx.task["service"], ctx.task["user"])
@@ -333,7 +333,7 @@ def test_long_key_fails_the_run_with_the_structured_bound_error(portal, tmp_path
     db.set_setting("pause_deadline_seconds", "2")
     task_id = db.create_task("bindportal", "user1", recipe_file=str(path))
     # No real API call; the recipe has no login step.
-    monkeypatch.setattr(runner, "get_totp", lambda url: json.dumps({"data": {"data": "123456"}}))
+    monkeypatch.setattr(runner.secret_store.vault, "get_totp", lambda url: json.dumps({"data": {"data": "123456"}}))
 
     def launch(ctx, playwright):
         profile = config.profile_dir_for(ctx.task["service"], ctx.task["user"])

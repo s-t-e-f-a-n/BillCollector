@@ -153,7 +153,7 @@ def test_run_start_rejects_unknown_method_before_resources(tmp_path, monkeypatch
     db.close()
     resources = Mock(side_effect=AssertionError('must not acquire resources'))
     monkeypatch.setattr(runner.display, 'allocate_display', resources)
-    monkeypatch.setattr(runner, '_vault_preflight', resources)
+    monkeypatch.setattr(runner, '_credential_preflight', resources)
     monkeypatch.setattr(runner, 'sync_playwright', resources)
     assert runner.run_task(task) == 1
     resources.assert_not_called()

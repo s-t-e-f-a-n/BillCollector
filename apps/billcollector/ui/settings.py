@@ -12,12 +12,10 @@ item 1: four tabs, one Save per tab).
   ``ui_base_url``) and the **Runs** card (``pause_deadline_seconds``,
   ``manual_session_deadline_seconds`` (manual task mode),
   ``max_concurrency``)
-- **Vault & Delivery** - the **Vault** card (the vault API
-  ``vault_api_url`` / ``vault_api_host`` - M4 C1: empty falls back to
-  the ``BW_API_URL`` / ``BW_API_HOST`` environment values; an empty
-  field shows the currently effective environment value in its hint,
-  re-read on page load only - plus the **Sync vault** action) and the
-  **Delivery** card (``download_dir``)
+- **Credentials & Delivery** - one daemon-wide provider choice, the
+  selected adapter's settings and optional sync action, plus the
+  **Delivery** card (``download_dir``). Vaultwarden remains the default;
+  its empty URL/host fields fall back to ``BW_API_URL`` / ``BW_API_HOST``.
 - **Catalog & Git** - the **Recipe catalog** card: the
   ``recipe_catalog_enabled`` switch (on by default; read + saved
   directly, not a FIELDS entry), the ``recipe_catalog_url`` field
@@ -35,7 +33,7 @@ catalog switch needs no validation) and the save is all-or-nothing per
 tab - all valid writes every value of the tab (the tab's ``FIELDS``
 keys, plus ``recipe_catalog_enabled`` on the Catalog tab) and notifies
 "Settings saved"; any invalid writes nothing of the tab and notifies
-the failing keys' names (``invalid: <key>, <key>``). Saving the Vault
+the failing keys' names (``invalid: <key>, <key>``). Saving the Credentials
 or Catalog tab requests the setup check's background re-check (their
 fields change the check targets); the other tabs do not. No dirty
 tracking: every Save is always available and idempotent.
@@ -54,7 +52,7 @@ from datetime import datetime
 from fastapi import Request
 from nicegui import ui
 
-from .. import catalog, config
+from .. import catalog, config, secrets as secret_store
 from ..db import Database
 from .auth import MIN_PASSWORD_LENGTH, hash_password, require_auth, set_password_hash
 from .layout import build_layout
@@ -87,6 +85,8 @@ FIELDS = (
     ("vnc_password", "VNC password", "password",
      "Optional second layer (RFB auth) for non-standard deployments that "
      "publish the websockify ports; the supported path is the UI session."),
+    ("credential_provider", "Credential provider", "provider",
+     "One provider is selected for the whole daemon; task credentials stay tied to their stored service and user."),
     ("vault_api_url", "Vault API URL", "optional_text",
      "Empty: use the BW_API_URL environment value."),
     ("vault_api_host", "Vault API host", "optional_text",
@@ -102,7 +102,7 @@ FIELDS = (
 # the plan's tab names; each tab renders its cards and its own Save.
 TABS = (
     ("general", "General & Schedule", "tune"),
-    ("vault", "Vault & Delivery", "lock"),
+    ("vault", "Credentials & Delivery", "lock"),
     ("catalog", "Catalog & Git", "book"),
     ("system", "Display & System", "display_settings"),
 )
@@ -114,7 +114,8 @@ TAB_LABELS = {key: label for key, label, _icon in TABS}
 TAB_FIELDS = {
     "general": ("ntfy_topic", "ui_base_url", "pause_deadline_seconds",
                 "manual_session_deadline_seconds", "max_concurrency"),
-    "vault": ("vault_api_url", "vault_api_host", "download_dir"),
+    "vault": ("credential_provider", "vault_api_url", "vault_api_host",
+              "download_dir"),
     "catalog": ("recipe_catalog_url", "recipe_contribute_repo"),
     "system": ("display_start", "vnc_password"),
 }
@@ -143,6 +144,8 @@ def _validate(key: str, kind: str, value):
     (the caller surfaces the error and writes nothing). ``optional_text``
     accepts the empty value (clearing a field falls back to the
     environment); required ``text`` does not."""
+    if kind == "provider":
+        return str(value) if str(value) in secret_store.provider_choices() else None
     if kind == "int":
         try:
             number = int(str(value).strip())
@@ -190,7 +193,12 @@ def register_settings(db: Database) -> None:
                 ui.label(label).classes("w-48 shrink-0 pt-3")
                 with ui.column().classes("gap-1"):
                     with ui.row().classes("items-center gap-2"):
-                        if kind == "password":
+                        if kind == "provider":
+                            control = ui.select(
+                                options=secret_store.provider_choices(),
+                                value=(db.get_setting(key) or "vaultwarden")) \
+                                .classes("w-72").mark(f"set-{key}")
+                        elif kind == "password":
                             control = ui.input(
                                 value=db.get_setting(key) or "") \
                                 .props("type=password").classes("w-72") \
@@ -225,8 +233,21 @@ def register_settings(db: Database) -> None:
                 def on_tab_save(_e=None) -> None:
                     invalid = []
                     values = {}
-                    for key in keys:
-                        kind = _field_spec(key)[2]
+                    active_keys = keys
+                    provider_field_kinds = {}
+                    if tab_key == "vault":
+                        active = secret_store.provider(
+                            db, str(controls["credential_provider"].value))
+                        provider_field_kinds = {
+                            field.key: field.kind
+                            for field in active.settings_fields}
+                        active_keys = ("credential_provider",
+                                       *(field.key
+                                         for field in active.settings_fields),
+                                       "download_dir")
+                    for key in active_keys:
+                        kind = (provider_field_kinds.get(key)
+                                or _field_spec(key)[2])
                         stored = _validate(key, kind,
                                            controls[key].value)
                         if stored is None:
@@ -237,8 +258,18 @@ def register_settings(db: Database) -> None:
                         ui.notify(f"invalid: {', '.join(invalid)}",
                                   type="negative")
                         return
+                    provider_key = values.get("credential_provider")
+                    if tab_key == "vault" and provider_key:
+                        active = secret_store.provider(db, provider_key)
+                        active.save_settings({
+                            field.key: values[field.key]
+                            for field in active.settings_fields})
+                        db.set_setting("credential_provider", provider_key)
                     for key, stored in values.items():
-                        db.set_setting(key, stored)
+                        if tab_key != "vault" or key not in {
+                                "credential_provider", "vault_api_url",
+                                "vault_api_host"}:
+                            db.set_setting(key, stored)
                     if tab_key == "catalog":
                         db.set_setting("recipe_catalog_enabled",
                                        "true" if catalog_switch.value
@@ -287,36 +318,25 @@ def register_settings(db: Database) -> None:
                                     restart=key in RESTART_FIELDS)
                     tab_save_row("general")
 
-            # ---- Vault & Delivery ----------------------------------------
+            # ---- Credentials & Delivery ----------------------------------
             with ui.tab_panel("vault").classes("p-0"):
                 with ui.column().classes("w-full gap-6"):
-                    # An empty field falls back to the environment: the
-                    # hint then shows the currently effective environment
-                    # value (re-read on page load only).
-                    vault_env = dict(
-                        zip(("vault_api_url", "vault_api_host"),
-                            config.vault_settings(db)))
+                    selected_provider = secret_store.provider(db)
                     with ui.card().classes("w-full"):
-                        ui.label("Vault").classes("text-subtitle1")
+                        ui.label("Credential provider").classes("text-subtitle1")
                         with ui.column().classes("w-full gap-4"):
-                            for key, env_name in (("vault_api_url",
-                                                   "BW_API_URL"),
-                                                  ("vault_api_host",
-                                                   "BW_API_HOST")):
-                                k, label, kind, hint = _field_spec(key)
-                                stored = (db.get_setting(key) or "") \
-                                    .strip()
-                                env_value = vault_env[key]
-                                if not stored and env_value:
-                                    hint = (f"Empty: using the {env_name} "
-                                            f"environment value "
-                                            f"({env_value}).")
-                                elif (not stored and not env_value
-                                      and key == "vault_api_url"):
-                                    hint = ("Empty: no BW_API_URL "
-                                            "environment value set.")
-                                controls[key] = field_row(
-                                    label, k, kind, hint)
+                            k, label, kind, hint = _field_spec(
+                                "credential_provider")
+                            controls["credential_provider"] = field_row(
+                                label, k, kind, hint)
+                            ui.label(
+                                "The selected provider is shared by all tasks."
+                            ).classes("text-xs text-slate-400")
+                            hints = selected_provider.settings_hints()
+                            for setting in selected_provider.settings_fields:
+                                controls[setting.key] = field_row(
+                                    setting.label, setting.key, setting.kind,
+                                    hints.get(setting.key, setting.hint))
                             # The "Sync vault" action: forces a resync
                             # of the local bw serve cache (the shared
                             # setup_check.request_sync worker -
@@ -326,22 +346,31 @@ def register_settings(db: Database) -> None:
                             # on its next trigger.
                             with ui.row().classes(
                                 "w-full items-center gap-3"):
-                                sync_btn = ui.button(
-                                    "Sync vault", icon="sync") \
-                                    .props("flat dense no-caps") \
-                                    .mark("set-vault-sync")
-                                with sync_btn:
-                                    ui.tooltip(
-                                        "Force a resync of the local bw "
-                                        "serve cache; a new setup check "
-                                        "follows")
-                                sync_status = ui.label("").classes(
-                                    "text-xs") \
-                                    .mark("set-vault-sync-status")
+                                sync_btn = None
+                                sync_status = None
+                                if selected_provider.sync_label:
+                                    sync_btn = ui.button(
+                                        selected_provider.sync_label,
+                                        icon="sync") \
+                                        .props("flat dense no-caps") \
+                                        .mark("set-vault-sync")
+                                    with sync_btn:
+                                        ui.tooltip(
+                                            "Run the provider's sync action; "
+                                            "a setup check follows")
+                                    sync_status = ui.label("").classes(
+                                        "text-xs") \
+                                        .mark("set-vault-sync-status")
 
                             def on_vault_sync(_e=None) -> None:
+                                if sync_btn is None or sync_status is None:
+                                    return
+                                sync_label = selected_provider.sync_label or "provider"
+                                sync_subject = ("Vault" if sync_label == "Sync vault"
+                                                else sync_label)
                                 sync_btn.disable()
-                                sync_status.set_text("Syncing vault…") \
+                                sync_status.set_text(
+                                    f"Syncing {sync_subject.lower()}…") \
                                     .classes("text-xs text-amber-300")
 
                                 def apply_sync(outcome) -> None:
@@ -353,14 +382,14 @@ def register_settings(db: Database) -> None:
                                                 stamp = datetime.now() \
                                                     .strftime("%H:%M:%S")
                                                 sync_status.set_text(
-                                                    f"Vault synced "
+                                                    f"{sync_subject} synced "
                                                     f"{stamp}") \
                                                     .classes(
                                                         "text-xs "
                                                         "text-emerald-400")
                                             else:
                                                 sync_status.set_text(
-                                                    "Vault sync failed: "
+                                                    f"{sync_subject} sync failed: "
                                                     f"{outcome.get('error')}") \
                                                     .classes(
                                                         "text-xs "
@@ -375,7 +404,8 @@ def register_settings(db: Database) -> None:
                                 request_sync(db, on_sync=schedule_sync,
                                              on_recheck=None)
 
-                            sync_btn.on("click", on_vault_sync)
+                            if sync_btn is not None:
+                                sync_btn.on("click", on_vault_sync)
 
                     with ui.card().classes("w-full"):
                         ui.label("Delivery").classes("text-subtitle1")

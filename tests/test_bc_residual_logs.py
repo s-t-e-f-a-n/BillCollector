@@ -35,9 +35,12 @@ if source == "scan":
     with patch.object(pause, "PageState", side_effect=error):
         assert pause.scan_elements(page) == []
 elif source == "otp":
-    bcs = SimpleNamespace(api_url="http://vault.invalid", vault_item_name="synthetic",
-                          otp_fallback="fallback")
-    with patch.object(runner, "get_totp", side_effect=runner.VaultAPIError(marker)):
+    bcs = SimpleNamespace(
+        credential_provider=SimpleNamespace(
+            fresh_totp=Mock(side_effect=runner.CredentialProviderError(marker))),
+        task_service="synthetic", task_user="synthetic",
+        credentials=None, otp_fallback="fallback")
+    with patch.object(runner.secret_store.vault, "get_totp"):
         assert runner._fresh_otp(bcs) == "fallback"
 elif source == "pause-screenshot":
     page.url = "https://portal.invalid/"
@@ -75,7 +78,7 @@ elif source == "task":
             patch.object(runner.display, "allocate_display", return_value=(99, 6080)), \\
             patch.object(runner.display, "release_display"), \\
             patch.object(runner, "_start_display_stack", return_value=None), \\
-            patch.object(runner, "_vault_preflight", return_value={}), \\
+            patch.object(runner, "_credential_preflight", return_value={}), \\
             patch.object(runner, "_RunContext", return_value=ctx), \\
             patch.object(runner, "_run_recipe", side_effect=error):
         assert runner.run_task(task_id) == 1

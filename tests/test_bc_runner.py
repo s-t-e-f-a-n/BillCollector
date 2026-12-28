@@ -541,7 +541,7 @@ class RunTaskOutcomeTests(unittest.TestCase):
         if deadline_seconds is not None:
             self.db.set_setting("pause_deadline_seconds", str(deadline_seconds))
         with mock.patch.object(runner, "load_recipe", return_value=(True, None, None, self.RECIPE)), \
-                mock.patch.object(runner, "_vault_preflight",
+                mock.patch.object(runner, "_credential_preflight",
                                   return_value={"user": "u1",
                                                 "password": "p",
                                                 "otp": "o"}), \
@@ -623,7 +623,7 @@ class RunTaskOutcomeTests(unittest.TestCase):
                                 saved_path=str(self.tmp / "downloads" / "doc.pdf"))
         with mock.patch.object(runner, "load_recipe",
                                return_value=(True, None, None, self.RECIPE)), \
-                mock.patch.object(runner, "_vault_preflight",
+                mock.patch.object(runner, "_credential_preflight",
                                   return_value={"user": "u1",
                                                 "password": "p",
                                                 "otp": "o"}), \
@@ -704,7 +704,7 @@ class RunInterruptedTests(unittest.TestCase):
 
     def _run_task(self):
         with mock.patch.object(runner, "load_recipe", return_value=(True, None, None, self.RECIPE)), \
-                mock.patch.object(runner, "_vault_preflight",
+                mock.patch.object(runner, "_credential_preflight",
                                   return_value={"user": "u1",
                                                 "password": "p",
                                                 "otp": "o"}), \
@@ -873,7 +873,7 @@ class DisplayLifecycleTests(unittest.TestCase):
     def _run_task(self, manager=None):
         manager = manager or _LaunchDisplayManager()
         with mock.patch.object(runner, "load_recipe", return_value=(True, None, None, self.RECIPE)), \
-                mock.patch.object(runner, "_vault_preflight",
+                mock.patch.object(runner, "_credential_preflight",
                                   return_value={"user": "u1",
                                                 "password": "p",
                                                 "otp": "o"}), \
@@ -1049,7 +1049,7 @@ class DisplayLifecycleTests(unittest.TestCase):
         }
         with mock.patch.object(runner, "load_recipe",
                                return_value=(True, None, None, recipe)), \
-                mock.patch.object(runner, "_vault_preflight",
+                mock.patch.object(runner, "_credential_preflight",
                                   return_value={"user": "u1",
                                                 "password": "p",
                                                 "otp": "o"}), \

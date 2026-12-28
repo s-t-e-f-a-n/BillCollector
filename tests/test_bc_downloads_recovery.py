@@ -152,7 +152,7 @@ def test_failed_delivery_persists_until_recovery_retries_at_runner_start(trackin
     # setup either way.
     with patch.object(runner, "Database", lambda: Database(db.path)), \
             patch.object(runner, "load_recipe", return_value=(False, "invalid synthetic recipe", None, None)), \
-            patch.object(runner, "_vault_preflight") as vault, \
+            patch.object(runner, "_credential_preflight") as vault, \
             patch.object(downloads, "CONSUMERS", [calls.append]):
         assert runner.run_task(task["id"]) == 1
     vault.assert_not_called()
@@ -414,7 +414,7 @@ def test_runner_sqlite_recovery_failure_stops_before_portal_and_closes_db(
             patch.object(downloads, "recover_downloads", side_effect=error_type("synthetic-secret")), \
             patch.object(runner, "load_recipe") as recipe, \
             patch.object(runner.display, "allocate_display") as display, \
-            patch.object(runner, "_vault_preflight") as vault:
+            patch.object(runner, "_credential_preflight") as vault:
         assert runner.run_task(task["id"]) == 1
     recipe.assert_not_called()
     display.assert_not_called()

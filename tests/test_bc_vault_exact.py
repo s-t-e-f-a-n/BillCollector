@@ -55,11 +55,13 @@ def test_changed_item_identity_is_rejected():
 def test_fresh_totp_uses_exact_id_after_initial_lookup():
     from types import SimpleNamespace
     from billcollector import runner
-    bcs = SimpleNamespace(api_url="http://127.0.0.1:8087", vault_item_id="exact-id",
-                          vault_item_name="CC Genevois", otp_fallback=None)
-    with mock.patch.object(runner, "get_totp", return_value=response({"data":"synthetic-otp"})) as get:
-        assert runner._fresh_otp(bcs) == "synthetic-otp"
-    get.assert_called_once_with("http://127.0.0.1:8087/object/totp/exact-id")
+    provider = SimpleNamespace(fresh_totp=mock.Mock(
+        return_value="synthetic-otp"))
+    bcs = SimpleNamespace(credential_provider=provider,
+                          task_service="CC", task_user="Genevois",
+                          credentials=None, otp_fallback=None)
+    assert runner._fresh_otp(bcs) == "synthetic-otp"
+    provider.fresh_totp.assert_called_once_with("CC", "Genevois", None)
 
 
 def test_daemon_preflight_fetches_credentials_through_real_transport(monkeypatch):
@@ -104,14 +106,16 @@ def test_daemon_preflight_fetches_credentials_through_real_transport(monkeypatch
     monkeypatch.setenv("BW_API_URL", api_url)
     monkeypatch.setenv("BW_API_HOST", "")
     try:
-        result = runner._vault_preflight({"service": "CC", "user": "Genevois & #/?"}, None)
+        result = runner._credential_preflight({"service": "CC", "user": "Genevois & #/?"}, None)
     finally:
         server.shutdown()
         server.server_close()
         thread.join()
-    assert result == {"item_id": "exact-id", "user": "synthetic-user",
-                      "password": "synthetic-password", "otp": None,
-                      "url": "https://portal.invalid"}
+    assert result.username == "synthetic-user"
+    assert result.password == "synthetic-password"
+    assert result.totp is None
+    assert result.uri == "https://portal.invalid"
+    assert result.provider_context == "exact-id"
     assert received == [(path, f"127.0.0.1:{server.server_port}") for path in routes]
 
 

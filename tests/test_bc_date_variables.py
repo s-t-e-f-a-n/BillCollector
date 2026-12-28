@@ -138,7 +138,7 @@ def assert_prelaunch_failure(recipe, tmp_path, monkeypatch, capsys,
                         lambda window, override: _CAPTURE(window, override, instant=instant))
     resources = Mock(side_effect=AssertionError('must not launch'))
     monkeypatch.setattr(runner.display, 'allocate_display', resources)
-    monkeypatch.setattr(runner, '_vault_preflight', resources)
+    monkeypatch.setattr(runner, '_credential_preflight', resources)
     monkeypatch.setattr(runner, 'sync_playwright', resources)
     assert runner.run_task(task_id, date_from=override) == 1
     resources.assert_not_called()
@@ -257,7 +257,7 @@ def test_stable_runner_context_recovery_and_restart(tmp_path, monkeypatch, caplo
     monkeypatch.setattr(runner.display, 'allocate_display', lambda db: (199, 6199))
     monkeypatch.setattr(runner.display, 'release_display', lambda n: None)
     monkeypatch.setattr(runner, '_start_display_stack', lambda *args: None)
-    monkeypatch.setattr(runner, '_vault_preflight', lambda *args: {
+    monkeypatch.setattr(runner, '_credential_preflight', lambda *args: {
         'user': 'synthetic', 'password': 'opaque-{{TODAY}}', 'otp': '123456'})
     observed = []
 
@@ -391,13 +391,17 @@ def test_cli_consumes_override_from_stdin_only(monkeypatch):
     monkeypatch.setattr(runner, 'run_task', run)
     monkeypatch.setattr(sys, 'stdin', io.StringIO('2026-01-01'))
     assert cli.main(['run', '1', '--date-from-stdin']) == 0
-    run.assert_called_once_with(1, False, date_from='2026-01-01', manual=False)
+    run.assert_called_once_with(
+        1, False, date_from='2026-01-01', manual=False,
+        reset_profile=False)
 
 
 def test_optional_totp_exact_token_keeps_none_and_inline_is_empty(monkeypatch):
-    monkeypatch.setattr(runner, 'get_totp', lambda url: None)
+    provider = SimpleNamespace(fresh_totp=lambda *_args: None)
     bcs = SimpleNamespace(api_url='http://127.0.0.1:1', vault_item_name='synthetic',
-                          otp_fallback=None)
+                          otp_fallback=None, credential_provider=provider,
+                          credentials=None, task_service='synthetic',
+                          task_user='')
     assert runner.process_argument({'value': '{{OTP}}'}, bcs) == {'value': None}
     assert runner.process_argument('otp={{OTP}}', bcs) == 'otp='
 

@@ -1172,7 +1172,7 @@ async def test_goto_repair_prefills_the_vault_login_uri(
     _seed_recipe(tmp_path, monkeypatch, testdb, service,
                  template=GOTOLESS_RECIPE)
     monkeypatch.setattr(
-        ui_recipes, "_vault_login_url",
+        ui_recipes, "_provider_login_url",
         lambda db, svc, tasks: "https://portal.example/login")
     await _login(user, testdb)
     await user.open(f"/recipes/{service}")

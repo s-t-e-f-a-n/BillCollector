@@ -371,10 +371,10 @@ async def test_save_requests_the_background_setup_recheck(
     no vault URL yet) settles first with zero status calls."""
     status_calls = []
     monkeypatch.setattr(
-        sc, "bitwarden_api_check_status",
+        sc.secret_store.vault, "bitwarden_api_check_status",
         lambda url, deadline=None:
             status_calls.append(url) or (True, "unlocked"))
-    monkeypatch.setattr(sc, "vault_item_check",
+    monkeypatch.setattr(sc.secret_store.vault, "vault_item_check",
                         lambda *a, **k: {"state": "ok", "match_count": 1})
     monkeypatch.setattr(
         catalog, "fetch_index_full",
@@ -487,9 +487,9 @@ async def test_settings_vault_card_sync_button(user, testdb, monkeypatch):
     monkeypatch.setenv("BW_API_URL", VAULT_URL)
     monkeypatch.delenv("BW_API_HOST", raising=False)
     monkeypatch.setattr(
-        sc, "bitwarden_api_check_status",
+        sc.secret_store.vault, "bitwarden_api_check_status",
         lambda url, deadline=None: (True, "unlocked"))
-    monkeypatch.setattr(sc, "vault_item_check",
+    monkeypatch.setattr(sc.secret_store.vault, "vault_item_check",
                         lambda *a, **k: {"state": "ok", "match_count": 1})
     monkeypatch.setattr(
         catalog, "fetch_index_full",

@@ -20,7 +20,9 @@ On the first start (while the task list is still empty), the `[Playwright]` sect
 - `BC_BROWSER_CHANNEL=chrome`: launch the installed browser binary (e.g. `google-chrome-stable`) instead of the bundled Chromium build; leave unset for stock behavior. The Docker image ships Google Chrome, so the `chrome` channel is available out of the box; on a bare host the channel binary must be installed first. Useful for bot-challenged portals (e.g. freenet's Cloudflare) that flag the bundled Chromium build
 - `VAULT_HOST` is no longer used, see [vault_transport.md](vault_transport.md)
 
-The vault API can also be configured from the UI (the onboarding wizard's vault step or the Settings page, fields `vault_api_url` / `vault_api_host`): a non-empty Settings value wins over the environment, so a wrong URL can be fixed from the browser even though `apps/.env` is mounted read-only. An empty value falls back to the environment (legacy env-only deployments are unchanged).
+The daemon uses one global credential provider, selected in Settings and during onboarding. Vaultwarden remains the default. Provider configuration and supported actions are shown by the selected adapter; task providers are not mixed in v1. The stored `(service, user)` task identity remains unchanged. Automatic runs, manual sessions, readiness checks, onboarding, and recipe login-URL resolution use the provider contract. The deprecated batch path remains Vaultwarden-only.
+
+Vaultwarden's API can also be configured from the UI (fields `vault_api_url` / `vault_api_host`): a non-empty Settings value wins over the environment, so a wrong URL can be fixed from the browser even though `apps/.env` is mounted read-only. An empty value falls back to the environment (legacy env-only deployments are unchanged).
 
 ### Container Semantics
 
@@ -47,7 +49,7 @@ The vault API can equally be configured from the UI (wizard or Settings; [Daemon
 
 ### Sync cache after a vault change
 
-Credential changes made in the Vaultwarden Web UI can be served stale by the Bitwarden API's sync cache. If a run keeps using a value you changed in the Web UI, or a newly created item is not found, force a resync of the `bw serve` cache. In the UI, press **Sync vault** in the System panel (header **System** pill → "Check setup") or in Settings → Vault: it triggers the resync and immediately re-runs the setup check, so the new vault state shows up in the panel within ~20 s. For headless operation (or as a fallback), force the resync from the shell:
+Credential changes made in the Vaultwarden Web UI can be served stale by the Bitwarden API's sync cache. If a run keeps using a value you changed in the Web UI, or a newly created item is not found, force a resync of the `bw serve` cache. In the UI, press **Sync vault** in the System panel (header **System** pill → "Check setup") or in Settings → Credentials & Delivery: it triggers the resync and immediately re-runs the setup check, so the new vault state shows up in the panel within ~20 s. For headless operation (or as a fallback), force the resync from the shell:
 
 ```bash
 curl -sX POST "$BW_API_URL/sync?force=true"
@@ -93,7 +95,7 @@ The BillCollector configuration for each web service from which you want to retr
        Set optional `unpack: pdf` to save one bounded regular PDF from a ZIP transport.
        See the [ZIP transport contract](RECIPE_AUTHORING.md#pagination-empty-lists-and-downloads).
      - Collection actions are terminal steps. They cannot be nested below `expect_download` or use `graceful: true`. Their explicit bounds prevent silent truncation and automatic retry after partial side effects. An operator-requested resume of `download_all` skips the stable item keys already persisted by that step and processes only the remaining items.
-     - Variables: `{{USERNAME}}`, `{{PASSWORD}}` and `{{OTP}}` (all three from Vaultwarden, linked to the web service) are substituted at run time.
+     - Variables: `{{USERNAME}}`, `{{PASSWORD}}` and `{{OTP}}` (provided by the selected credential provider for the task's service and user) are substituted at run time.
      - **Daemon date variables** (issue #26): `{{TODAY}}`, `{{DATE_TO}}`,
        `{{DATE_FROM}}`, and `{{TODAY-Nd}}` / `{{TODAY+Nd}}` expand inside
        any method argument string, including nested lists and dictionaries.
@@ -130,7 +132,7 @@ The BillCollector configuration for each web service from which you want to retr
 
 **The in-app catalog.** The [`/recipes` page](WEB_UI.md#recipes) merges the local recipe files with the catalog: every listed entry appears as a row (origin badge, version, **Install** or **Update** action, **New task** deep link), and a service page without a local file shows a read-only pre-install view (metadata, the step summary, a trust note) before you install. Install and update fetch the recipe file, run the full validation gate (schema + method chain + goto-first), and only then write it - to the overlay when it is configured, else to the built-in recipe dir - so a recipe that fails validation is never written, and an update overwrites a local file only after a confirmation. At startup, the app re-installs from the catalog the recipe of every task whose local file is missing (missing files only, sha256-pinned, logged - so the built-in slimming keeps your existing tasks running without action). The catalog is on by default; it can be disabled or pointed at your own source in [Settings](WEB_UI.md#settings).
 
-**Activating a recipe.** 1. Install it from the catalog (or add the YAML yourself via the editor/overlay). 2. Create the task (service + user). 3. Store the vault item named exactly `<service> <user>` (the service's Vaultwarden `Name` + one space + the task's user, case-sensitive - the vault preflight requires exactly one item with that name). 4. Run.
+**Activating a recipe.** 1. Install it from the catalog (or add the YAML yourself via the editor/overlay). 2. Create the task (service + user). 3. Make the selected credential provider ready for that exact stored service/user pair (for Vaultwarden, store exactly one item named `<service> <user>`, case-sensitive). 4. Run.
 
 **Trust note.** Installing validates the recipe against the engine's contract (schema, the [method surface](RECIPE_METHODS.md), goto-first) - the contract carries no code-execution surface, but the recipe still runs with the task's vault credentials against the portal. Read community recipes before installing (the pre-install view and the origin badge are for that): `maintainer` marks the official seed recipes, `community` marks contributions.
 

@@ -211,11 +211,14 @@ def lab(tmp_path, monkeypatch):
     monkeypatch.setattr(config, 'PROFILE_ROOT', tmp_path / 'profiles')
     monkeypatch.setattr(config, 'DOWNLOAD_DIR', tmp_path / 'downloads')
     monkeypatch.setattr(config, 'LOG_DIR', tmp_path / 'logs')
+    # The Vaultwarden adapter resolves its API endpoint through the same
+    # environment setting as production; the TOTP request itself is mocked.
+    monkeypatch.setenv('BW_API_URL', 'http://127.0.0.1:1')
     monkeypatch.setattr(runner.display, 'allocate_display', lambda *_a: (99, 5999))
     monkeypatch.setattr(runner.display, 'release_display', lambda *_a: None)
     monkeypatch.setattr(runner, '_start_display_stack', lambda *_a: [])
     monkeypatch.setattr(runner.display, 'stop_display_stack', lambda *_a: None)
-    monkeypatch.setattr(runner, '_vault_preflight', lambda *_a: {'user': 'invented', 'password': 'invented', 'otp': None, 'item_id': 'synthetic-item'})
+    monkeypatch.setattr(runner, '_credential_preflight', lambda *_a: {'user': 'invented', 'password': 'invented', 'otp': None, 'item_id': 'synthetic-item'})
     monkeypatch.setattr(runner, 'pause_loop', lambda *_a, **_k: 'cancel')
     monkeypatch.setattr(downloads, 'CONSUMERS', [])
 
@@ -223,7 +226,7 @@ def lab(tmp_path, monkeypatch):
         state['otp_calls'] += 1
         return '{"data":{"data":"123456"}}'
 
-    monkeypatch.setattr(runner, 'get_totp', totp)
+    monkeypatch.setattr(runner.secret_store.vault, 'get_totp', totp)
 
     def launch(ctx, p):
         ctx.context = p.chromium.launch_persistent_context(str(tmp_path / 'profile'), headless=True, service_workers='block')
@@ -458,7 +461,7 @@ def test_actual_candidate_all_c3_gates(lab, tmp_path, monkeypatch):
         assert saved.read_text() == text
         assert not recipes.load_recipe(saved)[0]
         monkeypatch.setattr(runner.display, 'allocate_display', lambda *_a: pytest.fail('display acquired after invalid C3'))
-        monkeypatch.setattr(runner, '_vault_preflight', lambda *_a: pytest.fail('vault acquired after invalid C3'))
+        monkeypatch.setattr(runner, '_credential_preflight', lambda *_a: pytest.fail('vault acquired after invalid C3'))
         monkeypatch.setattr(runner, '_launch_browser', lambda *_a: pytest.fail('browser acquired after invalid C3'))
         assert lab['run']()[0] == 1
     finally:

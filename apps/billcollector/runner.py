@@ -2,11 +2,10 @@
 """Task runner: executes one task run as a sync Playwright step loop.
 
 M1 item 3a: the standalone task executor. ``run_task(task_id, debug)`` loads
-a Task from the DB, preflights the vault with the same semantics as the
-production batch entry point (``BillCollector.py``: pinned local API URL,
-status must be ``unlocked``), fetches the task's portal credentials, runs the
-task's recipe with a persistent per-task browser profile, and records the
-Run, PageStatus and Download rows.
+a Task from the DB, checks the selected credential provider and fetches the
+task's portal credentials, runs the task's recipe with a persistent per-task
+browser profile, and records the Run, PageStatus and Download rows. The
+deprecated batch entry point (``BillCollector.py``) remains Vaultwarden-only.
 
 Stuck runs pause instead of aborting (M1 chunk C5): a non-graceful step
 that still fails after ``MAX_STEP_ATTEMPTS`` attempts (or a failed download)
@@ -78,19 +77,11 @@ from .pause import (make_capture_action_handlers, pause_loop,
 from .redaction import (failure_category, failure_record,
                         launch_failure_record, sanitize_capture_url,
                         sanitize_url)
+from . import secrets as secret_store
 from .recipes import _locator_prefix_len, load_recipe, recipe_file_sha256
 from .trainer import train_recipe, train_recipe_candidates
 from .variables import DateContext, expand_argument, validate_variable_recipe
-from .vault import (
-    VAULT_MAX_ATTEMPTS,
-    VAULT_RETRY_BACKOFF,
-    VaultAPIError,
-    bitwarden_api_check_status,
-    fetch_credentials,
-    get_json_property_value,
-    get_totp,
-)
-from vault_transport import VaultTransportError, pinned_api_url
+from .secrets import CredentialProviderError, Credentials
 
 logger = logging.getLogger("billcollector.runner")
 
@@ -238,25 +229,22 @@ def run_result(completed: bool, rows: list, empty_proven: bool,
 
 
 def _fresh_otp(bcs):
-    """{{OTP}} resolution: re-fetch the item's current TOTP from the vault.
+    """Resolve a fresh TOTP through the selected credential provider.
 
     TOTP codes are only accepted for the current +/-1 time window; a code
     fetched at run start can go stale before the recipe submits it (a
     graceful step failing up front burns its 30 s actionability timeout and
     pushes the OTP submission past the code's validity). The placeholder
     therefore resolves a fresh code at substitution time. Falls back to the
-    run-start credential when the item has no TOTP or the fetch fails.
+    run-start credential when the provider has no TOTP or the fetch fails.
     """
     try:
-        item = getattr(bcs, "vault_item_id", None) or bcs.vault_item_name
-        totp_item = get_totp(f"{bcs.api_url}/object/totp/{item}")
-    except VaultAPIError as e:
+        value = bcs.credential_provider.fresh_totp(
+            bcs.task_service, bcs.task_user, bcs.credentials)
+    except CredentialProviderError as e:
         logger.warning("OTP re-fetch failed (%s); using run-start credential",
                        failure_record("get_totp", e))
         return bcs.otp_fallback
-    if totp_item is None:
-        return bcs.otp_fallback
-    value = get_json_property_value(totp_item, "data_data")
     return value if value is not None else bcs.otp_fallback
 
 
@@ -285,20 +273,20 @@ class _RunContext:
         # Manual sessions may hold without vault credentials (the preflight
         # is optional there): the credential fields stay None, the rest of
         # the context (pause state, db, run identity) works unchanged.
-        creds = credentials or {}
+        creds = _coerce_credentials(credentials)
         self.bcs = ServiceObj(
             service=task["service"],
-            usr=creds.get("user"),
-            pwd=creds.get("password"),
-            otp=creds.get("otp"),
+            usr=creds.username,
+            pwd=creds.password,
+            otp=creds.totp,
             dbg=debug,
             dld=str(downloads.download_dir(db)),
         )
-        # Extra attributes used by _fresh_otp at substitution time.
-        self.bcs.api_url = api_url
-        self.bcs.vault_item_name = f"{task['service']} {task['user']}".strip()
-        self.bcs.vault_item_id = creds.get("item_id")
-        self.bcs.otp_fallback = creds.get("otp")
+        self.bcs.credentials = creds
+        self.bcs.credential_provider = secret_store.provider(db)
+        self.bcs.task_service = task["service"]
+        self.bcs.task_user = task["user"]
+        self.bcs.otp_fallback = creds.totp
         # Pause state (C5): the pause loop and the Copilot context handler
         # read these off the context.
         self.pause_count = 0
@@ -315,29 +303,32 @@ def _ensure_logging():
             format="%(asctime)s %(name)s %(levelname)s %(message)s")
 
 
-def _vault_preflight(task, db):
-    """Production vault preflight for one task: the effective (Settings or
-    env) API URL, a pinned local target, an ``unlocked`` status, and the
-    task's credentials.
+def _coerce_credentials(credentials) -> Credentials:
+    """Accept the contract value and legacy test/integration mappings."""
+    if isinstance(credentials, Credentials):
+        return credentials
+    if not isinstance(credentials, dict):
+        return Credentials(None, None)
+    return Credentials(
+        username=credentials.get("username", credentials.get("user")),
+        password=credentials.get("password"),
+        uri=credentials.get("uri", credentials.get("url")),
+        totp=credentials.get("totp", credentials.get("otp")),
+        provider_context=credentials.get("provider_context",
+                                         credentials.get("item_id")))
 
-    The effective (url, host) pair from ``config.vault_settings`` is
-    exported into ``os.environ`` before the vault calls, so the vault
-    transport's ``BW_API_HOST`` read (and any other env-only consumer in
-    this process) sees the same values the preflight validated. Returns
-    the credentials dict; raises VaultAPIError/VaultTransportError on any
-    failure (the caller maps that to a failed run)."""
-    api_url, api_host = config.vault_settings(db)
-    if not api_url:
-        raise VaultTransportError(
-            "vault API URL is not set (Settings vault_api_url or BW_API_URL)")
-    os.environ["BW_API_URL"] = api_url
-    os.environ["BW_API_HOST"] = api_host
-    pinned_api_url(api_url, VAULT_MAX_ATTEMPTS, VAULT_RETRY_BACKOFF)
-    ret, status = bitwarden_api_check_status(api_url)
+
+def _credential_preflight(task, db):
+    """Check the selected provider and fetch one task's credentials."""
+    selected = secret_store.provider(db)
+    if not selected.configured():
+        raise CredentialProviderError("credential provider is not configured")
+    ret, status = selected.check_status()
     if not ret or status != "unlocked":
-        raise VaultAPIError(
-            f"vault status: {'locked' if ret else 'check failed (success is not true)'}")
-    return fetch_credentials(api_url, task["service"], task["user"])
+        raise CredentialProviderError(
+            "credential provider is locked" if ret
+            else "credential provider status check failed")
+    return selected.fetch_credentials(task["service"], task["user"])
 
 
 def _start_display_stack(db, run_id, display_number):
@@ -489,19 +480,21 @@ def _clear_stale_singleton(profile_dir):
             f"{', '.join(removed)}")
 
 
-def _manual_vault_preflight(task, db):
-    """Optional vault preflight for a manual session: the clipboard-assist
+def _manual_credential_preflight(task, db):
+    """Optional provider preflight for a manual session: clipboard-assist
     credentials, never a session blocker.
 
-    A manual user may know the password: when the vault is unreachable,
-    locked, or has no exact ``<service> <user>`` item, the session still
-    starts (the assist panel shows "credentials unavailable"). Returns the
-    fetch_credentials dict, or None."""
+    A manual user may know the password: when the selected provider is
+    unavailable or has no task credentials, the session still starts (the
+    assist panel shows "credentials unavailable"). Returns credentials or
+    None."""
     try:
-        return _vault_preflight(task, db)
-    except (VaultAPIError, VaultTransportError) as e:
+        credentials = _credential_preflight(task, db)
+        return (_coerce_credentials(credentials)
+                if credentials is not None else None)
+    except CredentialProviderError as e:
         logger.info(
-            "Manual session vault preflight unavailable (%s): clipboard "
+            "Manual session credential preflight unavailable (%s): clipboard "
             "assist disabled for this session", type(e).__name__)
         return None
 
@@ -686,15 +679,12 @@ def _x11_clipboard(value):
     raise RuntimeError("xclip failed to set the clipboard")
 
 
-def _manual_clipboard_value(db, credentials, field):
+def _manual_clipboard_value(db, credentials, field, task=None):
     """Resolve one clipboard-assist field to its value.
 
     ``username`` and ``password`` come from the session-start preflight
     cache (locked decision 5: the static fields are not re-fetched per
-    click); ``otp`` triggers a fresh ``vault.get_totp`` at click time (a
-    TOTP's 30 s validity makes the preflight copy unusable) and unwraps
-    the TOTP endpoint's response body to the 6-digit ``data.data`` code
-    (the same extraction as the auto path's ``{{OTP}}`` resolution).
+    click); ``otp`` asks the selected provider for a fresh code.
     Raises a clean error - the value is never part of any message - when
     the field is unavailable: no preflight credentials (the vault was
     absent at session start), a field missing from the vault item, or a
@@ -702,29 +692,38 @@ def _manual_clipboard_value(db, credentials, field):
     if field not in ("username", "password", "otp"):
         raise ValueError(f"unknown clipboard field {field!r}")
     if credentials is None:
+        provider_label = secret_store.provider(db).label
+        if provider_label == "Vaultwarden":
+            raise RuntimeError(
+                "no vault credentials for this session (the vault was "
+                "unavailable at session start; restart the session after "
+                "unlocking the vault)")
         raise RuntimeError(
-            "no vault credentials for this session (the vault was "
+            "no credential-provider values for this session (the provider was "
             "unavailable at session start; restart the session after "
-            "unlocking the vault)")
+            "fixing its configuration)")
+    credentials = _coerce_credentials(credentials)
     if field == "username":
-        value = credentials.get("user")
+        value = credentials.username
         if not value:
-            raise RuntimeError("the vault item has no username")
+            raise RuntimeError("the selected provider has no username")
         return value
     if field == "password":
-        value = credentials.get("password")
+        value = credentials.password
         if not value:
-            raise RuntimeError("the vault item has no password")
+            raise RuntimeError("the selected provider has no password")
         return value
-    api_url, _ = config.vault_settings(db)
-    if not api_url:
+    service = task["service"] if task else ""
+    user = task["user"] if task else ""
+    selected_provider = secret_store.provider(db)
+    if (selected_provider.key == "vaultwarden"
+            and not selected_provider.configured()):
         raise RuntimeError("vault API URL is not set")
-    totp = get_totp(f"{api_url}/object/totp/{credentials.get('item_id')}")
-    if not totp:
-        raise RuntimeError("the vault item has no TOTP entry")
-    value = get_json_property_value(totp, "data_data")
+    value = selected_provider.fresh_totp(service, user, credentials)
     if value is None:
-        raise RuntimeError("the vault item has no TOTP entry")
+        if selected_provider.key == "vaultwarden":
+            raise RuntimeError("the vault item has no TOTP entry")
+        raise RuntimeError("the selected provider has no TOTP entry")
     return value
 
 
@@ -1503,14 +1502,14 @@ def _run_manual_session(task, db, run_id, display_number, debug, api_url,
     and the browser close), a capture trace that holds a download event
     trains the deterministic recipe proposal into the run's data dir
     (3e); the recipe editor loads it for review."""
-    credentials = _manual_vault_preflight(task, db)
+    credentials = _manual_credential_preflight(task, db)
 
     # Start URL: the vault item's login URL wins (the portal the item
     # points at), then the task's optional start URL, then a blank new tab
     # (the session page hints to navigate manually).
     start_url = None
-    if credentials and credentials.get("url"):
-        start_url = str(credentials["url"])
+    if credentials and credentials.uri:
+        start_url = str(credentials.uri)
     if not start_url:
         start_url = task["start_url"] or None
 
@@ -1583,7 +1582,7 @@ def _run_manual_session(task, db, run_id, display_number, debug, api_url,
         lands on the daemon display's X11 CLIPBOARD via xclip; the response
         carries the protocol frame only, never the value (the operator
         pastes with Ctrl+V in the noVNC view)."""
-        value = _manual_clipboard_value(db, credentials, field)
+        value = _manual_clipboard_value(db, credentials, field, task=task)
         _x11_clipboard(value)
         return {}
 
@@ -2688,7 +2687,7 @@ def _run_task(task_id: int, debug: bool = False, *, date_from=None,
     """Execute one task run (sync Playwright step loop).
 
     Returns the process exit code: 0 on success, 1 on a run failure
-    (display, vault preflight, recipe error, or step failure)."""
+    (display, credential-provider preflight, recipe error, or step failure)."""
     config.load_env()
     _ensure_logging()
     _install_signal_handlers()
@@ -2773,13 +2772,8 @@ def _run_task(task_id: int, debug: bool = False, *, date_from=None,
         rows = []
         empty_proven = False
         all_items_known = False
-        # The effective vault API values (Settings win over env) are exported
-        # into the process environment before any vault call, so the vault
-        # transport's BW_API_HOST read and the run context's TOTP re-fetch
-        # both see them; empty values keep the legacy env-only behavior.
-        api_url, api_host = config.vault_settings(db)
-        os.environ["BW_API_URL"] = api_url
-        os.environ["BW_API_HOST"] = api_host
+        # Provider configuration is scoped to each adapter operation; the
+        # runner does not export provider-specific environment state.
         children = None
         run_id = None
         ctx = None
@@ -2808,16 +2802,16 @@ def _run_task(task_id: int, debug: bool = False, *, date_from=None,
                     # above never runs and no recipe is required.
                     files, aborted, pause_outcome, empty_proven = \
                         _run_manual_session(
-                            task, db, run_id, display_number, debug, api_url,
+                            task, db, run_id, display_number, debug, "",
                             reset_profile=reset_profile)
                     completed = not aborted
                     rows = db.list_downloads(run_id=run_id)
                     result = run_result(completed, rows, empty_proven,
                                         pause_outcome)
                 else:
-                    credentials = _vault_preflight(task, db)
+                    credentials = _credential_preflight(task, db)
                     ctx = _RunContext(task, run_id, db, debug, credentials,
-                                      api_url)
+                                      "")
                     ctx.bcs.date_context = dates
                     ctx.bourse_direct_candidate = adapter_candidate
                     files, aborted, pause_outcome = _run_recipe(ctx, recipe)
@@ -2840,10 +2834,10 @@ def _run_task(task_id: int, debug: bool = False, *, date_from=None,
                 # row with the interruption result.
                 result = "interrupted"
                 logger.warning(f"Task {task_id} run {run_id} interrupted by shutdown signal")
-            except (VaultAPIError, VaultTransportError) as e:
-                # A vault-preflight failure: one clear stderr line, distinct
+            except CredentialProviderError as e:
+                # A credential-provider failure: one clear stderr line,
                 # from a step failure (which the step loop logs on stdout).
-                print(f"runner: vault preflight failed for task {task_id}: {e}",
+                print(f"runner: credential preflight failed for task {task_id}: {e}",
                       file=sys.stderr)
             except display.DisplayError as e:
                 # A display-stack failure (binary missing, Xvfb refusing the
@@ -2866,7 +2860,7 @@ def _run_task(task_id: int, debug: bool = False, *, date_from=None,
                     # at finalization so the outcome always reflects them.
                     rows = db.list_downloads(run_id=run_id)
                     # The run row always ends with a terminal result, even
-                    # when the vault preflight or an unexpected error stopped
+                    # when provider preflight or an unexpected error stopped
                     # the run before the step loop ran.
                     db.update_run(run_id, result=result, ended_at=now(),
                                   collection_outcome=derive_outcome(

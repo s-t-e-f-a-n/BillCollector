@@ -327,10 +327,7 @@ async def test_vault_check_reports_unlocked(user, onboarding, testdb,
                                             monkeypatch):
     """Check runs the same vetting + status call as the run preflight
     and reports an unlocked vault positively."""
-    pinned = []
-    monkeypatch.setattr(onb, "pinned_api_url",
-                        lambda url, *a: pinned.append(url))
-    monkeypatch.setattr(onb, "bitwarden_api_check_status",
+    monkeypatch.setattr(onb.secret_store.vault, "bitwarden_api_check_status",
                         lambda url: (True, "unlocked"))
     await _login(user, testdb)
     await user.open("/onboarding")
@@ -339,14 +336,12 @@ async def test_vault_check_reports_unlocked(user, onboarding, testdb,
     url_input.value = VAULT_URL
     user.find(marker="onb-vault-check").click()
 
-    assert pinned == [VAULT_URL]
     assert user.notify.contains("Vault reachable and unlocked")
 
 
 async def test_vault_check_reports_locked(user, onboarding, testdb,
                                           monkeypatch):
-    monkeypatch.setattr(onb, "pinned_api_url", lambda *a: None)
-    monkeypatch.setattr(onb, "bitwarden_api_check_status",
+    monkeypatch.setattr(onb.secret_store.vault, "bitwarden_api_check_status",
                         lambda url: (True, "locked"))
     await _login(user, testdb)
     await user.open("/onboarding")
@@ -362,8 +357,7 @@ async def test_vault_check_without_url_is_rejected(user, onboarding, testdb,
                                                    monkeypatch):
     """An empty URL reports without touching the vault."""
     status_calls = []
-    monkeypatch.setattr(onb, "pinned_api_url", lambda *a: None)
-    monkeypatch.setattr(onb, "bitwarden_api_check_status",
+    monkeypatch.setattr(onb.secret_store.vault, "bitwarden_api_check_status",
                         lambda url: status_calls.append(url) or (True,
                                                                  "unlocked"))
     await _login(user, testdb)
@@ -384,8 +378,7 @@ async def test_vault_check_reports_a_vault_error(user, onboarding, testdb,
     def boom(url):
         raise VaultAPIError("the vault said no")
 
-    monkeypatch.setattr(onb, "pinned_api_url", lambda *a: None)
-    monkeypatch.setattr(onb, "bitwarden_api_check_status", boom)
+    monkeypatch.setattr(onb.secret_store.vault, "bitwarden_api_check_status", boom)
     await _login(user, testdb)
     await user.open("/onboarding")
 
@@ -403,8 +396,7 @@ async def test_vault_check_restores_the_environment(user, onboarding, testdb,
     into later runs)."""
     monkeypatch.setenv("BW_API_URL", "http://env:6100")
     monkeypatch.setenv("BW_API_HOST", "env-host")
-    monkeypatch.setattr(onb, "pinned_api_url", lambda *a: None)
-    monkeypatch.setattr(onb, "bitwarden_api_check_status",
+    monkeypatch.setattr(onb.secret_store.vault, "bitwarden_api_check_status",
                         lambda url: (True, "unlocked"))
     await _login(user, testdb)
     await user.open("/onboarding")
@@ -595,7 +587,7 @@ async def test_check_all_without_a_vault_url_is_soft(user, onboarding,
     monkeypatch.delenv("BW_API_HOST", raising=False)
     status_calls = []
     monkeypatch.setattr(
-        onb, "bitwarden_api_check_status",
+        onb.secret_store.vault, "bitwarden_api_check_status",
         lambda url: status_calls.append(url) or (True, "unlocked"))
     task_id = testdb.create_task("onb-nv", "u1", enabled=True)
     await _login(user, testdb)
@@ -615,10 +607,10 @@ async def test_check_all_marks_every_task_locked(user, onboarding, testdb,
     searches) with the actionable unlock hint."""
     monkeypatch.setenv("BW_API_URL", VAULT_URL)
     monkeypatch.delenv("BW_API_HOST", raising=False)
-    monkeypatch.setattr(onb, "bitwarden_api_check_status",
+    monkeypatch.setattr(onb.secret_store.vault, "bitwarden_api_check_status",
                         lambda url: (True, "locked"))
     item_calls = []
-    monkeypatch.setattr(onb, "vault_item_check",
+    monkeypatch.setattr(onb.secret_store.vault, "vault_item_check",
                         lambda *a, **k: item_calls.append(a) or None)
     first = testdb.create_task("onb-ld-a", "u1", enabled=True)
     second = testdb.create_task("onb-ld-b", "u2", enabled=True)
@@ -643,7 +635,7 @@ async def test_check_all_shows_the_per_task_states(user, onboarding, testdb,
     monkeypatch.delenv("BW_API_HOST", raising=False)
     status_calls = []
     monkeypatch.setattr(
-        onb, "bitwarden_api_check_status",
+        onb.secret_store.vault, "bitwarden_api_check_status",
         lambda url: status_calls.append(url) or (True, "unlocked"))
     item_calls = []
 
@@ -655,7 +647,7 @@ async def test_check_all_shows_the_per_task_states(user, onboarding, testdb,
             return {"state": "missing", "match_count": 0}
         return {"state": "multiple", "match_count": 2}
 
-    monkeypatch.setattr(onb, "vault_item_check", fake_check)
+    monkeypatch.setattr(onb.secret_store.vault, "vault_item_check", fake_check)
     ok_id = testdb.create_task("onb-ck-ok", "u1", enabled=True)
     missing_id = testdb.create_task("onb-ck-missing", "u2", enabled=True)
     multi_id = testdb.create_task("onb-ck-multi", "u3", enabled=True)
@@ -689,9 +681,9 @@ async def test_check_all_unreachable_keeps_the_wizard_completable(
     def boom(url):
         raise VaultAPIError("connection failed")
 
-    monkeypatch.setattr(onb, "bitwarden_api_check_status", boom)
+    monkeypatch.setattr(onb.secret_store.vault, "bitwarden_api_check_status", boom)
     item_calls = []
-    monkeypatch.setattr(onb, "vault_item_check",
+    monkeypatch.setattr(onb.secret_store.vault, "vault_item_check",
                         lambda *a, **k: item_calls.append(a) or None)
     task_id = testdb.create_task("onb-un", "u1", enabled=True)
     await _login(user, testdb)
@@ -717,10 +709,10 @@ async def test_check_all_restores_the_environment(user, onboarding, testdb,
     monkeypatch.setenv("BW_API_HOST", "env-host")
     testdb.set_setting("vault_api_url", VAULT_URL)
     testdb.set_setting("vault_api_host", "saved-host")
-    monkeypatch.setattr(onb, "bitwarden_api_check_status",
+    monkeypatch.setattr(onb.secret_store.vault, "bitwarden_api_check_status",
                         lambda url: (True, "unlocked"))
     monkeypatch.setattr(
-        onb, "vault_item_check",
+        onb.secret_store.vault, "vault_item_check",
         lambda *a, **k: {"state": "ok", "match_count": 1})
     testdb.create_task("onb-env", "u1", enabled=True)
     await _login(user, testdb)
@@ -1005,9 +997,9 @@ async def test_check_all_refreshes_the_rows_in_place(user, onboarding,
     element identity, no rows are added or removed."""
     monkeypatch.setenv("BW_API_URL", VAULT_URL)
     monkeypatch.delenv("BW_API_HOST", raising=False)
-    monkeypatch.setattr(onb, "bitwarden_api_check_status",
+    monkeypatch.setattr(onb.secret_store.vault, "bitwarden_api_check_status",
                         lambda url: (True, "unlocked"))
-    monkeypatch.setattr(onb, "vault_item_check",
+    monkeypatch.setattr(onb.secret_store.vault, "vault_item_check",
                         lambda *a, **k: {"state": "ok", "match_count": 1})
     first = testdb.create_task("onb-n3-c", "u1", enabled=True)
     second = testdb.create_task("onb-n3-d", "u2", enabled=True)

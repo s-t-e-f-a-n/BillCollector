@@ -4,7 +4,6 @@ The display adapter uses headless Chromium. Vault/TOTP values are synthetic;
 all recipe dispatch, login budgets, tracking and dedup use the daemon code.
 """
 
-import json
 import socket
 import threading
 from pathlib import Path
@@ -56,8 +55,8 @@ def test_author_example_login_downloads_and_session_reuse(portal, tmp_path, monk
     db.set_setting('ntfy_topic', '')
     db.set_setting('pause_deadline_seconds', '2')
     task_id = db.create_task('synthetic', 'user1', recipe_file=str(path))
-    # No real API call. This is the documented test credential, not a secret.
-    monkeypatch.setattr(runner, 'get_totp', lambda url: json.dumps({'data': {'data': '123456'}}))
+    # No real provider call. The run-start TOTP is the documented synthetic
+    # test credential; the adapter has no configured API endpoint here.
 
     def launch(ctx, playwright):
         profile = config.profile_dir_for(ctx.task['service'], ctx.task['user'])

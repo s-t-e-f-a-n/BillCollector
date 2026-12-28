@@ -58,7 +58,7 @@ from billcollector.control import ControlClient, ControlError, PROTOCOL_VERSION 
 from billcollector.db import Database  # noqa: E402
 from billcollector.recipes import validate_recipe  # noqa: E402
 from billcollector.redaction import sanitize_url  # noqa: E402
-from billcollector.vault import VaultAPIError  # noqa: E402
+from billcollector.secrets import CredentialProviderError  # noqa: E402
 
 
 class _FakeChromeProc:
@@ -220,10 +220,10 @@ class ManualSessionTests(unittest.TestCase):
         returns; ``vault_error`` makes the preflight raise it (vault down)."""
         if vault_error is not None:
             patcher = mock.patch.object(
-                runner, "_vault_preflight", side_effect=vault_error)
+                runner, "_credential_preflight", side_effect=vault_error)
         else:
             patcher = mock.patch.object(
-                runner, "_vault_preflight", return_value=credentials)
+                runner, "_credential_preflight", return_value=credentials)
         with patcher, \
                 mock.patch.object(runner, "_manual_browser_binary",
                                   return_value="/fake/chrome"), \
@@ -277,7 +277,7 @@ class ManualSessionTests(unittest.TestCase):
         (no URL argument)."""
         self.db.update_task(self.task_id, start_url=None)
         self.fake_proc = _FakeChromeProc(exit_immediately=True)
-        self._run_task(vault_error=VaultAPIError("vault down"))
+        self._run_task(vault_error=CredentialProviderError("provider down"))
         self.assertNotIn("http://task.example/start", self.popen_args)
         self.assertFalse(any(a.startswith(("http://", "https://"))
                              for a in self.popen_args))
@@ -320,7 +320,7 @@ class ManualSessionTests(unittest.TestCase):
         and a resume with no downloads is the proved-empty success."""
         self.fake_proc = _FakeChromeProc()
         exit_code = self._run_task_resumed(
-            vault_error=VaultAPIError("vault down"))
+            vault_error=CredentialProviderError("provider down"))
         self.assertEqual(exit_code, 0)
         run = self.db.get_run(1)
         self.assertEqual(run["result"], "success")
@@ -644,10 +644,10 @@ class ClipboardAssistTests(unittest.TestCase):
         pattern as the 3a tests)."""
         if vault_error is not None:
             patcher = mock.patch.object(
-                runner, "_vault_preflight", side_effect=vault_error)
+                runner, "_credential_preflight", side_effect=vault_error)
         else:
             patcher = mock.patch.object(
-                runner, "_vault_preflight", return_value=credentials)
+                runner, "_credential_preflight", return_value=credentials)
         with patcher, \
                 mock.patch.object(runner, "_manual_browser_binary",
                                   return_value="/fake/chrome"), \
@@ -699,7 +699,7 @@ class ClipboardAssistTests(unittest.TestCase):
         with mock.patch.object(runner.config, "vault_settings",
                                return_value=("https://vault.example/api",
                                               "")), \
-                mock.patch.object(runner, "get_totp",
+                mock.patch.object(runner.secret_store.vault, "get_totp",
                                   side_effect=totp_bodies) as totp:
             self.assertEqual(
                 runner._manual_clipboard_value(self.db, creds, "otp"),
@@ -719,7 +719,7 @@ class ClipboardAssistTests(unittest.TestCase):
         with mock.patch.object(runner.config, "vault_settings",
                                return_value=("https://vault.example/api",
                                               "")), \
-                mock.patch.object(runner, "get_totp",
+                mock.patch.object(runner.secret_store.vault, "get_totp",
                                   return_value=json.dumps(
                                       {"success": False,
                                        "message": "totp unavailable"})):
@@ -734,7 +734,7 @@ class ClipboardAssistTests(unittest.TestCase):
         with mock.patch.object(runner.config, "vault_settings",
                                return_value=("https://vault.example/api",
                                               "")), \
-                mock.patch.object(runner, "get_totp", return_value=None):
+                mock.patch.object(runner.secret_store.vault, "get_totp", return_value=None):
             with self.assertRaises(RuntimeError) as ctx:
                 runner._manual_clipboard_value(self.db, creds, "otp")
         self.assertIn("no TOTP entry", str(ctx.exception))
@@ -743,7 +743,7 @@ class ClipboardAssistTests(unittest.TestCase):
         creds = self._creds()
         with mock.patch.object(runner.config, "vault_settings",
                                return_value=("", "")), \
-                mock.patch.object(runner, "get_totp") as totp:
+                mock.patch.object(runner.secret_store.vault, "get_totp") as totp:
             with self.assertRaises(RuntimeError) as ctx:
                 runner._manual_clipboard_value(self.db, creds, "otp")
         self.assertIn("vault API URL", str(ctx.exception))
@@ -996,7 +996,7 @@ class ClipboardAssistTests(unittest.TestCase):
         ])
         with mock.patch.object(runner.shutil, "which",
                                return_value="/fake/xclip"), \
-                 mock.patch.object(runner, "get_totp",
+                 mock.patch.object(runner.secret_store.vault, "get_totp",
                                   side_effect=lambda _url:
                                   next(totp_values)) as totp, \
                 mock.patch.object(runner.config, "vault_settings",
@@ -1034,7 +1034,7 @@ class ClipboardAssistTests(unittest.TestCase):
             thread.start()
             try:
                 exit_code = self._run_task(
-                    vault_error=VaultAPIError("vault down"))
+                    vault_error=CredentialProviderError("provider down"))
             finally:
                 thread.join(timeout=40)
                 self.assertFalse(thread.is_alive())
@@ -1511,7 +1511,7 @@ class CaptureSessionTests(unittest.TestCase):
         stubbed (same pattern as the 3a/3c tests). The element scan is
         stubbed: the fake CDP page has no real DOM (a live scan would
         retry with sleeps)."""
-        with mock.patch.object(runner, "_vault_preflight",
+        with mock.patch.object(runner, "_credential_preflight",
                                return_value=None), \
                 mock.patch.object(runner, "_manual_browser_binary",
                                   return_value="/fake/chrome"), \
@@ -1587,9 +1587,12 @@ class CaptureSessionTests(unittest.TestCase):
         ok, status, again, resume = self.results
         self.assertEqual(ok, {"v": PROTOCOL_VERSION, "ok": True,
                               "capture": True})
-        self.assertEqual(status, {"v": PROTOCOL_VERSION, "ok": True,
-                                  "downloads": 0, "capture": True,
-                                  "trainable": False, "credentials": False})
+        self.assertEqual(
+            {key: status[key] for key in
+             ("v", "ok", "downloads", "capture", "trainable",
+              "credentials")},
+            {"v": PROTOCOL_VERSION, "ok": True, "downloads": 0,
+             "capture": True, "trainable": False, "credentials": False})
         self.assertIsInstance(again, ControlError)
         self.assertIn("already started", str(again))
         self.assertIsInstance(resume, dict)
@@ -1634,9 +1637,12 @@ class CaptureSessionTests(unittest.TestCase):
         message = str(error)
         self.assertIn("capture_start failed", message)
         self.assertNotIn("boom", message)
-        self.assertEqual(status, {"v": PROTOCOL_VERSION, "ok": True,
-                                  "downloads": 0, "capture": False,
-                                  "trainable": False, "credentials": False})
+        self.assertEqual(
+            {key: status[key] for key in
+             ("v", "ok", "downloads", "capture", "trainable",
+              "credentials")},
+            {"v": PROTOCOL_VERSION, "ok": True, "downloads": 0,
+             "capture": False, "trainable": False, "credentials": False})
         self.assertIsInstance(resume, dict)
         # The half-started playwright instance was stopped, the trace
         # written as uncaptured (an empty phase B record).
@@ -1669,9 +1675,12 @@ class CaptureSessionTests(unittest.TestCase):
             self.assertFalse(thread.is_alive())
         self.assertEqual(exit_code, 0)
         status, resume = self.results
-        self.assertEqual(status, {"v": PROTOCOL_VERSION, "ok": True,
-                                  "downloads": 1, "capture": False,
-                                  "trainable": False, "credentials": False})
+        self.assertEqual(
+            {key: status[key] for key in
+             ("v", "ok", "downloads", "capture", "trainable",
+              "credentials")},
+            {"v": PROTOCOL_VERSION, "ok": True, "downloads": 1,
+             "capture": False, "trainable": False, "credentials": False})
         self.assertIsInstance(resume, dict)
 
 
@@ -1816,7 +1825,7 @@ class TrainerHookTests(unittest.TestCase):
         """One manual run_task with the environment and the CDP attach
         stubbed (same pattern as the 3d tests), the capture instances
         recorded for event injection."""
-        with mock.patch.object(runner, "_vault_preflight",
+        with mock.patch.object(runner, "_credential_preflight",
                                return_value=None), \
                 mock.patch.object(runner, "_manual_browser_binary",
                                   return_value="/fake/chrome"), \
@@ -2279,7 +2288,7 @@ class CaptureFreezeAndReviewFlowTests(unittest.TestCase):
         thread = threading.Thread(target=driver)
         thread.start()
         try:
-            with mock.patch.object(runner, "_vault_preflight", return_value=None), \
+            with mock.patch.object(runner, "_credential_preflight", return_value=None), \
                     mock.patch.object(runner, "_manual_browser_binary", return_value="/fake/chrome"), \
                     mock.patch.object(runner.subprocess, "Popen", side_effect=self._fake_popen), \
                     mock.patch.object(runner, "_x11_clipboard_readback",

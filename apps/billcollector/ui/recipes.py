@@ -59,7 +59,7 @@ Goto-first contract (sparring-window Step 8): the gate rejects a
 service block whose first step is not a ``goto`` (the auto run opens a
 blank page; the recipe is the only navigation source). When
 Validate/Save fails with that contract error, the result area offers a
-repair: a URL input (prefilled once with the vault item's login URI,
+repair: a URL input (prefilled once with the selected provider's login URI,
 fetched live - the manual session's start-page source - and empty when
 the vault cannot be reached) and a **Prepend goto** action that
 inserts the goto step at the top of the edited document, renumbers all
@@ -109,6 +109,7 @@ from nicegui import ui
 from nicegui.core import get_loop
 
 from .. import catalog, config, gitcommit, iso_countries, recipe_yaml
+from .. import secrets as secret_store
 from .. import recipes as recipe_mod
 from .. import version as bc_version
 from ..control import ControlClient, ControlError
@@ -121,7 +122,6 @@ from ..recipes import (apply_candidate_to_step, is_goto_contract_error,
                         validate_recipe)
 from ..runner import MANUAL_PROPOSAL_FILENAME, MANUAL_TRACE_FILENAME
 from ..trainer import train_recipe, trace_has_login_section
-from ..vault import fetch_credentials
 from .auth import require_auth
 from .layout import build_layout
 from .runfiles import runfile_url
@@ -740,24 +740,23 @@ def send_action(sock_path: str, action: str, **args) -> dict:
     return control_client(sock_path).request(action, **args)
 
 
-def _vault_login_url(db: Database, service: str, tasks: list) -> str:
-    """The vault item's login URI of the service's first task with a
+def _provider_login_url(db: Database, service: str, tasks: list) -> str:
+    """The provider login URI of the service's first task with a
     user (the manual session's start-page source,
-    ``vault.fetch_credentials`` live), or ``""`` when it cannot be
-    resolved (no such task, no vault API URL, or a vault failure - the
+    ``CredentialProvider.fetch_credentials`` live), or ``""`` when it cannot be
+    resolved (no such task, no configured provider, or a provider failure - the
     repair input degrades to an empty manual entry, never an error)."""
     task = next((t for t in tasks if t["user"]), None)
     if task is None:
         return ""
-    api_url, _ = config.vault_settings(db)
-    if not api_url:
+    provider = secret_store.provider(db)
+    if not provider.configured():
         return ""
     try:
-        credentials = fetch_credentials(api_url, service, task["user"])
-    except Exception:
+        credentials = provider.fetch_credentials(service, task["user"])
+    except secret_store.CredentialProviderError:
         return ""
-    url = credentials.get("url") if isinstance(credentials, dict) else None
-    return str(url).strip() if url else ""
+    return str(credentials.uri).strip() if credentials.uri else ""
 
 
 def _render_step(container, entry) -> None:
@@ -2012,7 +2011,7 @@ def register_recipe_editor(db: Database, orchestrator: Orchestrator) -> None:
                     ui.label(
                         "The first step of a service block must be a "
                         "goto (the run opens a blank page). Enter the "
-                        "service page URL - the vault item's login URI "
+                        "service page URL - the credential provider's login URI "
                         "is prefilled - to prepend it as step 1."
                     ).classes("text-slate-400")
                     with ui.row().classes("w-full items-center gap-2"):
@@ -2415,7 +2414,7 @@ def register_recipe_editor(db: Database, orchestrator: Orchestrator) -> None:
                 goto_card.visible = False
                 return
             if not (goto_url_input.value or "").strip():
-                url = _vault_login_url(db, service, tasks)
+                url = _provider_login_url(db, service, tasks)
                 if url:
                     goto_url_input.value = url
             goto_card.visible = True

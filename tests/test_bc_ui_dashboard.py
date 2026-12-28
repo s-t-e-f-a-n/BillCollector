@@ -1331,7 +1331,7 @@ def _stub_vault_unlocked(monkeypatch) -> tuple[list, list]:
     was called with. Returns ``(item_calls, status_calls)``."""
     status_calls = []
     monkeypatch.setattr(
-        sc, "bitwarden_api_check_status",
+        sc.secret_store.vault, "bitwarden_api_check_status",
         lambda url, deadline=None:
             status_calls.append(url) or (True, "unlocked"))
     item_calls = []
@@ -1344,7 +1344,7 @@ def _stub_vault_unlocked(monkeypatch) -> tuple[list, list]:
             return {"state": "missing", "match_count": 0}
         return {"state": "multiple", "match_count": 2}
 
-    monkeypatch.setattr(sc, "vault_item_check", fake_check)
+    monkeypatch.setattr(sc.secret_store.vault, "vault_item_check", fake_check)
     return item_calls, status_calls
 
 
@@ -1458,11 +1458,11 @@ def test_run_setup_check_shapes_the_result(tmp_path, monkeypatch):
         monkeypatch.delenv("BW_API_HOST", raising=False)
         status_calls = []
         monkeypatch.setattr(
-            sc, "bitwarden_api_check_status",
+            sc.secret_store.vault, "bitwarden_api_check_status",
             lambda url: status_calls.append(url) or (True, "unlocked"))
         item_calls = []
         monkeypatch.setattr(
-            sc, "vault_item_check",
+            sc.secret_store.vault, "vault_item_check",
             lambda api_url, service, user, status=None:
                 item_calls.append((service, status))
                 or {"state": "ok", "match_count": 1})
@@ -1513,7 +1513,7 @@ def test_run_setup_check_deadline_bounds_the_network_parts(tmp_path,
             time.sleep(1.0)
             raise VaultAPIError("connection failed")
 
-        monkeypatch.setattr(sc, "bitwarden_api_check_status", slow_status)
+        monkeypatch.setattr(sc.secret_store.vault, "bitwarden_api_check_status", slow_status)
         item_calls = []
 
         def slow_item(api_url, service, user, status=None, deadline=None):
@@ -1521,7 +1521,7 @@ def test_run_setup_check_deadline_bounds_the_network_parts(tmp_path,
             time.sleep(1.0)
             return {"state": "ok", "match_count": 1}
 
-        monkeypatch.setattr(sc, "vault_item_check", slow_item)
+        monkeypatch.setattr(sc.secret_store.vault, "vault_item_check", slow_item)
         catalog_calls = []
 
         def slow_catalog(url, timeout=10, deadline=None):
@@ -1633,10 +1633,10 @@ async def test_check_setup_locked_marks_every_task(user, testdb,
     (the soft-failure mix)."""
     monkeypatch.setenv("BW_API_URL", VAULT_URL)
     monkeypatch.delenv("BW_API_HOST", raising=False)
-    monkeypatch.setattr(sc, "bitwarden_api_check_status",
+    monkeypatch.setattr(sc.secret_store.vault, "bitwarden_api_check_status",
                         lambda url, deadline=None: (True, "locked"))
     item_calls = []
-    monkeypatch.setattr(sc, "vault_item_check",
+    monkeypatch.setattr(sc.secret_store.vault, "vault_item_check",
                         lambda *a, **k: item_calls.append(a) or None)
     _stub_catalog(monkeypatch, error="fetch failed: HTTP 404")
     first = testdb.create_task("cs-ld-a", "u1", enabled=True)
@@ -1666,7 +1666,7 @@ async def test_check_setup_without_a_vault_url_is_soft(user, testdb,
     monkeypatch.delenv("BW_API_HOST", raising=False)
     status_calls = []
     monkeypatch.setattr(
-        sc, "bitwarden_api_check_status",
+        sc.secret_store.vault, "bitwarden_api_check_status",
         lambda url: status_calls.append(url) or (True, "unlocked"))
     _stub_catalog(monkeypatch, error="fetch failed: HTTP 404")
     task_id = testdb.create_task("cs-nv", "u1", enabled=True)
@@ -1693,9 +1693,9 @@ async def test_check_setup_unreachable_vault(user, testdb, monkeypatch):
     def boom(url, deadline=None):
         raise VaultAPIError("connection failed")
 
-    monkeypatch.setattr(sc, "bitwarden_api_check_status", boom)
+    monkeypatch.setattr(sc.secret_store.vault, "bitwarden_api_check_status", boom)
     item_calls = []
-    monkeypatch.setattr(sc, "vault_item_check",
+    monkeypatch.setattr(sc.secret_store.vault, "vault_item_check",
                         lambda *a, **k: item_calls.append(a) or None)
     _stub_catalog(monkeypatch, error="fetch failed: HTTP 404")
     task_id = testdb.create_task("cs-un", "u1", enabled=True)
@@ -1745,12 +1745,12 @@ async def test_check_setup_is_system_wide(user, testdb, monkeypatch):
     monkeypatch.delenv("BW_API_HOST", raising=False)
     status_calls = []
     monkeypatch.setattr(
-        sc, "bitwarden_api_check_status",
+        sc.secret_store.vault, "bitwarden_api_check_status",
         lambda url, deadline=None:
             status_calls.append(url) or (True, "unlocked"))
     item_calls = []
     monkeypatch.setattr(
-        sc, "vault_item_check",
+        sc.secret_store.vault, "vault_item_check",
         lambda api_url, service, user, status=None, deadline=None:
             item_calls.append(service)
             or {"state": "ok", "match_count": 1})
@@ -1807,11 +1807,11 @@ async def test_check_setup_restores_the_environment(user, testdb,
     testdb.set_setting("vault_api_host", "saved-host")
     status_calls = []
     monkeypatch.setattr(
-        sc, "bitwarden_api_check_status",
+        sc.secret_store.vault, "bitwarden_api_check_status",
         lambda url, deadline=None:
             status_calls.append(url) or (True, "unlocked"))
     monkeypatch.setattr(
-        sc, "vault_item_check",
+        sc.secret_store.vault, "vault_item_check",
         lambda *a, **k: {"state": "ok", "match_count": 1})
     _stub_catalog(monkeypatch, error="fetch failed: HTTP 404")
     testdb.create_task("cs-env", "u1", enabled=True)
@@ -1846,11 +1846,11 @@ async def test_system_pill_transitions_to_the_check_summary(
     monkeypatch.delenv("BW_API_HOST", raising=False)
     status_calls = []
     monkeypatch.setattr(
-        sc, "bitwarden_api_check_status",
+        sc.secret_store.vault, "bitwarden_api_check_status",
         lambda url, deadline=None:
             status_calls.append(url) or (True, "unlocked"))
     monkeypatch.setattr(
-        sc, "vault_item_check",
+        sc.secret_store.vault, "vault_item_check",
         lambda *a, **k: {"state": "ok", "match_count": 1})
     _stub_catalog(monkeypatch, entries=[{"service": "x"}])
     recipe = tmp_path / "recipe.yaml"
@@ -2040,7 +2040,7 @@ def _gated_second_status(monkeypatch) -> tuple[list, threading.Event]:
             gate.wait()
         return (True, "unlocked")
 
-    monkeypatch.setattr(sc, "bitwarden_api_check_status", gated_status)
+    monkeypatch.setattr(sc.secret_store.vault, "bitwarden_api_check_status", gated_status)
     return status_calls, gate
 
 
@@ -2054,7 +2054,7 @@ async def test_setup_panel_poll_does_not_rerender_unchanged_content(
     monkeypatch.delenv("BW_API_HOST", raising=False)
     status_calls, gate = _gated_second_status(monkeypatch)
     monkeypatch.setattr(
-        sc, "vault_item_check",
+        sc.secret_store.vault, "vault_item_check",
         lambda *a, **k: {"state": "ok", "match_count": 1})
     _stub_catalog(monkeypatch, entries=[{"service": "x"}])
     testdb.create_task("d2-poll", "u1", enabled=True)
@@ -2102,7 +2102,7 @@ async def test_setup_panel_second_click_reuses_the_dialog(
     monkeypatch.delenv("BW_API_HOST", raising=False)
     status_calls, gate = _gated_second_status(monkeypatch)
     monkeypatch.setattr(
-        sc, "vault_item_check",
+        sc.secret_store.vault, "vault_item_check",
         lambda *a, **k: {"state": "ok", "match_count": 1})
     _stub_catalog(monkeypatch, entries=[{"service": "x"}])
     testdb.create_task("d2-reuse", "u1", enabled=True)
@@ -2284,9 +2284,9 @@ def test_request_recheck_skips_if_busy_and_consumes_dirty(tmp_path,
             release.wait()
             return (True, "unlocked")
 
-        monkeypatch.setattr(sc, "bitwarden_api_check_status", gated_status)
+        monkeypatch.setattr(sc.secret_store.vault, "bitwarden_api_check_status", gated_status)
         monkeypatch.setattr(
-            sc, "vault_item_check",
+            sc.secret_store.vault, "vault_item_check",
             lambda *a, **k: {"state": "ok", "match_count": 1})
         _stub_catalog(monkeypatch, entries=[{"service": "x"}])
 
@@ -2329,10 +2329,10 @@ def test_reset_state_clears_the_cached_check(tmp_path, monkeypatch):
         monkeypatch.setenv("BW_API_URL", VAULT_URL)
         monkeypatch.delenv("BW_API_HOST", raising=False)
         monkeypatch.setattr(
-            sc, "bitwarden_api_check_status",
+            sc.secret_store.vault, "bitwarden_api_check_status",
             lambda url, deadline=None: (True, "unlocked"))
         monkeypatch.setattr(
-            sc, "vault_item_check",
+            sc.secret_store.vault, "vault_item_check",
             lambda *a, **k: {"state": "ok", "match_count": 1})
         _stub_catalog(monkeypatch, entries=[{"service": "x"}])
 
@@ -2387,7 +2387,7 @@ def test_request_sync_exports_env_and_requests_the_recheck(tmp_path,
                              os.environ.get("BW_API_HOST")))
             return {"state": "ok", "title": "Syncing complete."}
 
-        monkeypatch.setattr(sc, "sync_vault", fake_sync)
+        monkeypatch.setattr(sc.secret_store.vault, "sync_vault", fake_sync)
         monkeypatch.setattr(
             sc, "request_recheck",
             lambda d, updater=None: rechecks.append((d, updater)))
@@ -2424,7 +2424,7 @@ def test_request_sync_without_a_vault_url_is_a_bounded_error(tmp_path,
         monkeypatch.delenv("BW_API_HOST", raising=False)
         calls = []
         rechecks = []
-        monkeypatch.setattr(sc, "sync_vault",
+        monkeypatch.setattr(sc.secret_store.vault, "sync_vault",
                             lambda *a, **k: calls.append(a))
         monkeypatch.setattr(
             sc, "request_recheck",
@@ -2467,7 +2467,7 @@ def test_request_sync_skips_while_a_sync_is_in_flight(tmp_path,
             release.wait()
             return {"state": "ok", "title": "Syncing complete."}
 
-        monkeypatch.setattr(sc, "sync_vault", gated_sync)
+        monkeypatch.setattr(sc.secret_store.vault, "sync_vault", gated_sync)
         monkeypatch.setattr(
             sc, "request_recheck",
             lambda d, updater=None: rechecks.append(d))
@@ -2507,7 +2507,7 @@ def test_request_sync_failure_reports_and_skips_the_recheck(tmp_path,
         monkeypatch.delenv("BW_API_HOST", raising=False)
         rechecks = []
         monkeypatch.setattr(
-            sc, "sync_vault",
+            sc.secret_store.vault, "sync_vault",
             lambda *a, **k: {"state": "error",
                              "error": "sync failed (status 400)"})
         monkeypatch.setattr(
@@ -2538,11 +2538,11 @@ async def test_dashboard_poll_piggybacks_the_local_pill_refresh(
     monkeypatch.delenv("BW_API_HOST", raising=False)
     status_calls = []
     monkeypatch.setattr(
-        sc, "bitwarden_api_check_status",
+        sc.secret_store.vault, "bitwarden_api_check_status",
         lambda url, deadline=None:
             status_calls.append(url) or (True, "unlocked"))
     monkeypatch.setattr(
-        sc, "vault_item_check",
+        sc.secret_store.vault, "vault_item_check",
         lambda *a, **k: {"state": "ok", "match_count": 1})
     _stub_catalog(monkeypatch, entries=[{"service": "x"}])
     recipe = tmp_path / "recipe.yaml"

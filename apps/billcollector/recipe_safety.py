@@ -204,6 +204,13 @@ def validate_control_words(recipe):
         arguments = entry.get('arguments')
         if not isinstance(arguments, list):
             continue
+        if name == 'download_filtered_rows':
+            from .filtered_rows import selectors
+
+            for arg in arguments:
+                for selector in selectors(arg):
+                    _refuse_control_word(service_name, step_number, name, 'selector', selector)
+            continue
         if name == 'bind_invoice_keys':
             for arg in arguments:
                 if not isinstance(arg, dict):

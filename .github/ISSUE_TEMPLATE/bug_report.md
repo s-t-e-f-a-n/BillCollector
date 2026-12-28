@@ -1,38 +1,41 @@
 ---
 name: Bug report
-about: Create a report to help us improve
+about: A run fails, a document is not collected, or the UI misbehaves
 title: ''
-labels: ''
+labels: bug
 assignees: ''
-
 ---
 
-**Describe the bug**
+<!-- Before posting: check doc/TROUBLESHOOTING.md - the symptom guide already
+     covers the common cases (failed, paused, and stuck runs). -->
+
+## What happened
+
 A clear and concise description of what the bug is.
 
-**To Reproduce**
+## To reproduce
+
 Steps to reproduce the behavior:
 1. Go to '...'
-2. Click on '....'
-3. Scroll down to '....'
-4. See error
+2. Click on '...'
+3. See error
 
-**Expected behavior**
+**Daemon version:** <!-- release tag or commit, e.g. v0.10.0 -->
+**Install:** <!-- published image / built from source -->
+**Portal / service (if a run is affected):** <!-- e.g. the service name from
+     the task list - do NOT include any credentials or account data -->
+
+## Expected behavior
+
 A clear and concise description of what you expected to happen.
 
-**Screenshots**
-If applicable, add screenshots to help explain your problem.
+## What the run view shows
 
-**Desktop (please complete the following information):**
- - OS: [e.g. iOS]
- - Browser [e.g. chrome, safari]
- - Version [e.g. 22]
+<!-- For a failed or paused run: what the live run view / noVNC session
+     shows, which recipe step it stopped on, and the run state
+     (failed / paused / stuck). -->
 
-**Smartphone (please complete the following information):**
- - Device: [e.g. iPhone6]
- - OS: [e.g. iOS8.1]
- - Browser [e.g. stock browser, safari]
- - Version [e.g. 22]
+## Additional context
 
-**Additional context**
-Add any other context about the problem here.
+<!-- Screenshots are fine, but redact first: no passwords, no personal
+     account data, no document contents (CONTRIBUTING.md - Security). -->

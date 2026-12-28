@@ -13,6 +13,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - Declarative `download_filtered_rows` with bounded native filter readiness,
   full-date incremental keys and original ZIP member verification (recipes #2).
+- Community profile: `CODE_OF_CONDUCT.md`, `SECURITY.md`, `ACCESSIBILITY.md`,
+  a pull-request template, a recipe-request issue template and issue-template
+  configuration (PR #93).
 
 ## [v0.10.0] - 2026-12-27
 

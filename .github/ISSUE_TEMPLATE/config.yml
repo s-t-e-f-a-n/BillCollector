@@ -1,0 +1,11 @@
+blank_issues_enabled: false
+contact_methods:
+  - name: Question or how-to
+    about: Ask how to set up, configure, or use BillCollector - the maintainer and the community will help.
+    url: https://github.com/s-t-e-f-a-n/BillCollector/discussions/categories/q-a
+  - name: Idea or discussion
+    about: Discuss an improvement, a new use case, or a shared-interface change before turning it into an issue.
+    url: https://github.com/s-t-e-f-a-n/BillCollector/discussions/categories/ideas
+  - name: Security issue
+    about: Use the private vulnerability report in the Security tab. Never open a public issue for a security problem.
+    url: https://github.com/s-t-e-f-a-n/BillCollector/security/advisories/new

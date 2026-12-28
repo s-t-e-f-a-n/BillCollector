@@ -93,10 +93,10 @@ as `evaluate` re-opened the whole sync API.
 | Actions | `click`, `fill`, `press` (the `press` key is restricted to `Enter` and `Tab`) |
 | Page-level | `goto`, `close` |
 
-Eight method names are **reserved**: the runner intercepts them before
+Nine method names are **reserved**: the runner intercepts them before
 Playwright dispatch and they are never passed to the browser API:
 `login`, `wait_user`, `expect_download`, `click_until_absent`,
-`download_all`, `replacement_calendar`, `bourse_direct`,
+`download_all`, `download_filtered_rows`, `replacement_calendar`, `bourse_direct`,
 `bind_invoice_keys`. Their exact contracts are in section 3, [Bourse Direct
 adapter](BOURSE_DIRECT_ADAPTER.md) and [Replacement
 calendars](REPLACEMENT_CALENDARS.md). C3 validates calendar options with the
@@ -297,6 +297,34 @@ disabled control is not completion (Playwright actionability wait);
 fails closed when the click budget or total timeout is exhausted or the
 control matches more than one element. Non-graceful, single attempt,
 cannot be nested.
+
+### `download_filtered_rows` (native invoice filters)
+
+Use one non-graceful, standalone action. Its single argument names the
+offered rows, the row-relative contract and billing date cells, ordered
+typed `select` or `input` filters, and the native submit selector. Filter
+values come from `contract`, `year`, `month` or `month_2d`, or a literal
+string. Optional `month_names` maps the twelve values of `month`.
+The date format is one of `DD/MM/YYYY`, `DD.MM.YYYY`, or `YYYY-MM-DD`.
+Arguments contain CSS selectors and fixed values. The runner does not
+expand expressions or credentials in this action.
+
+The engine checks every row before the first submit, including known
+keys. Two invoices in one contract month fail even if their dates differ.
+For an asynchronous form, set `ready_selector` to the portal's
+selection-specific readiness marker. The selector is optional for
+synchronous forms. If a filter changes, a stale visible marker cannot
+satisfy the wait. The engine requires a fresh transition and checks the
+current filters and offered rows again before submitting.
+
+Use `incremental: true` and `unpack: pdf`. The engine preserves
+`data-bc-invoice-key=<contract>:YYYY-MM-DD` on the same task.
+A verified ZIP has exactly one PDF. This receipt check requires the
+exact contract and compact billing date as consecutive underscore-separated
+basename fields, with no second date token. Qualify that filename
+convention on the portal before use. A missing or mismatched receipt
+stops the action without saving that row or automatically submitting
+again. Earlier keys remain available to an independent repeat.
 
 ### `download_all` (bounded collection, PR #19)
 

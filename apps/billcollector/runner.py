@@ -104,7 +104,7 @@ MAX_STEP_ATTEMPTS = 3
 # operator-driven resume starts a new, explicit invocation after inspection.
 _COLLECTION_METHODS = frozenset({
     "click_until_absent", "download_all", "replacement_calendar", "bourse_direct",
-    "bind_invoice_keys",
+    "bind_invoice_keys", "download_filtered_rows",
 })
 
 # Manual pause request (UI Pause button): the SIGUSR1 handler sets this
@@ -1814,7 +1814,7 @@ def transform_step_to_json(step):
         if method_name in [
             "click", "fill", "expect_download", "goto", "close",
             "content_frame", "first", "click_until_absent", "download_all",
-            "replacement_calendar", "bourse_direct", "bind_invoice_keys",
+            "replacement_calendar", "bourse_direct", "bind_invoice_keys", "download_filtered_rows",
         ]:
             transformed_step["actions"] = transformed_step.get("actions", [])
             transformed_step["actions"].append({
@@ -1905,9 +1905,11 @@ def _process_step(bcs, step, collection_actions=None):
                 collection.validate_terminal_action(
                     methods, method_index, method_name
                 )
-                processed_args = [process_argument(arg, bcs) for arg in arguments]
+                processed_args = arguments if method_name == "download_filtered_rows" else [
+                    process_argument(arg, bcs) for arg in arguments
+                ]
                 if previous_result is bcs.page and method_name not in (
-                        'bourse_direct', 'bind_invoice_keys'):
+                        'bourse_direct', 'bind_invoice_keys', 'download_filtered_rows'):
                     raise ValueError(
                         f"{method_name} requires a locator prefix"
                     )
@@ -2078,6 +2080,20 @@ def _collection_actions(ctx, step=None):
         # unused; the shared action resolves its own locator on ctx.page.
         return collection.bind_invoice_keys(ctx.page, options)
 
+    def download_filtered_rows(_root, options):
+        from .filtered_rows import collect_filtered_rows
+
+        ctx.collection_actions_ran += 1
+        prefix = collection.source_key(collection.DEFAULT_BIND_KEY_ATTRIBUTE, "")
+        known = {
+            key[len(prefix):] for key in ctx.db.known_source_keys(ctx.task["id"])
+            if key.startswith(prefix)
+        }
+        records = collect_filtered_rows(ctx.page, ctx.context, save_download, options, known)
+        if not records:
+            ctx.all_items_known = True
+        return records
+
     def bourse_direct(_root, options):
         from .bourse_direct_boundary import collect
 
@@ -2090,6 +2106,7 @@ def _collection_actions(ctx, step=None):
         "bourse_direct": bourse_direct,
         "click_until_absent": paginate,
         "download_all": download,
+        "download_filtered_rows": download_filtered_rows,
         "replacement_calendar": replacement_calendar,
     }
 

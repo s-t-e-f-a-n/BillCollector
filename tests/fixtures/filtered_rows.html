@@ -1,0 +1,32 @@
+<!doctype html>
+<html>
+<body>
+  <div class="invoice"><span class="contract">CTR-A</span><span class="date">15/01/2026</span></div>
+  <div class="invoice"><span class="contract">CTR-B</span><span class="date">20/01/2026</span></div>
+  <div class="invoice"><span class="contract">CTR-A</span><span class="date">15/02/2026</span></div>
+  <select id="contract"><option value="CTR-A">A</option><option value="CTR-B">B</option></select>
+  <select id="year"><option value="2026">2026</option></select>
+  <select id="month"><option value="01">January</option><option value="02">February</option></select>
+  <input id="format" value="PDF">
+  <span id="ready">Ready</span>
+  <button id="download" type="button">Download</button>
+<script>
+  window.fixture = {staleMarker: false};
+  let timer;
+  document.addEventListener('change', () => {
+    if (window.fixture.staleMarker) return;
+    const ready = document.querySelector('#ready');
+    ready.hidden = true;
+    clearTimeout(timer);
+    timer = setTimeout(() => { ready.hidden = false; }, 25);
+  });
+  document.querySelector('#download').addEventListener('click', () => {
+    const query = new URLSearchParams();
+    for (const id of ['contract', 'year', 'month', 'format']) {
+      query.set(id, document.getElementById(id).value);
+    }
+    location.href = '/archive?' + query;
+  });
+</script>
+</body>
+</html>

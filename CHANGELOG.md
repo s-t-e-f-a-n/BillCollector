@@ -9,6 +9,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+
+- Declarative `download_filtered_rows` with bounded native filter readiness,
+  full-date incremental keys and original ZIP member verification (recipes #2).
+
 ## [v0.10.0] - 2026-12-27
 
 ### Added

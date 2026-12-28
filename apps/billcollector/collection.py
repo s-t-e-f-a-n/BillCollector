@@ -31,7 +31,7 @@ COLLECTION_LOCATOR_METHODS = frozenset({
 })
 COLLECTION_ACTION_METHODS = frozenset({
     "click_until_absent", "download_all", "replacement_calendar",
-    "bourse_direct", "bind_invoice_keys",
+    "bourse_direct", "bind_invoice_keys", "download_filtered_rows",
 })
 
 logger = logging.getLogger(__name__)
@@ -182,7 +182,7 @@ class PaginationResult:
 
 def validate_terminal_action(methods, index, name):
     """Require exactly one page locator followed by one collection action."""
-    if name in ('bourse_direct', 'bind_invoice_keys'):
+    if name in ('bourse_direct', 'bind_invoice_keys', 'download_filtered_rows'):
         if len(methods) != 1 or index != 0:
             raise CollectionError(f"{name} requires one standalone method")
         return

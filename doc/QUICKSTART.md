@@ -50,7 +50,16 @@ to and the `apps/.env` configuration.
    curl -fsSL -o apps/.env https://raw.githubusercontent.com/s-t-e-f-a-n/BillCollector/main/apps/.env.example
    ```
 
-   and set `BW_API_URL` to the HTTP URL of your local `bw serve` API (e.g., `http://<local-ip>:8087`; it must resolve only to loopback/private addresses, HTTPS is refused). See [Vaultwarden and Bitwarden](CONFIGURATION.md#vaultwarden-and-bitwarden).
+   Restrict the file to its owner and the container group (default GID 1000):
+
+   ```bash
+   sudo chgrp 1000 apps/.env
+   chmod 0640 apps/.env
+   ```
+
+   Substitute your configured `APP_GID` if it differs from 1000. The container reads the group-readable file; only its owner and members of that group can read it. Then set `BW_API_URL` to the HTTP URL of your local `bw serve` API (e.g., `http://<local-ip>:8087`; it must resolve only to loopback/private addresses, HTTPS is refused). See [Vaultwarden and Bitwarden](CONFIGURATION.md#vaultwarden-and-bitwarden).
+
+   When using an image release that includes Yily, add `YILY_READ_TOKEN` to this host-side file with a secure editor. Do not put the PAT in the project-root Compose `.env`; the mounted app config is read directly by the daemon. Set the Yily server URL and environment ID in onboarding or Settings. The installer does not prompt for the PAT.
 
 3. Optionally, create a root `.env` with the compose variables - all of them have defaults, the file is optional: `TZ` (daemon calendar dates and cron schedules, default `UTC`), `BC_UI_PORT` (published UI port, default `8766`), `NTFY_HOST` (push server for the ntfy notifications, default `https://ntfy.sh`), `NTFY_BASE_URL` (LAN-absolute deep links, with the bundled ntfy), `NTFY_TOKEN` (optional access token for an authenticated push server), `GITHUB_TOKEN` (optional fine-grained PAT that unlocks the recipe editor's Contribute / Push one-click PR flow), `APP_UID`/`APP_GID` (container user).
 
@@ -174,6 +183,14 @@ For an API on the Docker host, use `http://host.docker.internal:8087` if its
 actual listening port is 8087. `127.0.0.1` inside the daemon container refers
 to that container. Set `BW_API_HOST` only if the API requires a different HTTP
 Host header; see [vault transport](vault_transport.md).
+
+Keep `apps/.env` readable only by its owner and the daemon's primary group:
+`sudo chgrp 1000 apps/.env && chmod 0640 apps/.env` (substitute the configured
+`APP_GID` if it differs from 1000). For Yily, add the read-only
+`YILY_READ_TOKEN` to this file with a secure editor; configure the Yily URL and
+environment ID in Settings. Compose mounts the file read-only and the daemon
+loads it directly, so the PAT does not need to be passed through Compose's
+root `.env` or `environment:` mapping.
 
 The default container UID/GID is `1000:1000`. Give that identity write access
 to the five new data directories (the fifth, `apps/recipes`, is the user

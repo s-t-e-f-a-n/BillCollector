@@ -19,14 +19,16 @@
 #      container user ownership (sudo is used only when that identity is
 #      neither yours nor root)
 #   4. fetches apps/.env.example from the repository to apps/.env and sets
-#      BW_API_URL (asked, or the BW_API_URL environment variable)
+#      BW_API_URL (asked, or the BW_API_URL environment variable); protects
+#      the file so only its owner and the container group can read it
 #   5. fetches docker/chromium-seccomp.json and docker-compose.published.yml
 #      (saved as docker-compose.yml) from the repository
 #   6. starts the daemon (`docker compose up -d`) and waits for /_alive
 #
 # Re-runs are idempotent: an existing apps/.env or docker-compose.yml is
 # never overwritten, existing folders are kept, and the daemon is recreated
-# in place.
+# in place. The app config permissions and container group are reconciled on
+# every run without changing the file contents.
 #
 # Overrides: APP_UID / APP_GID (container user), BW_API_URL, BC_UI_PORT
 # (published UI port, default 8766), BC_INSTALL_REPO_RAW (raw base URL of
@@ -114,7 +116,8 @@ fi
 REPO_RAW="${BC_INSTALL_REPO_RAW:-https://raw.githubusercontent.com/s-t-e-f-a-n/BillCollector/main}"
 
 # Fill the BW_API_URL line of apps/.env (prompt or environment). A configured
-# file is never touched; only the unfetched or still-placeholder file is.
+# file's contents are never touched; only the unfetched or still-placeholder
+# file is updated.
 fill_bw_api_url() {
     if [ -z "${BW_API_URL:-}" ]; then
         ask BW_API_URL "BW_API_URL - the HTTP URL of your local 'bw serve' (e.g. http://192.168.1.10:8087): " ""
@@ -132,9 +135,6 @@ fill_bw_api_url() {
         fi
     done < apps/.env > "$tmp"
     mv "$tmp" apps/.env
-    # mktemp creates the temp file 0600; the container user must be able to
-    # read the mounted config, whatever the installer ran as.
-    chmod 644 apps/.env
 }
 
 if [ ! -e apps/.env ]; then
@@ -150,6 +150,22 @@ elif grep -q '^BW_API_URL=<' apps/.env; then
 else
     echo "[INFO] apps/.env already exists - keeping it as is."
 fi
+
+# The daemon runs as APP_UID:APP_GID and reads this bind-mounted file. Keep
+# the current owner as the editor, grant the container group read access, and
+# remove access for everyone else. This applies to pre-existing files too;
+# their contents are unchanged.
+if [ "$(id -u)" -ne 0 ] && [ ! -O apps/.env ]; then
+    command -v sudo >/dev/null 2>&1 || die "apps/.env is not owned by the current user; sudo is required to set its container-readable permissions."
+    SUDO="sudo"
+fi
+if ! $SUDO chgrp "$APP_GID" apps/.env; then
+    die "could not set apps/.env group to container GID ${APP_GID}; check ownership or run the installer with sudo."
+fi
+if ! $SUDO chmod 0640 apps/.env; then
+    die "could not restrict apps/.env permissions to 0640."
+fi
+echo "[INFO] apps/.env is readable by its owner and container GID ${APP_GID}; world access is disabled."
 
 # --- seccomp profile + compose file ----------------------------------------
 
@@ -196,3 +212,4 @@ echo ""
 echo "  1. Open http://<this-host>:${UI_PORT}/ in a browser"
 echo "  2. Set the UI password on the first start"
 echo "  3. Walk the onboarding wizard (vault, tasks, first run)"
+echo "  4. When your image release includes Yily, add YILY_READ_TOKEN to apps/.env with a secure editor, then configure the Yily URL and environment in Settings. The installer never prompts for or prints the PAT."

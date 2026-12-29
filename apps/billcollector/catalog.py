@@ -168,9 +168,9 @@ def verified_age(entry: dict) -> tuple[str | None, bool]:
 
     ``verified_at`` is the entry's ``YYYY-MM-DD`` date (``None`` when the
     key is missing or not a date); ``stale`` is True when that date is
-    more than :data:`VERIFIED_STALE_DAYS` days in the past. Missing and
-    invalid values both yield ``(None, False)`` - a recipe without
-    evidence is simply unverified, not stale."""
+    more than :data:`VERIFIED_STALE_DAYS` days in the past in the daemon's
+    local date zone. Missing and invalid values both yield ``(None, False)`` -
+    a recipe without evidence is simply unverified, not stale."""
     value = entry.get("verified_at")
     if not isinstance(value, str):
         return None, False
@@ -178,7 +178,7 @@ def verified_age(entry: dict) -> tuple[str | None, bool]:
         when = datetime.strptime(value.strip(), "%Y-%m-%d")
     except ValueError:
         return None, False
-    age_days = (datetime.now(timezone.utc).date() - when.date()).days
+    age_days = (datetime.now().date() - when.date()).days
     return when.strftime("%Y-%m-%d"), age_days > VERIFIED_STALE_DAYS
 
 

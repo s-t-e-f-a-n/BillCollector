@@ -12,7 +12,7 @@ pattern, cf. ``test_bc_notify.py``). Each test gets a fresh temp DB
 import hashlib
 import json
 import sys
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -648,12 +648,22 @@ def test_verified_age_fresh_is_not_stale():
     assert catalog.verified_age({"verified_at": recent}) == (recent, False)
 
 
-def test_verified_age_stale_past_the_threshold():
-    stale_date = (datetime.now().date() - timedelta(
+def test_verified_age_stale_past_the_threshold(monkeypatch):
+    local_now = datetime(2026, 6, 30, 23, 30)
+    utc_now = datetime(2026, 7, 1, 0, 30, tzinfo=timezone.utc)
+
+    class FixedDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return utc_now if tz is not None else local_now
+
+    monkeypatch.setattr(catalog, "datetime", FixedDateTime)
+    today = local_now.date()
+    stale_date = (today - timedelta(
         days=catalog.VERIFIED_STALE_DAYS + 1)).strftime("%Y-%m-%d")
     assert catalog.verified_age({"verified_at": stale_date}) == \
         (stale_date, True)
     # Exactly at the threshold it is still fresh (strictly older wins).
-    boundary = (datetime.now().date() - timedelta(
+    boundary = (today - timedelta(
         days=catalog.VERIFIED_STALE_DAYS)).strftime("%Y-%m-%d")
     assert catalog.verified_age({"verified_at": boundary}) == (boundary, False)

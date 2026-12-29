@@ -107,12 +107,13 @@ from fastapi import Request
 from nicegui import ui
 from nicegui.core import get_loop
 
-from .. import catalog, config, gitcommit, iso_countries, recipe_yaml
+from .. import catalog, config, doctor, gitcommit, iso_countries, recipe_yaml
 from .. import recipes as recipe_mod
 from .. import version as bc_version
 from ..control import ControlClient, ControlError
 from ..db import Database
 from ..login import validate_success
+from ..locators import extract_locator_prefix, prepare_probe_candidate
 from ..orchestrator import Orchestrator
 from ..recipes import (apply_candidate_to_step, is_goto_contract_error,
                         load_recipe, parse_steps, prepend_goto_step,
@@ -1545,6 +1546,14 @@ def register_recipe_editor(db: Database, orchestrator: Orchestrator) -> None:
                 elif not panel["candidates"]:
                     repair_hint = ("No candidate elements in the pause "
                                    "context; edit the YAML below.")
+        ai_panel_eligible = bool(
+            panel is not None
+            and panel["context"] is not None
+            and panel["reason"] in ("step_failed", "download_failed")
+            and target_step_no is not None
+            and repair_run is not None
+            and run_state(repair_run, control_sock_alive(repair_run)) == "waiting"
+        )
 
         def on_use(candidate: dict, *, locator_override: dict | None = None) -> None:
             """The candidate row's **Use** (M3 S2.3, decision 7): the
@@ -1590,10 +1599,11 @@ def register_recipe_editor(db: Database, orchestrator: Orchestrator) -> None:
                           type="warning")
                 return
             try:
+                locator = prepare_probe_candidate(candidate["locator"])
                 payload = await asyncio.to_thread(
                     send_action, run_row["control_sock"], "locator_test",
-                    locator=candidate["locator"])
-            except ControlError as e:
+                    locator=locator)
+            except (ControlError, ValueError) as e:
                 result_label.set_text(f"test failed: {e}")
                 result_label.classes(replace="text-sm text-slate-400")
                 return
@@ -1622,7 +1632,11 @@ def register_recipe_editor(db: Database, orchestrator: Orchestrator) -> None:
                 if row_el is not None:
                     row_el.classes(remove="opacity-50")
 
+        retry_btn = None
+        retry_state = {"used": False, "busy": False}
+
         def _render_failure_panel() -> None:
+            nonlocal retry_btn
             live = run_state(repair_run, control_sock_alive(repair_run)) \
                 == "waiting"
             step_no = panel["step_number"]
@@ -1675,6 +1689,15 @@ def register_recipe_editor(db: Database, orchestrator: Orchestrator) -> None:
                 if repair_hint:
                     ui.label(repair_hint).classes("text-slate-400") \
                         .mark("recipe-repair-hint")
+                if panel["reason"] == "login_failed" and live:
+                    retry_btn = ui.button(
+                        "Retry once", icon="replay") \
+                        .props("no-caps dense outline color=warning") \
+                        .mark("recipe-retry-login")
+                    with retry_btn:
+                        ui.tooltip(
+                            "One explicitly confirmed retry; budget and "
+                            "portal idempotency are not guaranteed")
                 cand_rows: list[tuple] = []
                 show_all_state = {"open": False}
                 primary_cands, footer_cands = _rank_and_group_candidates(
@@ -1908,6 +1931,46 @@ def register_recipe_editor(db: Database, orchestrator: Orchestrator) -> None:
                 result_label = ui.label().mark("recipe-result")
                 warnings_box = ui.column().classes("w-full gap-1") \
                     .mark("recipe-warnings")
+                ai_state = {
+                    "active": False,
+                    "proposal_current": False,
+                    "busy": False,
+                    "generation": 0,
+                    "recipe_valid": False,
+                    "probes_valid": False,
+                    "locators": [],
+                    "pause_context": None,
+                    "control_sock": None,
+                    "setting_editor": False,
+                }
+                try:
+                    ai_settings = config.llm_settings(db)
+                    ai_config_error = None
+                except ValueError as error:
+                    ai_settings = None
+                    ai_config_error = str(error)
+                ai_evidence = ui.label(
+                    "AI evidence on Ask AI: current recipe + pause text/DOM "
+                    "only; no screenshot. External endpoints receive this "
+                    "evidence; use a local/LAN endpoint for sensitive portals."
+                ).classes("text-xs text-slate-400").mark("recipe-ai-evidence")
+                ai_evidence.visible = ai_panel_eligible
+                ai_review = ui.card().classes(
+                    "w-full border border-slate-700 bg-sky-500/5"
+                ).mark("recipe-ai-review")
+                with ai_review:
+                    ai_explanation = ui.label("").classes(
+                        "text-sm text-slate-200").mark("recipe-ai-explanation")
+                    ai_diff = ui.textarea(value="").props(
+                        "readonly outlined autogrow").classes(
+                        "w-full font-mono text-xs").mark("recipe-ai-diff")
+                    ai_reprobe = ui.button(
+                        "Re-run probes", icon="science") \
+                        .props("no-caps dense outline color=primary") \
+                        .mark("recipe-ai-reprobe")
+                    ai_probe_box = ui.column().classes(
+                        "w-full gap-1").mark("recipe-ai-probes")
+                ai_review.visible = False
                 # The goto-first repair offer (Step 8): shown only while
                 # the gate fails with the goto contract error.
                 goto_card = ui.card().classes(
@@ -1934,6 +1997,22 @@ def register_recipe_editor(db: Database, orchestrator: Orchestrator) -> None:
                             .mark("recipe-goto-prepend")
                 goto_card.visible = False
                 with ui.row().classes("gap-2 items-center flex-wrap"):
+                    adapt_login_btn = ui.button(
+                        "Adapt login", icon="account_circle") \
+                        .props("no-caps dense outline color=primary") \
+                        .mark("recipe-adapt-login")
+                    adapt_login_btn.visible = path.exists()
+                    adapt_login_btn.on(
+                        "click", lambda: ui.navigate.to(f"/login-adapt/{service}"))
+                    ask_btn = ui.button(
+                        "Ask AI", icon="auto_awesome") \
+                        .props("no-caps dense outline color=primary") \
+                        .mark("recipe-ask-ai")
+                    with ask_btn:
+                        ui.tooltip(
+                            "On-demand proposal only; review the diff and "
+                            "verify every proposed locator before resuming")
+                    ask_btn.visible = ai_panel_eligible
                     validate_btn = ui.button("Validate", icon="check_circle") \
                         .props("no-caps").mark("recipe-validate")
                     with validate_btn:
@@ -1948,6 +2027,318 @@ def register_recipe_editor(db: Database, orchestrator: Orchestrator) -> None:
                             "Save & Resume Run", icon=ACTION_ICONS["resume"],
                         ).props("no-caps color=positive") \
                             .mark("recipe-save-resume")
+                    ai_evidence_default = ai_evidence.text
+
+                    def _ai_show_evidence(text, *, error=False):
+                        ai_evidence.set_text(text)
+                        ai_evidence.classes(replace=(
+                            "text-xs text-rose-400" if error
+                            else "text-xs text-slate-400"))
+
+                    def _update_ai_gate():
+                        configured = bool(
+                            ai_settings is not None
+                            and ai_settings["url"]
+                            and ai_settings["model"]
+                            and ai_config_error is None
+                        )
+                        ask_btn.set_enabled(
+                            ai_panel_eligible and configured
+                            and not ai_state["busy"])
+                        ai_reprobe.set_enabled(
+                            ai_state["active"] and not ai_state["busy"])
+                        ready = (ai_state["proposal_current"]
+                                 and ai_state["recipe_valid"]
+                                 and ai_state["probes_valid"])
+                        if save_resume_btn is not None:
+                            save_resume_btn.set_enabled(
+                                not ai_state["busy"]
+                                and (not ai_state["active"] or ready))
+                        if retry_btn is not None:
+                            retry_btn.set_enabled(
+                                not retry_state["used"]
+                                and not retry_state["busy"]
+                                and not ai_state["busy"]
+                                and (not ai_state["active"] or ready))
+
+                    def _clear_ai_probes(reason):
+                        ai_state["generation"] += 1
+                        ai_state["recipe_valid"] = False
+                        ai_state["probes_valid"] = False
+                        ai_state["locators"] = []
+                        if ai_state["busy"]:
+                            ai_state["busy"] = False
+                            editor.enable()
+                        ai_probe_box.clear()
+                        if reason:
+                            with ai_probe_box:
+                                ui.label(reason).classes(
+                                    "text-xs text-slate-400") \
+                                    .mark("recipe-ai-probe-status")
+                        _update_ai_gate()
+
+                    def _reset_ai(reason):
+                        ai_state["proposal_current"] = False
+                        _clear_ai_probes(reason)
+                        ai_review.visible = False
+                        ai_diff.value = ""
+                        ai_explanation.set_text("")
+                        _ai_show_evidence(reason or ai_evidence_default)
+
+                    def _ensure_ai_run_current():
+                        row = db.get_run(run_id)
+                        current = bool(
+                            row is not None
+                            and row["control_sock"] == ai_state["control_sock"]
+                            and (row["pause_context"] or "")
+                            == (ai_state["pause_context"] or "")
+                            and run_state(row, control_sock_alive(row)) == "waiting"
+                        )
+                        if not current:
+                            _reset_ai(
+                                "Run or pause context changed; ask AI again")
+                            return None
+                        return row
+
+                    def _on_editor_change(_e=None):
+                        expected = ai_state.get("expected_editor_value")
+                        if expected is not None and editor.value == expected:
+                            ai_state["expected_editor_value"] = None
+                            return
+                        ai_state["expected_editor_value"] = None
+                        if ai_state["active"]:
+                            _clear_ai_probes(
+                                "Editor changed; re-run probes before resuming")
+
+                    def _set_editor_text(text):
+                        ai_state["expected_editor_value"] = text
+                        editor.value = text
+
+                    def _ai_target_candidate(document):
+                        target, error = doctor._find_target(
+                            document, service, panel["step_number"],
+                            panel["reason"])
+                        if error:
+                            raise ValueError(error)
+                        prefix = extract_locator_prefix(
+                            target["step"].get("methods") or [])
+                        return {"methods": prefix}
+
+                    async def _probe_ai_locators(_e=None):
+                        if not ai_state["active"] or ai_state["busy"]:
+                            return
+                        row = _ensure_ai_run_current()
+                        if row is None:
+                            return
+                        _clear_ai_probes("Probing the current proposal…")
+                        generation = ai_state["generation"]
+                        ai_state["busy"] = True
+                        editor.disable()
+                        _update_ai_gate()
+                        try:
+                            ok, error, document = validate_recipe(editor.value)
+                            ai_state["recipe_valid"] = ok
+                            if not ok:
+                                raise ValueError(error)
+                            candidate = _ai_target_candidate(document)
+                            payload = await asyncio.to_thread(
+                                send_action, row["control_sock"],
+                                "locator_test", locator=candidate)
+                            if generation != ai_state["generation"]:
+                                return
+                            if _ensure_ai_run_current() is None:
+                                return
+                            matches = payload.get("matches")
+                            visible = payload.get("visible")
+                            ai_probe_box.clear()
+                            if (type(matches) is int and matches == 1
+                                    and visible is True):
+                                ai_state["locators"] = [candidate]
+                                ai_state["probes_valid"] = True
+                                with ai_probe_box:
+                                    ui.label(
+                                        "Locator 1: exactly one visible match"
+                                    ).classes("text-xs text-emerald-400") \
+                                        .mark("recipe-ai-probe-1")
+                                set_result(
+                                    "Proposed locator verified; review the "
+                                    "diff, then Save & Resume.", True)
+                            else:
+                                ai_state["locators"] = []
+                                ai_state["probes_valid"] = False
+                                with ai_probe_box:
+                                    ui.label(
+                                        f"Locator 1: expected exactly one "
+                                        f"visible match (matches={matches}, "
+                                        f"visible={visible})"
+                                    ).classes("text-xs text-rose-400") \
+                                        .mark("recipe-ai-probe-1")
+                                set_result(
+                                    "Save & Resume is locked until every "
+                                    "proposed locator has exactly one visible "
+                                    "match.", False)
+                        except (ControlError, ValueError) as error:
+                            if generation != ai_state["generation"]:
+                                return
+                            ai_state["locators"] = []
+                            ai_state["probes_valid"] = False
+                            ai_probe_box.clear()
+                            with ai_probe_box:
+                                ui.label(f"Probe failed: {error}").classes(
+                                    "text-xs text-rose-400") \
+                                    .mark("recipe-ai-probe-error")
+                            set_result(f"Probe failed: {error}", False)
+                        finally:
+                            if generation == ai_state["generation"]:
+                                ai_state["busy"] = False
+                                editor.enable()
+                                _update_ai_gate()
+
+                    async def on_ask_ai(_e=None):
+                        nonlocal ai_settings, ai_config_error
+                        if ai_state["busy"]:
+                            return
+                        try:
+                            ai_settings = config.llm_settings(db)
+                            ai_config_error = None
+                        except ValueError as error:
+                            ai_settings = None
+                            ai_config_error = str(error)
+                            _ai_show_evidence(str(error), error=True)
+                            _update_ai_gate()
+                            return
+                        if not ai_settings["url"] or not ai_settings["model"]:
+                            _ai_show_evidence(
+                                "Configure LLM base URL and model in Settings "
+                                "before using Ask AI.", error=True)
+                            _update_ai_gate()
+                            return
+                        row = db.get_run(run_id)
+                        if (not ai_panel_eligible or row is None
+                                or not row["control_sock"]
+                                or run_state(row, control_sock_alive(row))
+                                != "waiting"):
+                            _reset_ai(
+                                "Open a live step or download pause before "
+                                "using Ask AI.")
+                            return
+                        try:
+                            pause_ctx = json.loads(row["pause_context"] or "")
+                            if not isinstance(pause_ctx, dict):
+                                raise ValueError(
+                                    "pause context must be a JSON object")
+                            image_url = None
+                            evidence_text = ai_evidence_default
+                            if ai_settings["vision"]:
+                                try:
+                                    image_url = doctor.vision_image_url(pause_ctx)
+                                    if image_url is None:
+                                        raise ValueError(
+                                            "pause has no screenshot data")
+                                    doctor.validate_vision_endpoint(
+                                        ai_settings["url"])
+                                    evidence_text = (
+                                        "AI evidence: recipe + pause text/DOM "
+                                        "+ screenshot. Endpoint validated "
+                                        "local/LAN; screenshot will be sent."
+                                    )
+                                except ValueError as error:
+                                    image_url = None
+                                    evidence_text = (
+                                        "AI evidence: recipe + pause text/DOM "
+                                        f"only; screenshot not sent ({error})."
+                                    )
+                            ai_state["evidence_text"] = evidence_text
+                            _ai_show_evidence(
+                                evidence_text,
+                                error=bool(ai_settings["vision"])
+                                and image_url is None,
+                            )
+                            api_key = doctor.resolve_llm_api_key(
+                                db, ai_settings["key_source"])
+                        except ValueError as error:
+                            _ai_show_evidence(str(error), error=True)
+                            set_result(str(error), False)
+                            return
+                        _clear_ai_probes("Contacting the configured LLM…")
+                        generation = ai_state["generation"]
+                        ai_state["busy"] = True
+                        ai_state["pause_context"] = row["pause_context"] or ""
+                        ai_state["control_sock"] = row["control_sock"]
+                        editor.disable()
+                        _update_ai_gate()
+                        proceed_to_probe = False
+                        try:
+                            result = await asyncio.wait_for(
+                                asyncio.to_thread(
+                                    doctor.propose_fix,
+                                    service,
+                                    editor.value,
+                                    pause_ctx,
+                                    llm_url=ai_settings["url"],
+                                    llm_model=ai_settings["model"],
+                                    llm_api_key=api_key,
+                                    timeout=ai_settings["timeout"],
+                                    recipe_name=save_path.name,
+                                    image_url=image_url,
+                                ),
+                                timeout=ai_settings["timeout"] + 5,
+                            )
+                            if generation != ai_state["generation"]:
+                                return
+                            if not result["ok"]:
+                                message = result["error"] or "AI proposal failed"
+                                set_result(message, False)
+                                _ai_show_evidence(message, error=True)
+                                return
+                            if result["fix_type"] == "none":
+                                set_result(
+                                    result["explanation"]
+                                    or "No restricted AI fix is available.",
+                                    False,
+                                )
+                                return
+                            _set_editor_text(result["new_text"])
+                            ai_state["active"] = True
+                            ai_state["proposal_current"] = True
+                            ai_state["recipe_valid"] = True
+                            ai_explanation.set_text(
+                                result["explanation"] or "AI proposal")
+                            ai_diff.value = result["diff"]
+                            ai_review.visible = True
+                            _ai_show_evidence(
+                                ai_state.get("evidence_text")
+                                or ai_evidence_default)
+                            set_result(
+                                "AI proposal loaded; verifying the proposed "
+                                "locator…", True)
+                            refresh_contribute(editor.value)
+                            proceed_to_probe = True
+                        except TimeoutError:
+                            if generation == ai_state["generation"]:
+                                message = (
+                                    "AI request timed out; the recipe was not "
+                                    "changed")
+                                set_result(message, False)
+                                _ai_show_evidence(message, error=True)
+                        except (ControlError, ValueError) as error:
+                            if generation == ai_state["generation"]:
+                                set_result(f"AI failed: {error}", False)
+                                _ai_show_evidence(str(error), error=True)
+                        finally:
+                            if generation == ai_state["generation"]:
+                                ai_state["busy"] = False
+                                editor.enable()
+                                _update_ai_gate()
+                        if proceed_to_probe:
+                            await _probe_ai_locators()
+
+                    editor.on_value_change(_on_editor_change)
+                    ask_btn.on("click", on_ask_ai)
+                    ai_reprobe.on("click", _probe_ai_locators)
+                    if ai_config_error:
+                        _ai_show_evidence(ai_config_error, error=True)
+                    _update_ai_gate()
                     service_tasks = [
                         t for t in db.list_tasks() if t["service"] == service
                     ]
@@ -2362,6 +2753,9 @@ def register_recipe_editor(db: Database, orchestrator: Orchestrator) -> None:
         def on_validate(_e=None) -> None:
             ok, error, data = validate_recipe(editor.value)
             set_result("Valid." if ok else error, ok)
+            if ai_state["active"]:
+                ai_state["recipe_valid"] = ok
+                _update_ai_gate()
             render_warnings(data if ok else None)
             refresh_contribute(editor.value)
             show_goto_repair(not ok and is_goto_contract_error(error))
@@ -2399,7 +2793,7 @@ def register_recipe_editor(db: Database, orchestrator: Orchestrator) -> None:
         def build_run_section() -> None:
             run_section.clear()
 
-        def on_save(_e=None) -> bool:
+        def on_save(_e=None, *, preserve_ai=False) -> bool:
             """Save = validate -> save_recipe (the local recipe file only;
             it never commits - publishing is the explicit quality-gated
             Contribute / Push action). Validation failure writes nothing."""
@@ -2419,24 +2813,182 @@ def register_recipe_editor(db: Database, orchestrator: Orchestrator) -> None:
                 ui.notify(error, type="negative")
                 return False
             set_result(f"Saved {save_path.name}.", True)
+            if not preserve_ai and ai_state["active"]:
+                _clear_ai_probes(
+                    "Recipe saved; re-run probes before Save & Resume")
             build_run_section()
             refresh_contribute(None)
             return True
 
         async def on_save_and_resume(_e=None) -> None:
-            if not on_save():
+            if ai_state["active"]:
+                if (ai_state["busy"] or not ai_state["proposal_current"]
+                        or not ai_state["recipe_valid"]
+                        or not ai_state["probes_valid"]
+                        or not ai_state["locators"]):
+                    set_result(
+                        "Validate and verify every proposed locator before "
+                        "Save & Resume.", False)
+                    return
+                if _ensure_ai_run_current() is None:
+                    return
+            if not on_save(preserve_ai=ai_state["active"]):
                 return
             if repair_run is None or not repair_run["control_sock"]:
                 return
-            try:
-                await asyncio.to_thread(
-                    send_action, repair_run["control_sock"], "resume")
-            except ControlError as e:
-                ui.notify(f"Saved, but resume failed: {e}", type="warning")
-                return
+            if ai_state["active"]:
+                row = _ensure_ai_run_current()
+                if row is None:
+                    return
+                try:
+                    expected_hash = recipe_mod.recipe_file_sha256(save_path)
+                    await asyncio.to_thread(
+                        send_action, row["control_sock"], "resume_verified",
+                        expected_recipe_sha256=expected_hash,
+                        locators=ai_state["locators"])
+                except (ControlError, OSError, ValueError) as e:
+                    _clear_ai_probes(
+                        "Verified resume was rejected; re-run probes")
+                    ui.notify(
+                        f"Saved, but verified resume failed: {e}",
+                        type="warning")
+                    return
+            else:
+                try:
+                    await asyncio.to_thread(
+                        send_action, repair_run["control_sock"], "resume")
+                except ControlError as e:
+                    ui.notify(f"Saved, but resume failed: {e}", type="warning")
+                    return
             ui.notify("Saved and resumed run")
             ui.navigate.to(f"/runs/{repair_run['id']}")
 
+        async def on_retry_login(_e=None) -> None:
+            if retry_btn is None or retry_state["busy"] or ai_state["busy"]:
+                return
+            if retry_state["used"]:
+                set_result("Retry once was already used for this run", False)
+                return
+
+            def _current(row):
+                return bool(
+                    row is not None
+                    and row["control_sock"] == repair_run["control_sock"]
+                    and (row["pause_context"] or "")
+                    == (repair_run["pause_context"] or "")
+                    and run_state(row, control_sock_alive(row)) == "waiting"
+                )
+
+            row = db.get_run(run_id)
+            if not _current(row):
+                retry_btn.set_enabled(False)
+                set_result("Run or pause context changed; retry is unavailable", False)
+                return
+            if ai_state["active"]:
+                if (not ai_state["proposal_current"]
+                        or not ai_state["recipe_valid"]
+                        or not ai_state["probes_valid"]
+                        or not ai_state["locators"]):
+                    set_result(
+                        "Validate and verify every proposed locator before "
+                        "Retry once.", False)
+                    return
+                if _ensure_ai_run_current() is None:
+                    return
+            try:
+                active_text = save_path.read_text(encoding="utf-8")
+            except OSError as error:
+                set_result(str(error), False)
+                return
+            dialog_editor_value = editor.value
+            diff = "\n".join(difflib.unified_diff(
+                active_text.splitlines(), dialog_editor_value.splitlines(),
+                fromfile="a/active.yaml", tofile="b/editor.yaml", lineterm=""))
+            task = db.get_task(repair_run["task_id"])
+            warning = (
+                f"Login failures used: {task['login_failures']} / "
+                f"{task['login_failure_limit']}. The remaining budget is an "
+                "estimate, not a guarantee. BillCollector cannot prove portal "
+                "idempotency: this retry may duplicate the login action or "
+                "contribute to account lockout."
+            )
+            if task["login_pending_run_id"] is not None:
+                warning += (" Another run may own an unresolved attempt; the "
+                            "runner will enforce ownership and budget.")
+            dialog = ui.dialog().mark("recipe-retry-dialog")
+            with dialog, ui.card():
+                ui.label("Retry login once?").classes("text-h6")
+                ui.label(warning).classes(
+                    "text-sm text-amber-300").mark("recipe-retry-warning")
+                ui.label(
+                    "Exactly one retry is allowed for this run. After any "
+                    "failure, the rest of the run is verify-only."
+                ).classes("text-xs text-slate-400").mark("recipe-retry-budget")
+                ui.textarea(value=diff).props(
+                    "readonly outlined autogrow").classes(
+                    "w-full font-mono text-xs").mark("recipe-retry-diff")
+                with ui.row().classes("gap-2"):
+                    ui.button("Cancel", on_click=lambda: dialog.close()) \
+                        .props("no-caps dense flat").mark("recipe-retry-cancel")
+                    confirm = ui.button(
+                        "Retry once", icon="replay") \
+                        .props("no-caps dense color=warning") \
+                        .mark("recipe-retry-login-confirm")
+
+            async def _confirm(_e=None) -> None:
+                dialog.close()
+                if retry_state["busy"]:
+                    return
+                if editor.value != dialog_editor_value:
+                    set_result("Editor changed; open Retry once again", False)
+                    return
+                retry_state["busy"] = True
+                _update_ai_gate()
+                try:
+                    if not on_save(preserve_ai=ai_state["active"]):
+                        return
+                    fresh = db.get_run(run_id)
+                    if not _current(fresh):
+                        set_result(
+                            "Run or pause context changed; retry is unavailable",
+                            False)
+                        return
+                    expected_hash = recipe_mod.recipe_file_sha256(save_path)
+                    response = await asyncio.to_thread(
+                        send_action, fresh["control_sock"], "resume_login",
+                        expected_recipe_sha256=expected_hash, mode="retry")
+                    if response.get("verified"):
+                        message = ("Retry submitted and login proven"
+                                   if response.get("submitted")
+                                   else "Login already proven; no retry submit needed")
+                        ui.notify(message, type="positive")
+                        ui.navigate.to(f"/runs/{run_id}")
+                    else:
+                        retry_state["used"] = True
+                        retry_btn.set_enabled(False)
+                        set_result(
+                            response.get("error") or "Retry was not proven", False)
+                except ControlError as error:
+                    response = getattr(error, "response", {}) or {}
+                    if response.get("outcome") == "login_blocked":
+                        ui.navigate.to(f"/runs/{run_id}")
+                    else:
+                        if (response.get("retry_used")
+                                or "already used" in str(error)):
+                            retry_state["used"] = True
+                            retry_btn.set_enabled(False)
+                        set_result(f"Retry failed: {error}", False)
+                except (OSError, ValueError) as error:
+                    set_result(f"Retry failed: {error}", False)
+                finally:
+                    retry_state["busy"] = False
+                    _update_ai_gate()
+
+            confirm.on("click", _confirm)
+            dialog.open()
+
+        if retry_btn is not None:
+            retry_btn.on("click", on_retry_login)
         validate_btn.on("click", on_validate)
         save_btn.on("click", on_save)
         if save_resume_btn is not None:

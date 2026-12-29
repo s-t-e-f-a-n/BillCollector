@@ -46,6 +46,7 @@ from .auth import get_session_secret, register_auth
 from .dashboard import register_dashboard
 from .downloads import register_downloads
 from .login import register_login_page
+from .login_adaptation import register_login_adaptation
 from .onboarding import register_onboarding
 from .recipe_list import register_recipe_index
 from .recipes import register_recipe_editor
@@ -178,6 +179,7 @@ def build_app(db: Database, orchestrator: Orchestrator,
     register_session(db, orchestrator)
     register_recipe_index(db)
     register_recipe_editor(db, orchestrator)
+    register_login_adaptation(db)
     register_downloads(db, orchestrator)
     register_settings(db)
     register_runfiles(nicegui_app)

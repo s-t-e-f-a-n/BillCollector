@@ -342,3 +342,33 @@ def fetch_credentials(api_url, service, user):
         "url": urls[0] if urls else None,
         "urls": urls,
     }
+
+
+def fetch_llm_api_key(api_url, item_name="BillCollector LLM"):
+    ok, state = bitwarden_api_check_status(api_url)
+    if not ok:
+        raise VaultAPIError("Vault status check failed")
+    if state != "unlocked":
+        raise VaultAPIError("Vault is locked")
+    try:
+        matches = _search_exact_items(api_url, item_name)
+        if len(matches) != 1:
+            raise VaultAPIError("Expected one exact vault item match")
+        item_id = matches[0]["id"]
+        if not isinstance(item_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", item_id):
+            raise ValueError
+        item = get_json(f"{api_url}/object/item/{item_id}")
+        detail = json.loads(item)
+        if (detail.get("success") is not True or detail["data"].get("id") != item_id
+                or detail["data"].get("name") != item_name):
+            raise ValueError
+    except (ValueError, TypeError, KeyError, AttributeError):
+        raise VaultAPIError("Invalid vault item response") from None
+    fields = [field for field in detail["data"].get("fields") or []
+              if isinstance(field, dict) and field.get("name") == "api_key"]
+    if len(fields) != 1:
+        raise VaultAPIError("Expected one non-empty api_key field")
+    value = fields[0].get("value")
+    if not isinstance(value, str) or not value.strip():
+        raise VaultAPIError("Expected one non-empty api_key field")
+    return value

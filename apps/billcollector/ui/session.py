@@ -93,6 +93,7 @@ from nicegui import ui
 from .. import config, display
 from ..control import ControlClient, ControlError
 from ..db import Database
+from ..locators import prepare_probe_candidate
 from ..recipes import load_recipe, parse_steps
 from ..runner import MANUAL_PROPOSAL_FILENAME
 from .auth import require_auth
@@ -1900,9 +1901,9 @@ def register_session(db: Database, orchestrator=None) -> None:
                                                         send_action,
                                                         run_row["control_sock"],
                                                         "locator_test",
-                                                        locator={"methods": c.get("methods") or []},
+                                                        locator=prepare_probe_candidate({"methods": c.get("methods") or []}),
                                                     )
-                                                except ControlError:
+                                                except (ControlError, ValueError):
                                                     lbl.set_text("probe failed")
                                                     append_review_evidence(run_id, {
                                                         "type": "test",

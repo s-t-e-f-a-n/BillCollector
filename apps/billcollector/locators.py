@@ -7,7 +7,81 @@ them (``count`` + ``is_visible``) so the UI can verify a candidate against
 the paused page without acting on it.
 """
 
+from . import recipe_safety
 from .interrupt import RunInterrupted
+
+PROBE_LOCATOR_METHODS = recipe_safety.LOCATOR_METHODS
+PROBE_CHAIN_METHODS = frozenset({
+    "first", "last", "nth", "filter", "get", "content_frame",
+    "frame_locator",
+})
+PROBE_METHODS = PROBE_LOCATOR_METHODS | PROBE_CHAIN_METHODS
+_TERMINAL_METHODS = ((recipe_safety.SAFETY_METHOD_ALLOWLIST - PROBE_METHODS)
+                     | recipe_safety.PLAYWRIGHT_RESERVED
+                     | recipe_safety.RESERVED_METHODS)
+
+
+def validate_probe_methods(methods):
+    if not isinstance(methods, list) or not methods:
+        raise ValueError("candidate methods must be a non-empty list")
+    names = []
+    for entry in methods:
+        if not isinstance(entry, dict):
+            raise ValueError("method entry must be a dict")
+        name = entry.get("method")
+        if not isinstance(name, str) or not name or name.startswith("_"):
+            raise ValueError("method entry has invalid method name")
+        arguments = entry.get("arguments")
+        if arguments is not None and not isinstance(arguments, list):
+            raise ValueError("method arguments must be a list")
+        if name not in PROBE_METHODS:
+            raise ValueError(f"method {name!r} is not allowed for read-only probes")
+        names.append(name)
+    if names[0] not in PROBE_LOCATOR_METHODS:
+        raise ValueError("probe chain must start with a locator method")
+    return methods
+
+
+def extract_locator_prefix(methods):
+    if not isinstance(methods, list) or not methods:
+        raise ValueError("candidate methods must be a non-empty list")
+    prefix = []
+    for entry in methods:
+        if not isinstance(entry, dict):
+            raise ValueError("method entry must be a dict")
+        name = entry.get("method")
+        if not isinstance(name, str) or not name or name.startswith("_"):
+            raise ValueError("method entry has invalid method name")
+        if name in PROBE_METHODS:
+            prefix.append(entry)
+            continue
+        if name in _TERMINAL_METHODS:
+            break
+        raise ValueError(f"method {name!r} is not allowed in a locator prefix")
+    return validate_probe_methods(prefix)
+
+
+def valid_locator_prefix(methods):
+    try:
+        validate_probe_methods(methods)
+        return True
+    except ValueError:
+        return False
+
+
+def prepare_probe_candidate(candidate):
+    if not isinstance(candidate, dict):
+        raise ValueError("candidate must be a dict")
+    has_type = "locatorType" in candidate and candidate.get("locatorType") is not None
+    has_methods = "methods" in candidate and candidate.get("methods") is not None
+    if has_type and has_methods:
+        raise ValueError("candidate cannot specify both locatorType and methods")
+    if has_methods:
+        return {"methods": extract_locator_prefix(candidate["methods"])}
+    if not has_type:
+        raise ValueError("candidate locatorType or methods is missing")
+    return candidate
+
 
 _GET_BY_TYPES = frozenset({
     "get_by_role",
@@ -19,7 +93,10 @@ _GET_BY_TYPES = frozenset({
 
 
 def _resolve_get_by_id(target, kwargs):
-    fn = getattr(target, "get_by_id", None)
+    try:
+        fn = target.get_by_id
+    except AttributeError:
+        fn = None
     if callable(fn):
         return fn(**kwargs)
     id_val = kwargs.get("id")
@@ -29,46 +106,69 @@ def _resolve_get_by_id(target, kwargs):
     return target.locator(f"[id='{escaped}']")
 
 
+def _arguments(entry):
+    arguments = entry.get("arguments")
+    if arguments is None:
+        arguments = []
+    if arguments and all(isinstance(argument, dict) for argument in arguments):
+        kwargs = {}
+        for argument in arguments:
+            kwargs.update(argument)
+        return [], kwargs
+    return arguments, {}
+
+
+def _property_or_call(attribute, args, kwargs, name):
+    if callable(attribute):
+        return attribute(*args, **kwargs)
+    if args or kwargs:
+        raise ValueError(f"property {name!r} does not accept arguments")
+    return attribute
+
+
 def _locator_from_methods(page, methods):
-    if not isinstance(methods, list) or not methods:
-        raise ValueError("candidate methods must be a non-empty list")
+    validate_probe_methods(methods)
     current = page
     for entry in methods:
-        if not isinstance(entry, dict):
-            raise ValueError("method entry must be a dict")
-        method_name = entry.get("method")
-        if not isinstance(method_name, str) or not method_name or method_name.startswith("_"):
-            raise ValueError("method entry has invalid method name")
-        arguments = entry.get("arguments")
-        if arguments is None:
-            arguments = []
-        if not isinstance(arguments, list):
-            raise ValueError("method arguments must be a list")
-        if method_name == "get_by_id":
-            if not all(isinstance(a, dict) for a in arguments):
+        name = entry["method"]
+        if name == "get_by_id":
+            arguments = entry.get("arguments") or []
+            if not all(isinstance(argument, dict) for argument in arguments):
                 raise ValueError("method arguments must be a list of dicts")
             kwargs = {}
-            for d in arguments:
-                kwargs.update(d)
+            for argument in arguments:
+                kwargs.update(argument)
             current = _resolve_get_by_id(current, kwargs)
             continue
-        attr = getattr(current, method_name, None)
-        if attr is None:
-            raise ValueError(f"unsupported method {method_name!r}")
-        if callable(attr):
-            if arguments and all(isinstance(a, dict) for a in arguments):
-                kwargs = {}
-                for d in arguments:
-                    kwargs.update(d)
-                current = attr(**kwargs)
-            elif not arguments:
-                current = attr()
-            else:
-                current = attr(*arguments)
-        else:
-            if arguments:
-                raise ValueError(f"property {method_name!r} does not accept arguments")
-            current = attr
+        args, kwargs = _arguments(entry)
+        if name == "locator":
+            current = current.locator(*args, **kwargs)
+        elif name == "get_by_role":
+            current = current.get_by_role(*args, **kwargs)
+        elif name == "get_by_label":
+            current = current.get_by_label(*args, **kwargs)
+        elif name == "get_by_text":
+            current = current.get_by_text(*args, **kwargs)
+        elif name == "get_by_title":
+            current = current.get_by_title(*args, **kwargs)
+        elif name == "get_by_placeholder":
+            current = current.get_by_placeholder(*args, **kwargs)
+        elif name == "get_by_test_id":
+            current = current.get_by_test_id(*args, **kwargs)
+        elif name == "first":
+            current = _property_or_call(current.first, args, kwargs, name)
+        elif name == "last":
+            current = _property_or_call(current.last, args, kwargs, name)
+        elif name == "nth":
+            current = current.nth(*args, **kwargs)
+        elif name == "filter":
+            current = current.filter(*args, **kwargs)
+        elif name == "get":
+            current = _property_or_call(current.get, args, kwargs, name)
+        elif name == "content_frame":
+            current = _property_or_call(current.content_frame, args, kwargs, name)
+        elif name == "frame_locator":
+            current = current.frame_locator(*args, **kwargs)
     return current
 
 
@@ -96,7 +196,13 @@ def locator_from_candidate(page, candidate):
     if locator_type == "get_by_id":
         return _resolve_get_by_id(page, arguments)
     if locator_type in _GET_BY_TYPES:
-        return getattr(page, locator_type)(**arguments)
+        if locator_type == "get_by_role":
+            return page.get_by_role(**arguments)
+        if locator_type == "get_by_text":
+            return page.get_by_text(**arguments)
+        if locator_type == "get_by_label":
+            return page.get_by_label(**arguments)
+        return page.get_by_title(**arguments)
     if locator_type == "locator":
         selector = arguments.get("selector")
         if not isinstance(selector, str) or not selector:

@@ -89,6 +89,11 @@ DEFAULT_SETTINGS = {
     "ntfy_topic": "",
     "download_dir": str(DOWNLOAD_DIR),
     "download_recovery_timeout_seconds": "300",
+    "llm_url": "",
+    "llm_model": "",
+    "llm_timeout_seconds": "120",
+    "llm_key_source": "environment",
+    "llm_vision_enabled": "false",
 }
 
 
@@ -149,6 +154,58 @@ def vault_settings(db) -> tuple[str, str]:
         return str(os.environ.get(env_name) or "").strip()
     return (resolve("vault_api_url", "BW_API_URL"),
             resolve("vault_api_host", "BW_API_HOST"))
+
+
+LLM_SETTING_ENV = {
+    "llm_url": ("BC_LLM_URL", ""),
+    "llm_model": ("BC_LLM_MODEL", ""),
+    "llm_timeout_seconds": (
+        "BC_LLM_TIMEOUT_SECONDS", DEFAULT_SETTINGS["llm_timeout_seconds"]),
+    "llm_key_source": (
+        "BC_LLM_KEY_SOURCE", DEFAULT_SETTINGS["llm_key_source"]),
+    "llm_vision_enabled": (
+        "BC_LLM_VISION_ENABLED", DEFAULT_SETTINGS["llm_vision_enabled"]),
+}
+
+
+def llm_setting_value(db, key: str) -> str:
+    env_name, default = LLM_SETTING_ENV[key]
+    value = db.get_setting(key)
+    if value is not None and str(value).strip():
+        return str(value).strip()
+    return str(os.environ.get(env_name) or default).strip()
+
+
+def setting_bool(value) -> bool:
+    if isinstance(value, bool):
+        return value
+    return str(value or "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def llm_settings(db, *, url=None, model=None) -> dict:
+    url = llm_setting_value(db, "llm_url") if url is None else str(url).strip()
+    model = (llm_setting_value(db, "llm_model")
+             if model is None else str(model).strip())
+    if bool(url) != bool(model):
+        raise ValueError("llm_url and llm_model must be set together")
+    timeout_text = llm_setting_value(db, "llm_timeout_seconds")
+    try:
+        timeout = int(timeout_text)
+    except ValueError:
+        raise ValueError("llm_timeout_seconds must be a positive integer") from None
+    if timeout <= 0:
+        raise ValueError("llm_timeout_seconds must be a positive integer")
+    key_source = llm_setting_value(db, "llm_key_source")
+    if key_source not in {"environment", "vault"}:
+        raise ValueError("llm_key_source must be environment or vault")
+    vision = setting_bool(llm_setting_value(db, "llm_vision_enabled"))
+    return {
+        "url": url,
+        "model": model,
+        "timeout": timeout,
+        "key_source": key_source,
+        "vision": vision,
+    }
 
 
 def chromium_args() -> list[str]:

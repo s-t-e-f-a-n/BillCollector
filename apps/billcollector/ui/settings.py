@@ -24,7 +24,10 @@ item 1: four tabs, one Save per tab).
   (empty = the built-in official-repo URL), and the
   ``recipe_contribute_repo`` field (the Git PR target for the recipe
   editor's Contribute / Push; empty = derived from the catalog URL)
-- **Display & System** - the **Display** card (``display_start``)
+- **Display & System** - the **AI assistance** card (``llm_url``,
+  ``llm_model``, ``llm_timeout_seconds``, ``llm_key_source`` and the
+  opt-in ``llm_vision_enabled`` switch), the **Display** card
+  (``display_start``)
   and the **Security** card (the UI password change, bcrypt hash, with its
   confirm field and its own **Change password** action; a separate
   transaction, not covered by the tab's Save)
@@ -69,7 +72,8 @@ from .theme import pill
 # (key, label, kind, hint): one entry per daemon setting. ``kind``
 # drives the input element and the validation: ``text`` (non-empty),
 # ``optional_text`` (empty allowed), ``int`` (positive integer),
-# ``password`` (any value, empty allowed). The hints render below the
+# ``password`` (any value, empty allowed), ``select`` (closed value set),
+# and ``bool`` (normalized ``true``/``false``). The hints render below the
 # input (``text-xs`` muted); the vault hints are replaced by the
 # effective environment value when the field is empty.
 FIELDS = (
@@ -89,6 +93,19 @@ FIELDS = (
      "Takes effect on the next daemon start."),
     ("display_start", "Display start", "int", ""),
     ("download_dir", "Download directory", "text", ""),
+    ("llm_url", "LLM base URL", "optional_text",
+     "Empty: AI assistance is off. OpenAI-compatible URL; BC_LLM_URL is "
+     "used when unset."),
+    ("llm_model", "LLM model", "optional_text",
+     "Required together with the base URL; BC_LLM_MODEL is used when unset."),
+    ("llm_timeout_seconds", "LLM timeout (seconds)", "int",
+     "Positive request timeout; default 120 seconds."),
+    ("llm_key_source", "LLM API key source", "select",
+     "Environment reads BC_LLM_API_KEY at use time. Vault reads the "
+     "BillCollector LLM item's api_key field. Keys are never stored here."),
+    ("llm_vision_enabled", "Enable LLM screenshots", "bool",
+     "Off by default. Screenshot evidence requires a validated local/LAN "
+     "endpoint; cloud endpoints remain text/DOM only."),
     ("vault_api_url", "Vault API URL", "optional_text",
      "Empty: use the BW_API_URL environment value."),
     ("vault_api_host", "Vault API host", "optional_text",
@@ -118,7 +135,8 @@ TAB_FIELDS = {
                 "manual_session_deadline_seconds", "max_concurrency"),
     "vault": ("vault_api_url", "vault_api_host", "download_dir"),
     "catalog": ("recipe_catalog_url", "recipe_contribute_repo"),
-    "system": ("display_start",),
+    "system": ("display_start", "llm_url", "llm_model",
+               "llm_timeout_seconds", "llm_key_source", "llm_vision_enabled"),
 }
 
 # The tabs whose fields change the setup check's targets (vault URL,
@@ -145,6 +163,19 @@ def _validate(key: str, kind: str, value):
     (the caller surfaces the error and writes nothing). ``optional_text``
     accepts the empty value (clearing a field falls back to the
     environment); required ``text`` does not."""
+    if kind == "select":
+        text = str(value or "").strip()
+        allowed = {"llm_key_source": {"environment", "vault"}}.get(key, set())
+        return text if text in allowed else None
+    if kind == "bool":
+        if isinstance(value, bool):
+            return "true" if value else "false"
+        text = str(value or "").strip().lower()
+        if text in {"1", "true", "yes", "on"}:
+            return "true"
+        if text in {"", "0", "false", "no", "off"}:
+            return "false"
+        return None
     if kind == "int":
         try:
             number = int(str(value).strip())
@@ -182,7 +213,7 @@ def register_settings(db: Database) -> None:
         controls: dict = {}
 
         def field_row(label: str, key: str, kind: str, hint: str,
-                      restart: bool = False):
+                      restart: bool = False, current=None):
             """One field row: the label (``w-48``) + the input (``w-72``)
             + the hint line below the input (``text-xs``, muted).
             ``restart`` adds the amber ``Restart required`` badge next
@@ -192,14 +223,24 @@ def register_settings(db: Database) -> None:
                 ui.label(label).classes("w-48 shrink-0 pt-3")
                 with ui.column().classes("gap-1"):
                     with ui.row().classes("items-center gap-2"):
-                        if kind == "password":
+                        stored = db.get_setting(key) if current is None else current
+                        if kind == "select":
+                            control = ui.select(
+                                ["environment", "vault"],
+                                value=stored or "environment") \
+                                .classes("w-72").mark(f"set-{key}")
+                        elif kind == "bool":
+                            control = ui.checkbox(
+                                value=config.setting_bool(stored)) \
+                                .classes("w-72").mark(f"set-{key}")
+                        elif kind == "password":
                             control = ui.input(
-                                value=db.get_setting(key) or "") \
+                                value=stored or "") \
                                 .props("type=password").classes("w-72") \
                                 .mark(f"set-{key}")
                         else:
                             control = ui.input(
-                                value=db.get_setting(key) or "") \
+                                value=stored or "") \
                                 .classes("w-72").mark(f"set-{key}")
                         if restart:
                             ui.label("Restart required").classes(
@@ -235,6 +276,11 @@ def register_settings(db: Database) -> None:
                             invalid.append(key)
                         else:
                             values[key] = stored
+                    if tab_key == "system" and bool(
+                            values.get("llm_url")) != bool(values.get("llm_model")):
+                        for key in ("llm_url", "llm_model"):
+                            if key not in invalid:
+                                invalid.append(key)
                     if invalid:
                         ui.notify(f"invalid: {', '.join(invalid)}",
                                   type="negative")
@@ -427,6 +473,18 @@ def register_settings(db: Database) -> None:
             # ---- Display & System ------------------------------------------
             with ui.tab_panel("system").classes("p-0"):
                 with ui.column().classes("w-full gap-6"):
+                    with ui.card().classes("w-full"):
+                        ui.label("AI assistance").classes(
+                            "text-subtitle1")
+                        with ui.column().classes("w-full gap-4"):
+                            for key in ("llm_url", "llm_model",
+                                        "llm_timeout_seconds", "llm_key_source",
+                                        "llm_vision_enabled"):
+                                k, label, kind, hint = _field_spec(key)
+                                controls[key] = field_row(
+                                    label, k, kind, hint,
+                                    current=config.llm_setting_value(db, k))
+
                     with ui.card().classes("w-full"):
                         ui.label("Display").classes("text-subtitle1")
                         with ui.column().classes("w-full gap-4"):

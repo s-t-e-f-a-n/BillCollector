@@ -43,6 +43,7 @@ normally), and a flag set while a portal pause is active takes effect
 at the next boundary after the resume.
 """
 
+import copy
 import fcntl
 import json
 import logging
@@ -316,6 +317,7 @@ class _RunContext:
         self.pause_count = 0
         self.last_pause_context = None
         self.last_pause_deadline = None
+        self._login_retry_used = False
 
 
 def _ensure_logging():
@@ -2499,6 +2501,37 @@ def _reload_service_steps(ctx, service_name):
     return None
 
 
+def _verified_step(ctx, service_name, step_number):
+    verified = getattr(ctx, "_verified_resume", None)
+    if verified is None:
+        return None
+    for service in verified["document"].get("services") or []:
+        if service.get("serviceName") != service_name:
+            continue
+        for candidate in service.get("steps") or []:
+            if candidate.get("step") == step_number:
+                return copy.deepcopy(candidate)
+    return None
+
+
+def _verified_service_steps(ctx, service_name):
+    verified = getattr(ctx, "_verified_resume", None)
+    if verified is None:
+        return None
+    for service in verified["document"].get("services") or []:
+        if service.get("serviceName") == service_name:
+            steps = sorted(service.get("steps") or [],
+                           key=lambda item: item.get("step", 0))
+            return copy.deepcopy(steps)
+    return None
+
+
+def _resume_step(ctx, service_name, step_number):
+    if getattr(ctx, "_verified_resume", None) is not None:
+        return _verified_step(ctx, service_name, step_number)
+    return _reload_step(ctx, service_name, step_number)
+
+
 def _execute_step_with_pause(ctx, step, service_name):
     """Execute one top-level step under the C5 pause loop.
 
@@ -2526,21 +2559,24 @@ def _execute_step_with_pause(ctx, step, service_name):
                                         "Fix the page (or repair the recipe), then resume.")
             candidate = _failing_locator_candidate(step)
             locator_probe = None if candidate is None else probe(ctx.page, candidate)
+            ctx._pause_service_name = service_name
             outcome = pause_loop(ctx, "step_failed", prompt, step_action_json, error,
                                   step.get("step", 0), locator_probe=locator_probe)
             if outcome == "resume":
                 ctx._pause_reloaded = True
-                fresh = _reload_step(ctx, service_name, step.get("step", 0))
+                verified = getattr(ctx, "_verified_resume", None) is not None
+                fresh = _resume_step(ctx, service_name, step.get("step", 0))
                 if fresh is not None:
                     step = fresh
+                elif verified:
+                    raise StepAbortError("verified resume target is missing")
                 continue
             raise PauseOutcomeAbort(outcome) from e
 
 
-def _execute_login(ctx, step):
+def _execute_login(ctx, step, service_name=None):
     """One durable transaction; each phase submits once, resume only verifies."""
-    options = login_options(step)
-    locator = _locator_for(ctx.page, process_argument(options["success"], ctx.bcs))
+    service_name = service_name or ctx.bcs.service
     for entry in step.get('methods', []):
         if entry.get('method') == 'login':
             validate_credential_arguments('login', entry.get('arguments', []))
@@ -2552,13 +2588,26 @@ def _execute_login(ctx, step):
         ctx.native_login_proven = True
         return True
 
-    def proven(timeout):
-        try:
-            locator.wait_for(state="visible", timeout=timeout)
-        except PlaywrightTimeoutError:
-            return False
-        return record_proof()
+    def make_proven(for_step):
+        options = login_options(for_step)
+        locator = _locator_for(
+            ctx.page, process_argument(options["success"], ctx.bcs))
 
+        def proven(timeout):
+            try:
+                locator.wait_for(state="visible", timeout=timeout)
+            except PlaywrightTimeoutError:
+                return False
+            return record_proof()
+
+        return options, proven
+
+    def execute_retry(for_step, parent_number):
+        _execute_step(ctx, for_step, parent_step=parent_number,
+                      single_attempt=True)
+
+    options, proven = make_proven(step)
+    locator = _locator_for(ctx.page, process_argument(options["success"], ctx.bcs))
     if proven(options["session_timeout_ms"]):
         return
     phases = options["phases"]
@@ -2618,6 +2667,9 @@ def _execute_login(ctx, step):
     if settle_attempt(ctx.db, ctx.task["id"], ctx.run_id):
         raise StepAbortError("Login attempt limit reached; task blocked")
     while True:
+        ctx._pause_service_name = service_name
+        ctx._login_proof_factory = make_proven
+        ctx._login_retry_executor = execute_retry
         outcome = pause_loop(
             ctx, "login_failed",
             "Login not proven. Complete it manually, then resume to verify. "
@@ -2625,6 +2677,10 @@ def _execute_login(ctx, step):
             None, "login_not_proven", step["step"])
         if outcome != "resume":
             raise PauseOutcomeAbort(outcome)
+        verified = getattr(ctx, "_verified_login_resume", None)
+        if verified is not None:
+            ctx._verified_login_resume = None
+            return
         if proven(options["timeout_ms"]):
             return
 
@@ -2646,14 +2702,18 @@ def _handle_download_with_pause(ctx, step, service_name):
             else:
                 error = {"error": [failure_record(
                     "expect_download", category="download")]}
+            ctx._pause_service_name = service_name
             outcome = pause_loop(ctx, "download_failed", prompt,
                                   transform_step_to_json(step), error,
                                   step.get("step", 0))
             if outcome == "resume":
                 ctx._pause_reloaded = True
-                fresh = _reload_step(ctx, service_name, step.get("step", 0))
+                verified = getattr(ctx, "_verified_resume", None) is not None
+                fresh = _resume_step(ctx, service_name, step.get("step", 0))
                 if fresh is not None:
                     step = fresh
+                elif verified:
+                    raise StepAbortError("verified resume download target is missing")
                 continue
             raise PauseOutcomeAbort(outcome) from e
 
@@ -2749,7 +2809,7 @@ def _run_recipe(ctx, recipe):
                             step = steps[idx]
                             step_no = step.get("step", 0)
                     if is_login(step):
-                        _execute_login(ctx, step)
+                        _execute_login(ctx, step, service_name=service_name)
                         idx += 1
                         continue
                     wait_method = _wait_user_method(step)
@@ -2766,7 +2826,14 @@ def _run_recipe(ctx, recipe):
                         _handle_download_with_pause(ctx, step, service_name)
                     if getattr(ctx, "_pause_reloaded", False):
                         ctx._pause_reloaded = False
-                        fresh_steps = _reload_service_steps(ctx, service_name)
+                        verified = getattr(ctx, "_verified_resume", None) is not None
+                        if verified:
+                            fresh_steps = _verified_service_steps(ctx, service_name)
+                            ctx._verified_resume = None
+                            if fresh_steps is None:
+                                raise StepAbortError("verified resume service is missing")
+                        else:
+                            fresh_steps = _reload_service_steps(ctx, service_name)
                         if fresh_steps is not None:
                             steps[idx + 1:] = [
                                 s for s in fresh_steps

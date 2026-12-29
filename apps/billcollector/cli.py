@@ -54,12 +54,14 @@ def _build_parser() -> argparse.ArgumentParser:
                           help="read Run.pause_context from the local DB "
                                "by run id")
     p_doctor.add_argument("--llm-url", dest="llm_url",
-                          help="OpenAI-compatible base URL (default "
-                               "$BC_LLM_URL)")
+                          help="OpenAI-compatible base URL (default: "
+                               "Settings, then $BC_LLM_URL)")
     p_doctor.add_argument("--llm-model", dest="llm_model",
-                          help="model name (default $BC_LLM_MODEL)")
+                          help="model name (default: Settings, then "
+                               "$BC_LLM_MODEL)")
     p_doctor.add_argument("--llm-api-key", dest="llm_api_key",
-                          help="optional API key (default $BC_LLM_API_KEY)")
+                          help="optional API key (default: Settings key "
+                               "source; explicit empty disables auth)")
     p_doctor.add_argument("--prompt-file", dest="prompt_file",
                           help="write the prompt to this file and exit "
                                "(no LLM call)")
@@ -72,8 +74,9 @@ def _build_parser() -> argparse.ArgumentParser:
     p_doctor.add_argument("--apply", action="store_true",
                           help="write the proposed YAML to the recipe "
                                "file (validated, atomic)")
-    p_doctor.add_argument("--timeout", type=float, default=120,
-                          help="LLM request timeout in seconds")
+    p_doctor.add_argument("--timeout", type=float, default=None,
+                          help="LLM request timeout in seconds "
+                               "(default: Settings, 120 s)")
 
     return parser
 
@@ -150,19 +153,36 @@ def main(argv=None) -> int:
         # Lazy import: requests is only needed for the offline doctor.
         from . import doctor
 
+        try:
+            settings = config.llm_settings(
+                database, url=args.llm_url, model=args.llm_model)
+            llm_url = settings["url"]
+            llm_model = settings["model"]
+            if (args.llm_api_key is not None):
+                llm_api_key = args.llm_api_key
+            elif (llm_url and llm_model and not args.prompt_file
+                  and not args.llm_response):
+                llm_api_key = doctor.resolve_llm_api_key(
+                    database, settings["key_source"])
+            else:
+                llm_api_key = None
+        except ValueError as error:
+            print(f"doctor: {error}", file=sys.stderr)
+            return 2
         return doctor.run_doctor(
             args.service,
             pause=args.pause,
             from_run=args.from_run,
             db=database,
-            llm_url=args.llm_url or config.env("BC_LLM_URL", ""),
-            llm_model=args.llm_model or config.env("BC_LLM_MODEL", ""),
-            llm_api_key=args.llm_api_key or config.env("BC_LLM_API_KEY", ""),
+            llm_url=llm_url,
+            llm_model=llm_model,
+            llm_api_key=llm_api_key,
             prompt_file=args.prompt_file,
             llm_response=args.llm_response,
             out=args.out,
             apply=args.apply,
-            timeout=args.timeout,
+            timeout=(args.timeout if args.timeout is not None
+                     else settings["timeout"]),
         )
 
     return 2  # unreachable: subcommand dispatch is exhaustive

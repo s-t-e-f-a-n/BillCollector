@@ -14,11 +14,13 @@ stay complete, stable and small. Protocol changes need a version bump in
 """
 
 import base64
+import hashlib
 import json
 import logging
 from datetime import datetime, timedelta
+from pathlib import Path
 
-from . import config, notify
+from . import config, login_recovery, notify, recipes
 from .control import ControlServer
 from .interrupt import RunInterrupted
 from .locators import probe
@@ -205,6 +207,85 @@ def _require_element_number(value, name="n"):
     return value
 
 
+def _verified_recipe(ctx, expected_recipe_sha256):
+    if (not isinstance(expected_recipe_sha256, str)
+            or len(expected_recipe_sha256) != 64
+            or any(char not in "0123456789abcdef"
+                   for char in expected_recipe_sha256)):
+        raise ValueError("expected_recipe_sha256 must be 64 lowercase hex characters")
+    path = config.resolve_recipe_path(
+        login_recovery.task_value(ctx.task, "recipe_file"), ctx.task["service"])
+    try:
+        raw = Path(path).read_bytes()
+    except OSError:
+        raise ValueError("recipe reload failed") from None
+    actual = hashlib.sha256(raw).hexdigest()
+    if actual != expected_recipe_sha256:
+        raise ValueError("recipe hash mismatch")
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        raise ValueError("recipe is not valid UTF-8") from None
+    ok, error, document = recipes.validate_recipe(text)
+    if not ok:
+        raise ValueError(f"recipe validation failed: {error}")
+    return actual, document
+
+
+def _verify_resume_target(ctx, document):
+    reason = getattr(ctx, "_pause_reason", None)
+    if reason not in {"step_failed", "download_failed"}:
+        raise ValueError("verified resume is not available for this pause reason")
+    service_name = getattr(ctx, "_pause_service_name", ctx.task["service"])
+    step_number = getattr(ctx, "_pause_step_number", None)
+    if isinstance(step_number, bool) or not isinstance(step_number, int):
+        raise ValueError("verified resume requires a top-level step number")
+    services = [service for service in document.get("services") or []
+                if service.get("serviceName") == service_name]
+    if len(services) != 1:
+        raise ValueError("recipe service is missing or ambiguous")
+    matches = [step for step in services[0].get("steps") or []
+               if step.get("step") == step_number]
+    if len(matches) != 1:
+        raise ValueError("verified resume target is missing or ambiguous")
+    step = matches[0]
+    if reason == "step_failed":
+        if recipes._locator_prefix_len(step) <= 0:
+            raise ValueError("verified step target has no locator prefix")
+        return
+    methods = [entry.get("method") for entry in step.get("methods") or []
+               if isinstance(entry, dict)]
+    if "expect_download" not in methods:
+        raise ValueError("verified download target lost its expect_download wrapper")
+    children = [child for child in step.get("steps") or []
+                if isinstance(child, dict)]
+    if not any(recipes._locator_prefix_len(child) > 0 for child in children):
+        raise ValueError("verified download target has no nested locator prefix")
+
+
+def _verified_resume(ctx, expected_recipe_sha256, locators):
+    ctx._verified_resume = None
+    if not isinstance(locators, list) or not locators:
+        raise ValueError("locators must be a non-empty list")
+    actual, document = _verified_recipe(ctx, expected_recipe_sha256)
+    _verify_resume_target(ctx, document)
+    for index, candidate in enumerate(locators, start=1):
+        result = probe(ctx.page, candidate)
+        matches = result.get("matches")
+        if type(matches) is not int or matches != 1 or result.get("visible") is not True:
+            raise ValueError(
+                f"locator probe {index} did not return exactly one visible match")
+    try:
+        ctx.db.update_run(ctx.run_id, recipe_sha256=actual)
+    except Exception:
+        raise ValueError("run evidence update failed") from None
+    ctx._verified_resume = {
+        "document": document,
+        "recipe_sha256": actual,
+    }
+    return {"verified": True, "recipe_sha256": actual}
+
+
 def make_action_handlers(ctx):
     """The control-socket handler map of one paused run (decision:
     coordinate-based - every element action resolves ``n`` from a fresh
@@ -250,6 +331,12 @@ def make_action_handlers(ctx):
     def locator_test(locator):
         return probe(page, locator)
 
+    def resume_verified(expected_recipe_sha256, locators):
+        return _verified_resume(ctx, expected_recipe_sha256, locators)
+
+    def resume_login(expected_recipe_sha256, mode):
+        return login_recovery.resume_login(ctx, expected_recipe_sha256, mode)
+
     return {
         "screenshot": screenshot,
         "elements": elements,
@@ -259,6 +346,8 @@ def make_action_handlers(ctx):
         "press": press,
         "drag": drag,
         "locator_test": locator_test,
+        "resume_verified": resume_verified,
+        "resume_login": resume_login,
     }
 
 
@@ -335,7 +424,9 @@ def make_capture_action_handlers(capture):
 def pause_loop(ctx, reason, prompt, step_action_json, error, step_number=None,
                *, deadline_setting="pause_deadline_seconds",
                deadline_default=1800, notify_fn=None, handlers=None,
-               tick=None, locator_probe=None, candidates=None, elements=None):
+               tick=None, locator_probe=None, candidates=None, elements=None,
+               service_name=None, login_proof_factory=None,
+               login_retry_executor=None):
     """One pause: persist the context, push ntfy, serve the control socket.
 
     ``step_number`` is the failing step's recipe number, forwarded to the
@@ -356,8 +447,23 @@ def pause_loop(ctx, reason, prompt, step_action_json, error, step_number=None,
     attention"), ``handlers`` replaces the Copilot action map (the manual
     session serves the protocol v3 manual actions), and ``tick`` is called
     once per waiting-loop iteration for the capture-event pump and the
-    child-exit check and may return a terminal outcome string.
+    child-exit check and may return a terminal outcome string. ``service_name``
+    identifies the current recipe service for verified-resume target checks.
+    ``login_proof_factory`` supplies reloaded-block proof for resume_login.
+    ``login_retry_executor`` supplies guarded preparation/submit execution for
+    the Retry once state machine.
     """
+    ctx._verified_resume = None
+    ctx._verified_login_resume = None
+    ctx._login_proof_factory = (login_proof_factory or
+                                getattr(ctx, "_login_proof_factory", None))
+    ctx._login_retry_executor = (login_retry_executor or
+                                 getattr(ctx, "_login_retry_executor", None))
+    ctx._pause_reason = reason
+    ctx._pause_service_name = (service_name or
+                               getattr(ctx, "_pause_service_name",
+                                       ctx.task["service"]))
+    ctx._pause_step_number = step_number
     db = ctx.db
     deadline_seconds = int(db.get_setting(deadline_setting) or deadline_default)
     deadline_at = deadline_after(deadline_seconds)
@@ -384,6 +490,8 @@ def pause_loop(ctx, reason, prompt, step_action_json, error, step_number=None,
         logger.warning(f"Run {ctx.run_id} paused ({reason}): {prompt}")
         while True:
             server.poll(PAUSE_POLL_SECONDS)
+            if server.abort_outcome is not None:
+                return server.abort_outcome
             if server.resume_requested:
                 # The resume continues the run from this step boundary:
                 # restore the task status persist_pause flipped to

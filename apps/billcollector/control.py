@@ -6,10 +6,10 @@ client (the web UI's Copilot view, or a test harness) and the runner's
 waiting loop. The first field of every message is ``v`` (starts at 1);
 protocol changes need a version bump and a doc update.
 
-Protocol (v4):
-    request  {"v": 4, "action": <name>, "args": {...}}
-    response {"v": 4, "ok": true, ...payload}
-             {"v": 4, "ok": false, "error": "..."}
+Protocol (v5):
+    request  {"v": 5, "action": <name>, "args": {...}}
+    response {"v": 5, "ok": true, ...payload}
+             {"v": 5, "ok": false, "error": "..."}
 
 Actions:
     screenshot -> {"screenshot": <base64 PNG>}
@@ -21,6 +21,18 @@ Actions:
     drag       {n, dx, dy}   (relative mouse drag from element n)
     locator_test {locator: <candidate dict>}
                -> {"matches": int|null, "visible": bool|null}
+    resume_verified (v5) {expected_recipe_sha256: <64 lowercase hex>,
+                     locators: [<candidate dict>, ...]}
+               -> {"verified": true, "recipe_sha256": <hex>}
+                  (handler-backed: hash, recipe, target and every probe must
+                  pass; errors return ok:false and leave the pause active)
+    resume_login (v5) {expected_recipe_sha256: <64 lowercase hex>,
+                       mode: "verify" | "retry"}
+               -> {"verified": true, "recipe_sha256": <hex>, "mode": <mode>}
+                  (handler-backed: reload the sole single-phase login block;
+                  verify checks final proof only, never preparations/submit;
+                  retry performs one guarded attempt, settles failures at most
+                  once, and returns login_blocked on budget refusal)
     resume          (reserved: ends the pause, consumed by the runner)
     cancel          (reserved: aborts the run, consumed by the runner)
     review_proposal (reserved, v4: freezes capture and enters proposal_review)
@@ -59,7 +71,7 @@ from .interrupt import RunInterrupted
 
 logger = logging.getLogger(__name__)
 
-PROTOCOL_VERSION = 4
+PROTOCOL_VERSION = 5
 MAX_MESSAGE_BYTES = 4 * 1024 * 1024   # request and response cap
 CLIENT_TIMEOUT = 120                  # seconds; screenshots are big
 _READ_TIMEOUT = 60                    # seconds to receive one full request line
@@ -78,7 +90,9 @@ class ControlServer:
 
     def __init__(self, sock_path, handlers):
         """``handlers`` maps action name to a callable ``f(**args) -> dict``.
-        ``resume``, ``cancel``, and ``review_proposal`` are reserved and must not be in ``handlers``."""
+        ``resume``, ``cancel``, and ``review_proposal`` are reserved and must not be in ``handlers``.
+        ``resume_verified`` and ``resume_login`` are handler-backed: their handlers return ``verified: true``
+        only after all checks pass, which sets the same resume flag as ``resume``."""
         if "resume" in handlers or "cancel" in handlers or "review_proposal" in handlers:
             raise ValueError("resume, cancel, and review_proposal are reserved protocol actions")
         self.sock_path = str(sock_path)
@@ -86,6 +100,7 @@ class ControlServer:
         self.resume_requested = False
         self.cancel_requested = False
         self.review_requested = False
+        self.abort_outcome = None
         self._sock = None
 
     def start(self):
@@ -168,11 +183,29 @@ class ControlServer:
         except RunInterrupted:
             raise  # a shutdown signal during an action ends the run, not the request
         except Exception as e:
-            # A failed action is reported to the client; the pause stays active.
+            # A failed action is reported to the client; the pause stays active
+            # unless the exception carries an explicit terminal outcome.
             logger.warning(f"Control action {action} failed: {e}")
-            return {"v": PROTOCOL_VERSION, "ok": False, "error": f"{action} failed: {e}"}
+            outcome = getattr(e, "outcome", None)
+            if outcome is not None:
+                self.abort_outcome = outcome
+            response = {
+                "v": PROTOCOL_VERSION,
+                "ok": False,
+                "error": f"{action} failed: {e}",
+                "retry_used": getattr(e, "retry_used", False),
+            }
+            if outcome is not None:
+                response["outcome"] = outcome
+            return response
         if payload is None:
             payload = {}
+        if not isinstance(payload, dict):
+            return {"v": PROTOCOL_VERSION, "ok": False,
+                    "error": f"{action} returned a non-object payload"}
+        if (action in {"resume_verified", "resume_login"}
+                and payload.get("verified") is True):
+            self.resume_requested = True
         return {"v": PROTOCOL_VERSION, "ok": True, **payload}
 
     def close(self):
@@ -224,5 +257,7 @@ class ControlClient:
         finally:
             sock.close()
         if not isinstance(msg, dict) or not msg.get("ok", False):
-            raise ControlError(msg.get("error", "unknown control error") if isinstance(msg, dict) else "bad response")
+            error = ControlError(msg.get("error", "unknown control error") if isinstance(msg, dict) else "bad response")
+            error.response = msg
+            raise error
         return msg

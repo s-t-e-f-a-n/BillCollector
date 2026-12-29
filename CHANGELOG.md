@@ -16,6 +16,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Community profile: `CODE_OF_CONDUCT.md`, `SECURITY.md`, `ACCESSIBILITY.md`,
   a pull-request template, a recipe-request issue template and issue-template
   configuration (PR #93).
+- Generic credential-provider contract with Vaultwarden as the default first
+  adapter, exact `(service, user)` identity, full `uris` metadata with `uri`
+  retained only for first-URI compatibility, fail-closed recipe credential
+  origin checks, and scoped API Host transport (PR #95).
 - Opt-in AI recipe repair with restricted locator-prefix replacement and graceful-click insertion, minimal-diff review, current-target probes, and an AI-tainted editor gate that cannot bypass verified resume (#91).
 - AI assistance Settings with endpoint/model/timeout, environment-or-vault key sourcing, exact `BillCollector LLM` custom-field lookup, and no API keys stored in SQLite or logs (#91).
 - Single-phase legacy-login adaptation with sanitized analysis, deterministic phased-block assembly, hash-checked proposal artifacts, a dedicated two-state marker review page, and next-run-only activation (#92).

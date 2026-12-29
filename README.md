@@ -10,14 +10,14 @@
 - **Live run view** - every run is watchable live over noVNC in the browser, with the executing recipe step highlighted as the run advances.
 - **Pause and step in** - a run that fails pauses and asks for your help: solve the CAPTCHA, click the right element, repair the recipe in the editor, and resume.
 - **Recipe catalog + Contribute / Push** - verified maintainer and community recipes with run evidence; publish your own through the quality-gated one-click or copy-paste PR paths.
-- **Vaultwarden / Bitwarden integration** - login data is fetched at run time from your vault through the Bitwarden API and substituted into the browser session in memory.
+- **Credential-provider contract** - Vaultwarden / Bitwarden remains the default adapter, with a provider-neutral interface for future credential providers; login data is fetched at run time and substituted into the browser session in memory.
 - **Manual tasks** - for portals that cannot be automated: a user-driven browser session over noVNC, with optional capture that trains a recipe proposal.
 - **Optional ntfy notifications** - opt-in pushes with deep links to the live session; run your own push server in the same stack if you like.
 - **Docker** - a reference Compose service with a pinned seccomp profile, and a one-command installer for the published image.
 
 ## How it works
 
-Your server runs the BillCollector daemon (in Docker), which exposes a download folder to the server's file system. For each scheduled run, the daemon gets the secret login data from Vaultwarden via the Bitwarden API, drives a Chromium browser (via Playwright) through the service provider's online portal following the configured YAML recipes, and downloads the documents. Every step of every run is recorded in a local SQLite database (`apps/db/bc.db`) - the method chain that was executed, the interactive elements that were found, and the result - which makes failed runs diagnosable and is the foundation for the planned self-healing features.
+Your server runs the BillCollector daemon (in Docker), which exposes a download folder to the server's file system. For each scheduled run, the daemon gets the secret login data through the selected credential-provider adapter (Vaultwarden by default), drives a Chromium browser (via Playwright) through the service provider's online portal following the configured YAML recipes, and downloads the documents. Every step of every run is recorded in a local SQLite database (`apps/db/bc.db`) - the method chain that was executed, the interactive elements that were found, and the result - which makes failed runs diagnosable and is the foundation for the planned self-healing features.
 
 ![BillCollector Ecosystem](doc/BillCollector.svg)
 
@@ -38,6 +38,8 @@ Prerequisites (details in [doc/PREREQUISITES.md](doc/PREREQUISITES.md)):
 - A self-hosted Vaultwarden (or Bitwarden) vault with its `bw serve` API, unlocked.
 - Optionally, public HTTPS for account management: Duck DNS + Nginx Proxy Manager + Let's Encrypt.
 
+Vaultwarden is currently the only registered credential-provider adapter. The generic contract preserves its existing configuration and exact task identity while allowing future providers to be added without rewriting runner or UI call sites.
+
 Chromium's sandbox is required by the daemon: the reference Compose service includes a pinned seccomp profile (see [doc/CHROMIUM_SANDBOX.md](doc/CHROMIUM_SANDBOX.md)).
 
 Install (full walkthrough in [doc/QUICKSTART.md](doc/QUICKSTART.md)):
@@ -57,7 +59,7 @@ Install (full walkthrough in [doc/QUICKSTART.md](doc/QUICKSTART.md)):
   docker compose up -d --build
   ```
 
-First launch: open the UI (default `http://<your-host>:8766/`), walk the onboarding wizard (vault, tasks, first run - every step is skippable), and add a task from the dashboard. A failed or paused run? See [doc/TROUBLESHOOTING.md](doc/TROUBLESHOOTING.md).
+First launch: open the UI (default `http://<your-host>:8766/`), walk the onboarding wizard (credential provider, tasks, first run - every step is skippable), and add a task from the dashboard. A failed or paused run? See [doc/TROUBLESHOOTING.md](doc/TROUBLESHOOTING.md).
 
 ## Documentation
 
@@ -65,7 +67,7 @@ First launch: open the UI (default `http://<your-host>:8766/`), walk the onboard
 |---|---|
 | [doc/PREREQUISITES.md](doc/PREREQUISITES.md) | Docker, Vaultwarden, and the optional public-HTTPS setup (Duck DNS + Nginx Proxy Manager + Let's Encrypt). |
 | [doc/QUICKSTART.md](doc/QUICKSTART.md) | Install the daemon (published image or from source), start it, and check the first run. |
-| [doc/CONFIGURATION.md](doc/CONFIGURATION.md) | Daemon mode and environment variables, Vaultwarden/Bitwarden, the per-service config (INI, vault item, recipe), and ntfy notifications. |
+| [doc/CONFIGURATION.md](doc/CONFIGURATION.md) | Daemon mode and environment variables, the credential-provider contract, Vaultwarden/Bitwarden, the per-service config (INI, vault item, recipe), and ntfy notifications. |
 | [doc/WEB_UI.md](doc/WEB_UI.md) | What every UI page does: login, onboarding, dashboard, tasks, recipes, the live session, downloads, and settings. |
 | [doc/MANUAL_TASKS.md](doc/MANUAL_TASKS.md) | Manual-mode tasks: user-driven browser sessions over noVNC, and capture into recipe proposals. |
 | [doc/MIGRATION.md](doc/MIGRATION.md) | Moving a cron setup to the daemon, and the deprecated legacy batch mode. |

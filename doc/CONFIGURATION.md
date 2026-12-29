@@ -27,6 +27,10 @@ On the first start (while the task list is still empty), the `[Playwright]` sect
 
 The vault API can also be configured from the UI (the onboarding wizard's vault step or the Settings page, fields `vault_api_url` / `vault_api_host`): a non-empty Settings value wins over the environment, so a wrong URL can be fixed from the browser even though `apps/.env` is mounted read-only. An empty value falls back to the environment (legacy env-only deployments are unchanged).
 
+The daemon has one global credential provider (`credential_provider`, default `vaultwarden`). Onboarding, Settings, setup checks, automatic and manual runs, and recipe review use the selected adapter rather than embedding provider HTTP details in each caller. Future providers implement the same contract; Vaultwarden remains the first adapter and the deprecated batch path remains Vaultwarden-only. Task identity is still the exact stored `(service, user)` pair.
+
+Provider-backed credentials expose `uris` (every login URI) and retain `uri` only as the first-URI compatibility field. A provider may return an empty `uris` tuple at fetch time when its mapping makes URI metadata optional; that does not authorize recipe-driven credential input. Recipe `fill` and OTP `press` fail closed until the actual target frame matches a supplied URI under H-1. An independently validated recipe `goto` start URL does not relax that later check. Synthetic test mappings without provider metadata are outside the provider contract. Vaultwarden API URL/Host values are forwarded through scoped transport, so provider calls do not mutate process-wide `BW_API_URL` or `BW_API_HOST`; older direct/environment callers retain their legacy fallback.
+
 ### AI assistance (opt-in)
 
 **Settings → Display & System → AI assistance** configures the on-demand recipe-repair assistant:

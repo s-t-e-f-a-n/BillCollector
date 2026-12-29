@@ -56,9 +56,10 @@ shared interface (see [Shared interfaces](#shared-interfaces) below).
 
 ### Shared interfaces
 
-- The database schema, the control protocol, the recipe contract, and the exit
-  codes are shared interfaces. A change to any of them is agreed in an issue
-  before code; a PR that touches one references that issue.
+- The database schema, the control protocol, the recipe contract, the
+  credential-provider contract, and the exit codes are shared interfaces. A
+  change to any of them is agreed in an issue before code; a PR that touches
+  one references that issue.
 - The recipe contract includes the closed safety surface
   ([doc/RECIPE_METHODS.md](doc/RECIPE_METHODS.md) section 2): a recipe may
   name only the allowlisted Playwright methods, `press` sends only
@@ -66,6 +67,19 @@ shared interface (see [Shared interfaces](#shared-interfaces) below).
   and only `pdf`/`csv`/`xlsx`/`zip` downloads are archived. Expanding any of
   these sets is a contract change agreed in an issue — there is no
   per-recipe override.
+- The credential-provider contract (`apps/billcollector/secrets.py`) is shared
+  by automatic and manual runs, setup/onboarding, Settings, and recipe
+  login-URL/catalog review. Adapters preserve the exact stored
+  `(service, user)` identity and opaque provider context, expose every login
+  URI through `uris` with `uri` retained only as first-URI compatibility, and
+  fail recipe-driven credential input closed when origin metadata is absent.
+  Provider HTTP and naming details stay inside the adapter, and API URL/Host
+  values use scoped transport rather than process-wide environment mutation.
+  Core maintainers own the generic contract; adapter-specific compatibility
+  has a named maintainer. The deprecated batch path remains Vaultwarden-only
+  unless a new issue explicitly changes it. The current contract and its
+  H-1 amendment are tracked in
+  [issue #88](https://github.com/s-t-e-f-a-n/BillCollector/issues/88).
 
 ### Pull requests
 

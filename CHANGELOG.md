@@ -16,7 +16,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Community profile: `CODE_OF_CONDUCT.md`, `SECURITY.md`, `ACCESSIBILITY.md`,
   a pull-request template, a recipe-request issue template and issue-template
   configuration (PR #93).
-
 - Opt-in AI recipe repair with restricted locator-prefix replacement and graceful-click insertion, minimal-diff review, current-target probes, and an AI-tainted editor gate that cannot bypass verified resume (#91).
 - AI assistance Settings with endpoint/model/timeout, environment-or-vault key sourcing, exact `BillCollector LLM` custom-field lookup, and no API keys stored in SQLite or logs (#91).
 - Single-phase legacy-login adaptation with sanitized analysis, deterministic phased-block assembly, hash-checked proposal artifacts, a dedicated two-state marker review page, and next-run-only activation (#92).
@@ -27,6 +26,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Control protocol bumped to v5 with handler-backed `resume_verified`: raw-byte recipe hash validation, full recipe/login checks, exactly-one-visible probes, run-hash evidence update, and one validated snapshot for current-step, download, and tail resume. Ordinary resume behavior is unchanged; matched UI/runner versions are required (#91).
 - Protocol v5 also adds `resume_login` in `verify` mode: sole-single-phase target reload, reloaded-marker proof without preparations or submit, and evidence update (#91).
 - `resume_login` `retry` mode now implements one explicitly confirmed retry per run with early effective-budget checks, proof/hash checkpoints, fresh atomic reservation, at-most-once settlement, per-run lockout, and `login_blocked` budget aborts. Ordinary Resume remains verify-only (#92).
+
+### Fixed
+
+- Catalog evidence staleness now uses the daemon's local calendar date, matching `Run.started_at` and removing the local/UTC midnight boundary flake.
+- Baseline tests now assert the existing CLI and manual-status contracts and enumerate Git-tracked shipped recipes, so preserved untracked runtime YAMLs do not break the shipped-recipe inventory.
 
 ### Security
 

@@ -1,16 +1,13 @@
 # Phased login protection
 
-Candidate interface for [upstream issue #20](https://github.com/s-t-e-f-a-n/BillCollector/issues/20).
-This is a complete fork implementation candidate. Local proof and upstream
-contract acceptance are separate gates. It is not approved for deployment.
-The recipe and database interface were agreed in issue #20 (2026-10-22).
-The terminal-fill extension is a local candidate for issue #36. Maintainer
-agreement is pending for that extension.
+Current shipped baseline: phased login was agreed in [issue #20](https://github.com/s-t-e-f-a-n/BillCollector/issues/20) on 2026-10-22
+and closed as met on 2026-10-23; terminal fill was agreed in [issue #36](https://github.com/s-t-e-f-a-n/BillCollector/issues/36) on
+2026-10-27 and shipped on 2026-10-28. Deployment remains a separate authorization.
 AI adaptation/retry ([issue #92](https://github.com/s-t-e-f-a-n/BillCollector/issues/92)) and protocol v5
 ([issue #91](https://github.com/s-t-e-f-a-n/BillCollector/issues/91)) were agreed as written on 2026-12-27; tasks 2–13 are complete and release preparation is in progress on
 `dev` (**NO-GO until the intended commits land and the exact `dev` tip passes fresh validation and the approval/NAS gates**). Protocol v5, verified pause resume, single-phase adaptation review, login verify, and Retry once are implemented. Ordinary Resume remains verify-only; the sole exception is one explicitly confirmed Retry once per run under issue #92. All other no-resubmit rules below remain authoritative.
 
-## Candidate recipe
+## Recipe contract
 
 Navigate to the portal before the login block. An already visible success locator
 skips the whole block. Preparation supports locator chains ending in `fill` only.
@@ -89,8 +86,8 @@ submit:
 The current OTP resolves when the submit action runs, after reservation.
 The phase still needs its success locator. The final authenticated marker must
 follow any portal finalization after OTP acceptance. This also protects direct
-entry at the OTP phase. No database, control-protocol or exit-code change is
-needed. This extension is proposed in
+entry at the OTP phase. Terminal fill required no database, control-protocol or
+exit-code change; it was agreed and shipped under
 [issue #36](https://github.com/s-t-e-f-a-n/BillCollector/issues/36).
 
 ## Persistence and recovery
@@ -98,11 +95,11 @@ needed. This extension is proposed in
 The five additive Task fields are `login_failures`, `login_failure_limit`,
 `login_locked`, `login_pending_run_id` and `login_cycle_active`.
 The cycle marker survives a clear even when a limit of one leaves zero failures.
-Only session proof ends that cycle. Migration of an older candidate conservatively
-keeps a stored limit of one active until session proof, because its cleared and
-successful states were indistinguishable. Reservation increments and commits the
-budget before dispatch. A pending attempt is settled once on normal exit, runner
-failure, monitor finalization or orphan recovery. A crash without success proof
+Only session proof ends that cycle. Migration of an older pre-contract database
+conservatively keeps a stored limit of one active until session proof, because its
+cleared and successful states were indistinguishable. Reservation increments and
+commits the budget before dispatch. A pending attempt is settled once on normal exit,
+runner failure, monitor finalization or orphan recovery. A crash without success proof
 consumes that budget. A crash before dispatch can conservatively consume it too.
 
 The limit cannot increase during a consecutive-failure cycle. A new lower limit
@@ -113,9 +110,9 @@ and leaves only one attempt. Session proof resets the budget. Ordinary lifecycle
 status changes cannot clear a login block. Manual VNC/guided-browser submissions
 are outside the automatic counter and the UI states that limitation.
 
-## Implementation and acceptance plan
+## Implementation and acceptance evidence
 
-The implementation follows six steps:
+The shipped implementation is organized as follows:
 
 1. **Recipe validation** (`login.py`, schema, recipe editor): one top-level login
    transaction, explicit success locator, preparation fills, one submission per phase.
@@ -135,9 +132,9 @@ The implementation follows six steps:
    across a crash in the commit-to-send window. The daemon sends HTTP in a worker
    thread and awaits pending sends during shutdown without blocking its event loop.
    The runner sends synchronously. An empty UI base URL omits the task link.
-6. **Acceptance**: execute isolated tests, browser fixtures and historical
-   regression; inspect the semantic diff and pinned static checks; commit locally.
-   Upstream publication requires the issue #20 agreement and a fresh baseline.
+6. **Acceptance**: isolated tests, browser fixtures and historical regression,
+   with semantic-diff and pinned static checks. Issue #20 agreement preceded
+   implementation; upstream publication and deployment remain separate operations.
 
 ## Requirement-to-proof map
 
@@ -164,7 +161,7 @@ The implementation follows six steps:
 | Unsupported locator options fail before runtime | `test_unsupported_test_id_option_rejected_before_runtime` |
 | Finalized-attempt recovery preserves another active Run | `test_finalized_attempt_recovery_preserves_another_active_run` |
 | Limit-one clear survives restart and cannot raise the budget | `test_limit_one_clear_cannot_raise_budget_and_survives_restart` |
-| Prior candidate migration preserves a cleared limit-one budget | `test_migrate_prior_candidate_preserves_cleared_limit_one` |
+| Prior pre-contract migration preserves a cleared limit-one budget | `test_migrate_prior_candidate_preserves_cleared_limit_one` |
 | Pending login is distinct from blocked in task detail | `test_login_pending_is_distinct_from_blocked` |
 | Limit increase cannot bypass clear | `test_limit_cannot_increase_to_bypass_clear_budget` |
 | UI clear preserves profile and schedule | `test_login_clear_grants_one_attempt_and_preserves_configuration` |
@@ -186,11 +183,10 @@ This supports explicit ordered phases and requires a reliable, portal-specific
 success locator. Preparation fills must not trigger implicit submission. A stale
 or incorrect success locator cannot establish real authentication: recipe authors
 must verify that proof. Arbitrary manual VNC/browser submissions are not counted.
-The candidate phased contract still requires upstream agreement. The UI
+The phased contract and terminal-fill extension were agreed in issues #20/#36 and are shipped.
 AI adaptation/retry in issue #92 was agreed as written on 2026-12-27. Its only boundary change is one explicitly confirmed Retry once per run; all other no-resubmit rules remain unchanged.
-notification is best-effort, and a stopped older binary does not enforce the new
-block fields. These are explicit contract limits, not claims of provider lockout
-immunity.
+The UI notification is best-effort; a stopped older binary does not enforce the new block fields.
+These are explicit contract limits, not claims of provider lockout immunity.
 
 The first test attempt in d944151 contacted the default public ntfy transport;
 delivery was unknown. Tests were stopped. Resumed work forces isolated paths,

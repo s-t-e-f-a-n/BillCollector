@@ -216,7 +216,7 @@ curl --fail --silent --show-error http://127.0.0.1:8766/_alive
 
 Expected: the service starts and the health endpoint returns HTTP 200.
 This proves the daemon is alive. It does not prove vault access or collection.
-Open `http://127.0.0.1:8766/login` on the Docker host. Set the UI password.
+Open `http://127.0.0.1:8766/login` on the Docker host. If `BC_UI_PASSWORD` is unset, use the one-time `/login?setup=…` URL printed once in the daemon console (or paste its token), set the UI password, and sign in again.
 Finish onboarding:
 
 1. **Vault:** save the API URL and optional Host header, then use **Check**.
@@ -259,7 +259,7 @@ itself. Check the build's downloaded noVNC version when updating this client.
 
 ## First start (both paths)
 
-1. Open the published UI port in your browser (default `http://<your-host>:8766/`). The first start shows a set-password form (or seeds the password from `BC_UI_PASSWORD` in `apps/.env`); afterwards you sign in with that password.
+1. Open the published UI port in your browser (default `http://<your-host>:8766/`). Without `BC_UI_PASSWORD` in `apps/.env`, the daemon console prints a one-time `/login?setup=…` URL once; open it or paste its token into the first-start form, set the password, and sign in again. With `BC_UI_PASSWORD`, sign in directly. Non-loopback access also requires `BC_UI_ALLOWED_HOSTS` (and `BC_UI_ALLOWED_ORIGINS` behind a reverse proxy).
 
 2. Walk the **onboarding wizard** (every step is skippable - fix it later in Settings): check and save your vault API URL; review the imported tasks (or add a new one), verify their vault items (**Check vault items** names the exact item to create or rename), **Install** a missing recipe from the catalog where it lists the service (else note the manual-mode hint), and enable the tasks the daemon should run on schedule; run the first collection (**Run now** for the picked enabled task) or **Skip and run later**; then finish.
 

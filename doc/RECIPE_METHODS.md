@@ -90,7 +90,7 @@ as `evaluate` re-opened the whole sync API.
 | Locators | `locator`, `get_by_role`, `get_by_label`, `get_by_text`, `get_by_title`, `get_by_placeholder`, `get_by_test_id`, `get_by_id` (single string `id` argument; most stable rung, emitted first by the trainer) |
 | Chain-continuing | `first`, `last`, `nth`, `filter`, `get`, `content_frame`, `frame_locator` (a step's `methods:` list may chain a disambiguation rung such as `get_by_role` -> `filter(has_text=...)` -> `first`, as emitted by the trainer) |
 | Read-only | `count`, `is_visible`, `inner_text`, `text_content`, `get_attribute`, `input_value` |
-| Actions | `click`, `fill`, `press` (the `press` key is restricted to `Enter` and `Tab`) |
+| Actions | `click`, `fill`, `press` (the `press` key is restricted to `Enter`, `Tab` and exact `{{OTP}}`) |
 | Page-level | `goto`, `close` |
 
 Nine method names are **reserved**: the runner intercepts them before
@@ -164,7 +164,7 @@ pdf-inside check in `archives.py`, the `bourse_direct` boundary's
 | Layer | Where | Catches |
 |---|---|---|
 | Schema | `recipe-pw-schema.yaml`, the closed `playwrightMethod.method` enum | a method name outside the closed surface, at parse time (machine-checkable by the catalog CI) |
-| Python gate | `validate_safety_method_surface` + `validate_control_words` (`recipe_safety.py`), wired into `validate_recipe` (`recipes.py`) as the safety contract, error prefix `invalid safety contract: ` | a non-allowlisted method, a `press` key outside `Enter`/`Tab`, a locator target naming a blocklisted word - on every save, load and run-start (it holds on the doctor path too) |
+| Python gate | `validate_safety_method_surface` + `validate_control_words` (`recipe_safety.py`), wired into `validate_recipe` (`recipes.py`) as the safety contract, error prefix `invalid safety contract: ` | a non-allowlisted method, a `press` key outside `Enter`, `Tab` or exact `{{OTP}}`, a locator target naming a blocklisted word - on every save, load and run-start (it holds on the doctor path too) |
 | Runtime | the runner dispatch check (`runner.py`, before the `getattr` dispatch) and the `track_download` document-extension chokepoint (`downloads.py`) | a recipe that bypassed validation between gate and execution, and a download with a non-allowlisted extension |
 
 The guarantee these layers give is **mechanical**: a closed method
@@ -429,9 +429,7 @@ carrying it fails closed at batch dispatch).
 
 ## 4. Variables
 
-Supported placeholders (exact-string substitution of argument values,
-recursing into nested dicts and lists; every other string passes
-through unchanged):
+Supported placeholders:
 
 | placeholder | resolution |
 |---|---|
@@ -439,12 +437,20 @@ through unchanged):
 | `{{PASSWORD}}` | the task's password from the vault item |
 | `{{OTP}}` | a fresh TOTP fetched from the vault **at substitution time** (TOTP codes go stale; fallback: the run-start credential when the item has no TOTP or the fetch fails) |
 
-In the daemon (issue #26), placeholders expand inline inside any argument
-string, not only on exact match; a replacement value is never parsed a
-second time. Validation (F08, extended by issue #26) must therefore reject
-any `{{...}}` sequence that is neither a credential placeholder nor a
-supported date variable (see below) - including one embedded in a longer
-string, which would otherwise reach the portal unchanged.
+Credential placeholders are accepted only as the entire `value` of `fill`;
+`{{OTP}}` is also accepted as the entire `key` or positional key of `press`
+on a Frame or Locator target; Page-level OTP press is refused because the
+focused frame cannot be bound safely. Every other method/key, inline string,
+nested object and argument key is rejected at validation and dispatch. Before
+substitution, the actual target
+frame URL must match a vault item URI by scheme, effective port and exact host
+or eTLD+1; missing, malformed and non-matching metadata fails closed.
+
+Date variables expand inline inside argument strings, including nested lists
+and dictionaries. A replacement value is never parsed a second time.
+Validation rejects any `{{...}}` sequence that is neither an allowed
+credential sink nor a supported date variable (see below), including an
+unsupported sequence embedded in a longer string.
 
 ### Date variables (issue #26)
 
@@ -470,9 +476,8 @@ lists and dictionaries; dictionary keys are unchanged.
   stops daemon startup).
 - One instant is captured before browser launch and stays fixed through
   retries and interactive resume.
-- Credential placeholders also expand inline inside longer strings; a
-  replacement value is never parsed a second time (opaque), and an exact
-  `{{OTP}}` token may resolve to nothing when the item has no TOTP.
+- An exact `{{OTP}}` token may resolve to nothing when the item has no TOTP;
+  replacement values remain opaque and are never parsed a second time.
 - The daemon recipe editor and the run start share the same syntax
   validation (`validate_variable_recipe` in `apps/billcollector/variables.py`),
   so an invalid variable contract never reaches vault or browser access.
@@ -503,13 +508,19 @@ F08 and the R1 safety contract reject, before vault/browser access:
 - a `method` name that is not a reserved name (section 3) and not in
   the closed safety allowlist (section 2) - for ordinary steps; for
   login chains, a non-terminal method outside the section-3 locator set;
-- `press` with a key outside `Enter`/`Tab`, and a locator-target value
+- `press` with a key outside `Enter`, `Tab` or exact `{{OTP}}`, and a locator-target value
   naming a control-word blocklist entry (section 2);
 - `wait_user` argument violations: unknown argument names, and an
   `until` that is not a locator dict or has no recognized locator key
   (including unsupported locator arguments);
 - unsupported variables (any `{{...}}` sequence other than section 4,
-  including one embedded in a longer string).
+  including one embedded in a longer string);
+- a credential placeholder outside its exact `fill`/`press` sink, or a
+  credential input whose actual target frame origin does not match a vault
+  item URI;
+- a `goto` URL that is not HTTPS, uses userinfo, or targets a loopback,
+  link-local, private/reserved or local-hostname destination without the
+  explicit environment opt-ins.
 
 Report: every validation error must name the service (`serviceName`)
 and the step (`step` number) - plus the method name where applicable -
@@ -520,11 +531,11 @@ The offline recipe doctor can read a method-invalid recipe for repair. Its
 proposed output, editor saves and runner starts use full validation. Errors
 include recipe coordinates and fixed categories without argument values.
 
-Compatibility: the hardening keeps validating, unchanged, the seven
-shipped provider recipes (`1und1`, `buhl`, `datev`,
-`freenet_mobilfunk`, `kabeldeutschland`, `nuernberger`, `winsim`), the
-eight test recipes (`test*`), and the doc/SAFE_LOGIN.md candidate
-recipe.
+Compatibility: on 2026-12-29 all 15 recipes in the canonical external
+`billcollector-recipes` catalog pass the full gate with the default policy and
+no opt-ins. The repo's loopback test recipes pass with test-scoped policy
+monkeypatching and the explicit public-HTTP opt-in; production has no
+private-network opt-in. The `doc/SAFE_LOGIN.md` candidate uses HTTPS.
 
 ## 6. Versioning and change control
 

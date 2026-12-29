@@ -38,7 +38,7 @@ services:
         methods:
           - method: goto
             arguments:
-              - url: http://127.0.0.1:8787/
+              - url: https://portal.example.test/
       - step: 2
         methods:
           - method: login

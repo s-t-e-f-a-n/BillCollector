@@ -17,6 +17,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   a pull-request template, a recipe-request issue template and issue-template
   configuration (PR #93).
 
+### Security
+
+- Credential placeholders are restricted to exact `fill` values (OTP also as an exact `press` key on Frame/Locator targets), `goto` defaults to public HTTPS destinations, and credential input fails closed unless the actual target frame origin matches a vault item URI by scheme, effective port and exact host or eTLD+1. Daemon and legacy validation/dispatch share these gates; public HTTP requires explicit opt-in and private-network rejection has no production opt-in (loopback fixtures use test-scoped policy injection).
+- Catalog updates require an explicit diff review with vault-host warnings and write-time hash revalidation; the default catalog is pinned to a reviewed commit SHA, startup seeding is limited to pinned catalogs, and contribution validation runs only app-owned code in a scrubbed environment. Service/path validation and profile deletion are confined to their configured roots.
+- The UI adds a one-time first-start setup token, exact Host and Origin/Referer checks, per-client login backoff, POST-only logout, and session-secret rotation on password changes and logout.
+- noVNC upgrades require a valid Origin and UI session. Each run uses a fresh random RFB credential outside the served run tree, and browser permissions plus the X11 clipboard are cleared at run end.
+- Automatic, manual and legacy browsers share default-deny egress through a loopback proxy with DNS pinning, redirect/download revalidation and non-HTTP(S) refusal. Manual sessions launch `about:blank` and attach the barrier before the validated start URL; private-network rejection has no production opt-in.
+
 ## [v0.10.0] - 2026-12-27
 
 ### Added

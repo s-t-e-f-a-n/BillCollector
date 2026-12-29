@@ -29,7 +29,10 @@ recipe, without a rebuild:
 - **Naming.** Use the same convention as the built-in recipes:
   `recipe-pw__<serviceName>.yaml`, the service name lowercased with spaces
   replaced by underscores (service `ExampleMobile` ->
-  `apps/recipes/recipe-pw__examplemobile.yaml`).
+  `apps/recipes/recipe-pw__examplemobile.yaml`). Canonical catalog keys are
+  lowercase and match `^[a-z0-9_ -]+$`; generated path components enforce the
+  same character set after local display-name normalization. Separators,
+  traversal segments and other characters are rejected.
 - **Precedence.** At run time a file in the overlay wins over the built-in
   recipe of the same name (a shadow). A service with a file in neither place
   fails before vault or browser access, as today. Built-in recipes stay
@@ -63,8 +66,8 @@ entry.
 
 - **Mode A - one-click PR** (shown when a `GITHUB_TOKEN` is available
   and the target repo is resolvable): one click clones the repo, writes
-  the recipe file plus the `index.json` update, runs the repo's own
-  catalog validation, commits `recipe(<service>): add|update recipe`
+  the recipe file plus the `index.json` update, runs the app-owned catalog
+  validator against that data, commits `recipe(<service>): add|update recipe`
   with `BillCollector-Version` / `Recipe-Schema` / `Verified-At`
   trailers, pushes the branch `recipe/<service>-<YYYYMMDD>`, and opens
   the PR against the catalog's base branch (an open PR for that branch
@@ -73,6 +76,17 @@ entry.
   (with a ready-to-paste `index.json` entry and the recipe's
   `sha256`) and the sanitized recipe YAML, ready to paste into a manual
   PR.
+
+The pre-push validator is `apps/billcollector/catalog_gate.py`, not a script
+from the contribution clone. It runs with a scrubbed environment, trusted
+working directory and no network path; clone `tools/` and `sitecustomize.py`
+files are never executed. The recipes repository CI still has its separate
+`tools/validate_catalog.py` copy. Maintainers must keep index/hash/serviceName
+checks, optional keys, the ISO country list and the full recipe gate in sync.
+When the canonical checkout is available,
+`tests/test_bc_gitcommit.py::test_app_validator_matches_canonical_catalog_validator`
+compares both validators on positive and negative fixtures; otherwise that
+maintenance test skips explicitly.
 
 ### Getting write access (Mode A)
 
@@ -162,7 +176,8 @@ services:
 
 Use the closed method surface of the
 [method contract](RECIPE_METHODS.md#2-dispatch-model-the-playwright-surface) -
-the allowlisted methods only, and `press` restricted to `Enter` and `Tab` -
+the allowlisted methods only, and `press` restricted to `Enter`, `Tab` and an
+exact `{{OTP}}` key -
 not the full Playwright API: a version bump does not add methods to the
 surface. For example, `get_by_label` and `get_by_placeholder` take a `text`
 argument. `press` takes `key`, not `value`. A Page-level `click` requires
@@ -184,10 +199,16 @@ naming the service, step, method and - for control words - the argument
 key and the matched word, never the argument value.
 
 - **Methods.** Only the [allowlisted methods](RECIPE_METHODS.md#2-dispatch-model-the-playwright-surface)
-  run; `press` sends only `Enter` or `Tab`. `evaluate`, `route`,
+  run; `press` sends only `Enter`, `Tab` or an exact `{{OTP}}` key. `evaluate`, `route`,
   `keyboard`, `mouse`, `request` and the like are rejected - there is no
   arbitrary JavaScript, raw keyboard/mouse input or network
   interception.
+- **Navigation.** `goto` requires HTTPS and refuses loopback, link-local,
+  private/reserved addresses, `localhost` and `host.docker.internal`. Public
+  HTTP requires the explicit opt-in in
+  [Configuration](CONFIGURATION.md#environment-variables); private destinations
+  have no production opt-in. Loopback fixtures use test-scoped policy
+  monkeypatching only.
 - **Locator targets.** The targeting values of the locator methods must
   not name a dangerous control: the DE/EN/FR control-word blocklist
   (pay/zahlen/payer, transfer/überweisen/virement, delete/löschen/
@@ -225,13 +246,20 @@ code. Use a separate recipe or a deliberate manual checkpoint for a genuinely
 different portal flow. Never substitute a real TOTP secret into a committed
 example.
 
-On the current public baseline, use only exact credential values
-`'{{USERNAME}}'`, `'{{PASSWORD}}'` and `'{{OTP}}'`. Do not embed them into a
-larger string or rely on arbitrary-depth nested substitution. [PR #34](https://github.com/s-t-e-f-a-n/BillCollector/pull/34) defines
-runtime dates and recursive inline expansion; use them only after verifying
-that implementation in your installed revision. C3/F08 also adds earlier
-method/argument/variable rejection. Until integrated, a successful schema check
-is not proof that every method or placeholder will work.
+Credential placeholders `'{{USERNAME}}'`, `'{{PASSWORD}}'` and `'{{OTP}}'`
+are accepted only as the entire `value` of a `fill` argument; `{{OTP}}` is
+also accepted as the entire `key` (or positional key) of `press` on a Frame
+or Locator target. Page-level OTP press is refused because its focused frame
+cannot be bound safely. Inline
+strings, nested objects, argument keys, locators, prompts, `goto` URLs and all
+other sinks are rejected at validation and again at dispatch.
+
+Before a credential fill or OTP press, the runner resolves the actual target
+frame URL and requires a vault item URI with the same scheme and effective
+port and either the exact host or the same eTLD+1 (using an offline public
+suffix list). A missing, malformed or non-matching URI fails closed before
+credential substitution. Date variables may expand inline in argument values;
+replacement values are never parsed a second time.
 
 A `wait_user` step pauses before execution and is consumed on resume. Use a
 standalone step with a clear prompt. When you add `until`, prefer a tested

@@ -4,7 +4,9 @@ All pages require sign-in (a session cookie set on `/login`).
 
 ## Login
 
-The login page (`/login`): the one-time set-password form on a fresh start, then the password login.
+The login page (`/login`): on a fresh start without `BC_UI_PASSWORD`, the daemon console prints a one-time `/login?setup=…` URL once. Open that exact URL or paste its token into the setup form, set the password, then sign in again with the new password (the session secret is rotated and the old cookie is invalidated). Subsequent visits use the password login. Host and Origin/Referer allowlists protect the form and all other routes.
+
+Wrong passwords trigger per-client/per-account exponential backoff with jitter and a `Retry-After` header; a successful login resets the failure state. The shared header's **Sign out** button is a POST-only action that clears the session and rotates the secret, so replaying an older cookie does not restore access. Password changes likewise require a fresh login.
 
 ## Onboarding
 
@@ -33,11 +35,11 @@ The recipe list (`/recipes`) has one row per recipe file: the service name (link
 
 ## Session
 
-The session page (`/runs/<id>`) is the live view of one run (the ntfy deep-link target): while it runs, you watch the progress; while it is paused, you get the "Copilot" view - a screenshot, the numbered interactive elements, click/fill/press/drag actions, and Resume / Cancel - plus a noVNC tab that shows the actual browser window. A step that failed and paused also offers a Repair link into the recipe editor.
+The session page (`/runs/<id>`) is the live view of one run (the ntfy deep-link target): while it runs, you watch the progress; while it is paused, you get the "Copilot" view - a screenshot, the numbered interactive elements, click/fill/press/drag actions, and Resume / Cancel - plus a noVNC tab that shows the actual browser window. A step that failed and paused also offers a Repair link into the recipe editor. Each live run has a fresh random VNC password shown as text above the iframe on this authenticated page, never in the URL or a log; it and the mode-0600 auth file outside the served run tree are deleted at run end. Browser contexts have no clipboard permissions, and the X11 clipboard is cleared on run end.
 
 ## Recipe editor
 
-The recipe editor (`/recipes/<service>`) edits the YAML recipe with schema and method-chain validation (see [recipe method contract](RECIPE_METHODS.md)); **Save** writes the local recipe file and never commits (publishing is the explicit, quality-gated **Contribute / Push** action). The [Bourse Direct adapter boundary](BOURSE_DIRECT_ADAPTER.md) uses trusted catalog code, native login and original tracking. A service without a local file that is in the catalog shows a read-only pre-install view instead: the entry's metadata (origin, version, updated, source), the recipe's step summary, a trust note, and the **Install** action; a local file whose service is in the catalog shows a small catalog card (origin, version, updated, source, state) with an **Update** action when the file differs.
+The recipe editor (`/recipes/<service>`) edits the YAML recipe with schema and method-chain validation (see [recipe method contract](RECIPE_METHODS.md)); **Save** writes the local recipe file and never commits (publishing is the explicit, quality-gated **Contribute / Push** action). The [Bourse Direct adapter boundary](BOURSE_DIRECT_ADAPTER.md) uses trusted catalog code, native login and original tracking. A service without a local file that is in the catalog shows a read-only pre-install view instead: the entry's metadata (origin, version, updated, source), the recipe's step summary, a trust note, and the **Install** action; a local file whose service is in the catalog shows a small catalog card (origin, version, updated, source, state) with an **Update** action when the file differs. Both actions open the shared diff review with validation and vault-host warnings; only explicit confirmation writes the reviewed recipe.
 
 ## Downloads
 
@@ -45,7 +47,7 @@ The downloads page (`/downloads`) lists the downloaded files of all runs; a file
 
 ## Settings
 
-The settings page (`/settings`) shows the fields grouped into cards (Security / Notifications / Runs / Storage & session / Vault): UI password, ntfy topic, UI base URL, pause deadline, manual session deadline, max concurrency, display start, download directory, VNC password, the vault API URL/host (an empty field shows the effective environment value in its hint), and the recipe catalog (an enable switch - on by default - plus an optional catalog source URL; empty uses the built-in URL of the official recipes repo). One Save button writes all daemon settings with all-or-nothing validation (an invalid value writes nothing and names the failing fields); the UI password keeps its own **Change password** action.
+The settings page (`/settings`) shows the fields grouped into cards (Security / Notifications / Runs / Storage & session / Display & System / Vault): UI password, ntfy topic, UI base URL, pause deadline, manual session deadline, max concurrency, display start, download directory, the vault API URL/host (an empty field shows the effective environment value in its hint), and the recipe catalog (an enable switch - on by default - plus an optional catalog source URL; empty uses the built-in official recipes repo URL pinned to reviewed commit `a3093d9d2109c52b34ef4b8df255a0dbd277785f`). One Save button writes all daemon settings with all-or-nothing validation (an invalid value writes nothing and names the failing fields); the UI password keeps its own **Change password** action.
 
 ## Pausing a stuck run
 

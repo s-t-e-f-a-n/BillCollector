@@ -64,6 +64,8 @@ apps/.venv/bin/python tests/run_regression.py --ini tests/bc_regression.ini
 
 Useful options: `--ini tests/bc_regression_happy.ini` (success-only scope), `--keep-downloads` (don't delete the test downloads afterwards), `--port <n>`, and `--vault` (preflight a real Vaultwarden - env, DNS, unlock, sync - and fetch credentials, URL and TOTP from the corresponding vault items instead of `scenarios.py`; requires a vault provisioned with those test items, i.e. the maintainer's dev setup - the default mode above is fully self-contained and needs no vault).
 
+The complete scope takes about eight minutes. When wrapping the command in an external timeout, allow at least 15 minutes: shorter limits can terminate a pair mid-run and produce a broken pipe or no final verdict. Check both the process exit code and the final `VERDICT: PASS` line rather than treating a timeout as a product failure.
+
 Exit codes: `0` all expectations matched · `1` at least one expectation deviated · `2` the mock portal could not be started · `3` a real BillCollector run holds the run lock · `4` the `--vault` preflight failed.
 
 ## Docker Build Context Check

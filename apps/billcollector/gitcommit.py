@@ -13,9 +13,9 @@ Mode A (the Contribute / Push dialog's "Push branch & open PR"
 action) is a separate flow that never touches the BillCollector
 checkout: it makes an ephemeral shallow clone of the recipes repo
 under ``DATA_DIR/contribute/``, writes the gate-checked recipe bytes
-plus the ``index.json`` update, runs the clone's own
-``tools/validate_catalog.py`` gate (fail closed), commits with the
-version trailers, pushes by URL with the ``GITHUB_TOKEN`` env-var
+plus the ``index.json`` update, runs the app-owned ``catalog_gate.py``
+validator against the clone as data (minimal environment, fail closed),
+commits with the version trailers, pushes by URL with the ``GITHUB_TOKEN`` env-var
 token (redacted from every output - git errors echo push URLs) and
 opens the PR through the GitHub REST API (the image ships no
 ``gh``). The clone is removed in ``finally``.
@@ -259,24 +259,30 @@ def derive_contribution_meta(recipe_bytes: bytes,
 
 
 def _run_catalog_gate(clone: Path) -> tuple[bool, str]:
-    """The clone's own catalog validator (D4: run what CI runs, fail
-    closed). A missing script or a non-zero exit blocks the push; the
-    output tail is returned either way. The engine gate resolves
-    ``billcollector`` from the apps dir next to this checkout."""
-    script = clone / "tools" / "validate_catalog.py"
+    """Run the trusted app validator against clone data, fail closed.
+
+    No contributor script is executed. The scrubbed environment contains no
+    tokens, proxy variables or Python user-site customization, and the trusted
+    repository root is the working directory.
+    """
+    script = REPO_ROOT / "apps" / "billcollector" / "catalog_gate.py"
     if not script.is_file():
-        return False, (
-            "catalog gate unavailable: tools/validate_catalog.py is "
-            "missing from the clone")
-    env = dict(os.environ)
-    apps = str(REPO_ROOT / "apps")
-    env["PYTHONPATH"] = (apps if not env.get("PYTHONPATH")
-                         else apps + os.pathsep + env["PYTHONPATH"])
+        return False, "catalog gate unavailable: app validator is missing"
+    env = {
+        "PATH": "/usr/local/bin:/usr/bin:/bin",
+        "HOME": str(REPO_ROOT),
+        "LANG": "C.UTF-8",
+        "LC_ALL": "C.UTF-8",
+        "PYTHONPATH": str(REPO_ROOT / "apps"),
+        "PYTHONNOUSERSITE": "1",
+        "PYTHONDONTWRITEBYTECODE": "1",
+        "PYTHONSAFEPATH": "1",
+    }
     try:
         res = subprocess.run(
             [sys.executable, str(script), "--root", str(clone)],
             capture_output=True, text=True, timeout=GIT_TIMEOUT, env=env,
-            cwd=str(clone))
+            cwd=str(REPO_ROOT))
     except (OSError, subprocess.SubprocessError) as e:
         return False, f"catalog gate failed: {e}"
     out = ((res.stdout or "") + (res.stderr or "")).strip()
@@ -369,8 +375,8 @@ def contribute_recipe_pr(
 
     Shallow-clones the target into an ephemeral dir under
     ``DATA_DIR/contribute/`` (always removed in ``finally``), writes
-    the exact recipe bytes plus the ``index.json`` update, runs the
-    clone's catalog gate, commits ``recipe(<service>):
+the exact recipe bytes plus the ``index.json`` update, runs the app-owned
+catalog gate, commits ``recipe(<service>):
     add|update recipe`` with the version trailers, pushes by URL with
     the env-var token and opens the PR through the REST API. Returns
     ``(True, PR url)`` - or, when the push landed but the PR call

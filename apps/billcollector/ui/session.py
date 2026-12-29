@@ -64,8 +64,8 @@ with the virtual screen's aspect ratio, and the in-display browser
 window (manual session and auto run) is launched to fill the screen
 edge-to-edge - so the noVNC window shows exactly the browser window,
 in height and width, without letterbox bars or X desktop margin. The
-RFB password (the ``vnc_password`` setting, the optional second layer)
-is entered in noVNC's own prompt, never in the URL.
+RFB password (the per-run random credential) is shown above the iframe on
+the authenticated session page, never in the URL or a log.
 
 The Run row's pause columns are not cleared when a pause resolves (a
 resume keeps ``pause_reason`` / ``pause_context`` so the ended view can
@@ -205,9 +205,9 @@ def novnc_iframe_html(port: int) -> str:
     noVNC's "Local Scaling": the whole remote screen is scaled to fit
     the iframe (aspect preserved), so the full width is visible in
     the default view without fullscreen; the operator can still
-    switch the mode in noVNC's settings panel. The RFB password (the
-    ``vnc_password`` setting, the optional second layer) is entered in
-    noVNC's own prompt - never in the URL.
+    switch the mode in noVNC's settings panel. The per-run RFB password is
+    shown as text above the iframe on the authenticated session page - never
+    in the URL or a log - and is cleared when the run ends.
 
     The iframe is full-width with the remote screen's aspect ratio
     (``display.xvfb_default_size()``): since the in-display browser
@@ -1207,6 +1207,13 @@ def register_session(db: Database, orchestrator=None) -> None:
             a recipe exists. No port on the row -> a hint instead of a
             dead iframe."""
             port = run["novnc_port"]
+            password = db.get_run_vnc_password(run["id"])
+            if password:
+                ui.label("VNC password (this run only; cleared at run end):") \
+                    .classes("text-xs text-slate-400")
+                ui.label(password).classes(
+                    "font-mono text-sm text-amber-200 select-all") \
+                    .mark("session-vnc-password")
             if port is None:
                 ui.label("noVNC is not available for this run.") \
                     .classes("text-slate-400").mark("session-novnc-unavailable")
@@ -2219,7 +2226,8 @@ def register_session(db: Database, orchestrator=None) -> None:
                 refs["details_summary"].set_text(
                     _details_summary_text(run, dl))
             if run["pause_reason"] == "manual":
-                # The manual session starts CDP-free (no Copilot yet):
+                # The manual session has no trace-capture page yet (the
+                # egress barrier is attached, but Copilot is off):
                 # the first status poll fills the assist line and
                 # enables the Copilot view when capture is already on.
                 await refresh_manual_status()

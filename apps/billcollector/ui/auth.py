@@ -2,12 +2,13 @@
 """Session-cookie authentication for the daemon UI (M2 chunk D1).
 
 Single-operator auth: one bcrypt password hash in the Settings table. On
-first start without a hash, ``/login`` shows a one-time set-password form
-(locked decision 1); ``BC_UI_PASSWORD`` from the environment seeds the hash
-instead. Sessions ride a Starlette ``SessionMiddleware`` cookie whose secret
-is generated once and persisted in Settings (decision 2), so operator
-sessions survive daemon restarts. Unauthenticated requests to non-public
-paths are redirected to ``/login``.
+first start without a hash or ``BC_UI_PASSWORD``, a one-time setup token is
+logged once and required before the password can be set. Sessions ride a
+Starlette ``SessionMiddleware`` cookie whose secret is generated once and
+persisted in Settings; password changes and logout rotate it and rebuild the
+middleware stack, invalidating every older cookie. Exact Host and Origin /
+Referer checks surround the session and auth layers. Unauthenticated requests
+to non-public paths are redirected to ``/login``.
 
 M4 C2 (decision 1): while first-start onboarding is active (the
 ``onboarding_done`` Settings key is not ``1``), authenticated requests
@@ -19,16 +20,24 @@ it for upgraded installs, so the page is normally only seen on a fresh
 first start.
 """
 
+import hashlib
 import logging
+import math
 import os
 import secrets
+import threading
+import time
 
 import bcrypt
+from nicegui import core as nicegui_core
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.middleware.sessions import SessionMiddleware
+from starlette.middleware.trustedhost import TrustedHostMiddleware
 from starlette.responses import RedirectResponse
+from starlette.websockets import WebSocket
 
 from ..db import Database
+from .http_security import OriginMiddleware, ui_allowed_hosts
 
 logger = logging.getLogger("billcollector.ui.auth")
 
@@ -51,6 +60,55 @@ def verify_password(password: str, hashed: str) -> bool:
         return False
 
 
+_BACKOFF_LOCK = threading.Lock()
+_BACKOFF = {}
+
+
+def _now() -> float:
+    return time.monotonic()
+
+
+def _backoff_jitter() -> float:
+    return secrets.randbelow(1000) / 1000.0
+
+
+def _backoff_key(db: Database, request) -> tuple:
+    client = request.client.host if request.client else "unknown"
+    return db.path, client, "operator", get_session_secret(db)
+
+
+def login_retry_after(db: Database, request) -> int:
+    """Seconds until this client/account may attempt login again."""
+    now = _now()
+    with _BACKOFF_LOCK:
+        state = _BACKOFF.get(_backoff_key(db, request))
+        if state is None:
+            return 0
+        return max(0, math.ceil(state["next"] - now))
+
+
+def record_login_failure(db: Database, request) -> float:
+    """Record a failure and return its exponential-with-jitter delay."""
+    now = _now()
+    with _BACKOFF_LOCK:
+        key = _backoff_key(db, request)
+        failures = _BACKOFF.get(key, {}).get("failures", 0) + 1
+        delay = min(300, 2 ** (failures - 1)) + _backoff_jitter()
+        _BACKOFF[key] = {"failures": failures, "next": now + delay}
+        return delay
+
+
+def reset_login_failure(db: Database, request) -> None:
+    with _BACKOFF_LOCK:
+        _BACKOFF.pop(_backoff_key(db, request), None)
+
+
+def reset_login_backoff() -> None:
+    """Clear all backoff state (test isolation and explicit admin reset)."""
+    with _BACKOFF_LOCK:
+        _BACKOFF.clear()
+
+
 def get_password_hash(db: Database):
     """The stored password hash, or None when no password has been set yet."""
     value = db.get_setting("ui_password_hash")
@@ -59,6 +117,37 @@ def get_password_hash(db: Database):
 
 def set_password_hash(db: Database, hashed: str) -> None:
     db.set_setting("ui_password_hash", hashed)
+    db.set_setting("ui_setup_token_sha256", "")
+
+
+def _setup_digest(token: str) -> str:
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+def rotate_setup_token(db: Database) -> str:
+    """Create a new one-time bootstrap token and return it to the operator."""
+    token = secrets.token_urlsafe(32)
+    db.set_setting("ui_setup_token_sha256", _setup_digest(token))
+    return token
+
+
+def ensure_setup_token(db: Database) -> str | None:
+    """Generate and log the first-start token once, when one is needed."""
+    if (get_password_hash(db) is not None
+            or db.get_setting("ui_setup_token_sha256")):
+        return None
+    token = rotate_setup_token(db)
+    logger.warning("First-start UI setup URL: /login?setup=%s (shown once)",
+                   token)
+    return token
+
+
+def setup_token_valid(db: Database, token: str) -> bool:
+    if get_password_hash(db) is not None or not token:
+        return False
+    expected = db.get_setting("ui_setup_token_sha256")
+    return bool(expected and secrets.compare_digest(
+        expected, _setup_digest(token)))
 
 
 def ensure_password(db: Database, env_password: str | None = None) -> bool:
@@ -121,6 +210,21 @@ def get_session_secret(db: Database) -> str:
     return secret
 
 
+def rotate_session_secret(db: Database) -> str:
+    """Invalidate every existing cookie and rebuild session middleware."""
+    secret = secrets.token_hex(32)
+    db.set_setting("session_secret", secret)
+    for middleware in nicegui_core.app.user_middleware:
+        if middleware.cls is SessionMiddleware:
+            if "secret_key" in middleware.kwargs:
+                middleware.kwargs["secret_key"] = secret
+            elif middleware.args:
+                middleware.args = (secret, *middleware.args[1:])
+    nicegui_core.app.middleware_stack = None
+    logger.info("ui session secret rotated")
+    return secret
+
+
 def is_public_path(path: str) -> bool:
     """Paths reachable without authentication: /login, /_alive, NiceGUI static (/_*)."""
     return path in PUBLIC_PATHS or path.startswith("/_")
@@ -142,12 +246,35 @@ class AuthRedirectMiddleware(BaseHTTPMiddleware):
         self.db = db
 
     async def dispatch(self, request, call_next):
-        if not is_public_path(request.url.path) \
+        if request.scope["type"] == "websocket":
+            if request.url.path.startswith("/vnc/"):
+                return await call_next(request)
+            authenticated = bool(request.session.get("authenticated"))
+            setup_ready = bool(request.session.get("setup_authenticated"))
+            if ((get_password_hash(self.db) is None and not setup_ready)
+                    or (get_password_hash(self.db) is not None
+                        and not authenticated)):
+                await WebSocket(
+                    request.scope, request.receive, request._send).close(code=1008)
+                return None
+            return await call_next(request)
+        if request.scope["type"] != "http":
+            return await call_next(request)
+        path = request.url.path
+        if get_password_hash(self.db) is None:
+            if path == "/login" and request.method == "GET":
+                token = request.query_params.get("setup") or ""
+                if setup_token_valid(self.db, token):
+                    request.session["setup_authenticated"] = True
+                    return RedirectResponse(url="/login", status_code=303)
+            if path != "/login" and not is_public_path(path):
+                return RedirectResponse(url="/login", status_code=307)
+        if not is_public_path(path) \
                 and not request.session.get("authenticated"):
             return RedirectResponse(url="/login", status_code=307)
         if request.session.get("authenticated") \
-                and not is_public_path(request.url.path) \
-                and request.url.path != "/onboarding" \
+                and not is_public_path(path) \
+                and path != "/onboarding" \
                 and is_onboarding_active(self.db):
             return RedirectResponse(url="/onboarding", status_code=307)
         return await call_next(request)
@@ -170,10 +297,19 @@ def require_auth(request):
 def register_auth(app, db: Database) -> None:
     """Wire the auth middleware into the app (call before the server starts).
 
-    Starlette wraps middleware in reverse add order, so the auth middleware
-    (which needs ``request.session`` and the Settings table for the
-    onboarding gate) is added first and the SessionMiddleware second - the
-    session ends up outside it.
+    Starlette wraps middleware in reverse add order: auth is added first,
+    then the session, Origin and TrustedHost layers, so Host validation is
+    outermost and the session sits outside the auth gate. NiceGUI reuses the
+    exact SessionMiddleware for app.storage rather than adding a second one.
     """
+    ensure_setup_token(db)
     app.add_middleware(AuthRedirectMiddleware, db=db)
-    app.add_middleware(SessionMiddleware, secret_key=get_session_secret(db))
+    app.add_middleware(
+        SessionMiddleware,
+        secret_key=get_session_secret(db),
+        https_only=os.environ.get("BC_UI_COOKIE_SECURE") == "1")
+    app.add_middleware(OriginMiddleware)
+    app.add_middleware(
+        TrustedHostMiddleware,
+        allowed_hosts=ui_allowed_hosts(),
+        www_redirect=False)

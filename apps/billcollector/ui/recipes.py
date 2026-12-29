@@ -74,8 +74,8 @@ description, origin badge, version, ``updated`` and ``source`` link,
 the step summary (what the recipe does, in reading order - D5.1
 ``parse_steps``), the trust note (the recipe runs with the task's
 vault credentials - read it before installing), an **Install** action
-(the full catalog gate, D4; success reloads the page into the editor)
-and a **New task** deep link (``/?new_task=<service>``). The
+(opens the shared diff review; only its explicit confirmation writes and
+reloads the page into the editor) and a **New task** deep link (``/?new_task=<service>``). The
 ``?proposal=`` preload is editor-only and never runs for the preview.
  A failed recipe-file fetch renders the error line above the unchanged
  missing-file editor state (the table keeps offering Install); a
@@ -88,9 +88,8 @@ and a **New task** deep link (``/?new_task=<service>``). The
  link, and the row state against the local file (``catalog.row_state``
  - installed / update_available, the file exists in this branch). When
  ``update_available``, the card offers an **Update** action with the
- D4 overwrite confirmation (Replace runs the full catalog install gate
- in a worker thread and reloads the page, so the editor shows the
- updated file). One bounded index fetch on page load (the same
+ shared diff review (only explicit confirmation writes and reloads the
+ page, so the editor shows the reviewed file). One bounded index fetch on page load (the same
  worker-thread trade-off as the /recipes table, W4); a failed fetch, a
  missing entry, or a disabled catalog leave the editor untouched - the
  card adds to it, never replaces it.
@@ -121,8 +120,8 @@ from ..recipes import (apply_candidate_to_step, is_goto_contract_error,
                         validate_recipe)
 from ..runner import MANUAL_PROPOSAL_FILENAME, MANUAL_TRACE_FILENAME
 from ..trainer import train_recipe, trace_has_login_section
-from ..vault import fetch_credentials
 from .auth import require_auth
+from .catalog_review import open_review, vault_login_uris
 from .layout import build_layout
 from .runfiles import runfile_url
 from .session import control_sock_alive, run_state
@@ -746,18 +745,8 @@ def _vault_login_url(db: Database, service: str, tasks: list) -> str:
     ``vault.fetch_credentials`` live), or ``""`` when it cannot be
     resolved (no such task, no vault API URL, or a vault failure - the
     repair input degrades to an empty manual entry, never an error)."""
-    task = next((t for t in tasks if t["user"]), None)
-    if task is None:
-        return ""
-    api_url, _ = config.vault_settings(db)
-    if not api_url:
-        return ""
-    try:
-        credentials = fetch_credentials(api_url, service, task["user"])
-    except Exception:
-        return ""
-    url = credentials.get("url") if isinstance(credentials, dict) else None
-    return str(url).strip() if url else ""
+    uris = vault_login_uris(db, service, tasks)
+    return uris[0] if uris else ""
 
 
 def _render_step(container, entry) -> None:
@@ -860,21 +849,17 @@ def _render_catalog_preview(db: Database, entry: dict, text: str,
         ).classes("text-amber-300").mark("recipe-preview-trust")
 
         async def on_install(_e=None) -> None:
-            """The preview's **Install** (D4): the full catalog install
-            gate (fetch + validate + write) in a worker thread;
-            success reloads the page into the editor (the file exists
-            now), failure notifies with the first error line (nothing
-            written)."""
-            ok, error = await asyncio.to_thread(catalog.install, db, entry)
-            if ok:
-                # The recipe file exists now: the pill's local state
-                # (recipe presence) changed (local only, no network).
+            def installed() -> None:
                 if system_pill is not None:
                     system_pill.refresh_local()
                 ui.navigate.to(f"/recipes/{service}")
-            else:
-                ui.notify((error or "").split("\n")[0] or "install failed",
-                          type="negative")
+
+            await open_review(
+                db, entry, tasks, installed,
+                confirm_marker="recipe-install-confirm",
+                cancel_marker="recipe-install-cancel",
+                diff_marker="recipe-install-diff",
+                message_marker="recipe-install-message")
 
         with ui.row().classes("w-full items-center gap-2"):
             install_btn = ui.button("Install", icon="download") \
@@ -944,97 +929,20 @@ def _render_catalog_card(db: Database, entry: dict, service: str,
                         .classes("self-start mt-1") \
                         .mark("recipe-catalog-update")
                 elif state == "update_available":
-                    def on_update(_e=None) -> None:
-                        """The **Update** action (D4): the overwrite
-                        confirmation first (the app cannot tell an upstream
-                        update from a local edit - both show as a sha256
-                        mismatch); **Replace** then runs the full catalog
-                        install gate in a worker thread and reloads the page
-                        on success (the editor shows the updated file), a
-                        failure notifies with the first error line (nothing
-                        written)."""
-                        local_text = ""
-                        try:
-                            local_path = config.recipe_path_for(service)
-                            if local_path.exists():
-                                local_text = local_path.read_text(encoding="utf-8")
-                        except OSError:
-                            local_text = ""
+                    async def on_update(_e=None) -> None:
+                        def updated() -> None:
+                            if system_pill is not None:
+                                system_pill.refresh_local()
+                            ui.navigate.to(f"/recipes/{service}")
 
-                        with ui.dialog() as confirm, ui.card().classes("w-[36rem] max-w-[92vw]"):
-                            ui.label(f"Replace the local recipe for {service}? "
-                                     "Local edits will be overwritten.") \
-                                .classes("text-h6") \
-                                .mark("recipe-catalog-update-message")
-                            diff_box = ui.column().classes("w-full gap-1")
-                            with ui.row().classes("w-full justify-end gap-2"):
-                                preview_btn = ui.button("Preview diff", icon="difference") \
-                                    .props("flat no-caps") \
-                                    .mark("recipe-catalog-update-preview")
-                                ui.space()
-                                ui.button("Cancel", on_click=confirm.close) \
-                                    .props("flat") \
-                                    .mark("recipe-catalog-update-cancel")
-                                replace_btn = ui.button("Replace") \
-                                    .props("color=primary") \
-                                    .mark("recipe-catalog-update-confirm")
-
-                        async def _load_diff(_e=None) -> None:
-                            preview_btn.disable()
-                            diff_box.clear()
-                            with diff_box:
-                                ui.label("Loading diff preview…").classes("text-xs text-slate-400")
-                            remote_text = entry.get("yaml") or ""
-                            if not remote_text:
-                                url = catalog.catalog_url(db)
-                                if url:
-                                    fetched, _err = await asyncio.to_thread(
-                                        catalog.fetch_recipe_file, url, entry)
-                                    remote_text = fetched or ""
-                            diff_box.clear()
-                            with diff_box:
-                                if local_text and remote_text:
-                                    diff_lines = list(difflib.unified_diff(
-                                        local_text.splitlines(),
-                                        remote_text.splitlines(),
-                                        fromfile="local",
-                                        tofile="catalog",
-                                        lineterm="",
-                                    ))
-                                    if diff_lines:
-                                        added = sum(
-                                            1 for ln in diff_lines
-                                            if ln.startswith("+") and not ln.startswith("+++")
-                                        )
-                                        removed = sum(
-                                            1 for ln in diff_lines
-                                            if ln.startswith("-") and not ln.startswith("---")
-                                        )
-                                        ui.label(f"Diff preview: +{added} / -{removed} lines") \
-                                            .classes("text-xs text-slate-400")
-                                        ui.code("\n".join(diff_lines[:80]), language="diff") \
-                                            .classes("w-full max-h-64 overflow-auto text-xs") \
-                                            .mark("recipe-catalog-update-diff")
-                                    else:
-                                        ui.label("No line differences.").classes("text-xs text-slate-400")
-                                else:
-                                    ui.label("Diff preview unavailable.").classes("text-xs text-slate-400")
-
-                        preview_btn.on("click", _load_diff)
-
-                        async def do_update() -> None:
-                            ok, error = await asyncio.to_thread(
-                                catalog.install, db, entry)
-                            if ok:
-                                if system_pill is not None:
-                                    system_pill.refresh_local()
-                                ui.navigate.to(f"/recipes/{service}")
-                            else:
-                                ui.notify((error or "").split("\n")[0]
-                                          or "update failed", type="negative")
-
-                        replace_btn.on("click", lambda _e: do_update())
-                        confirm.open()
+                        await open_review(
+                            db, entry, None, updated,
+                            confirm_marker="recipe-catalog-update-confirm",
+                            cancel_marker="recipe-catalog-update-cancel",
+                            diff_marker="recipe-catalog-update-diff",
+                            message_marker="recipe-catalog-update-message",
+                            message=(f"Replace the local recipe for {service}? "
+                                     "Local edits will be overwritten."))
 
                     with ui.row().classes("w-full items-center mt-1"):
                         ui.button("Update", icon="refresh") \

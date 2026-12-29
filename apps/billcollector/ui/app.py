@@ -38,12 +38,11 @@ from nicegui import app as nicegui_app
 from nicegui import core as _nicegui_core
 from nicegui import ui
 
-from .. import config
 from ..db import Database
 from ..orchestrator import Orchestrator
 from ..scheduler import TaskScheduler
 from ..vncproxy import register_vnc_proxy
-from .auth import register_auth
+from .auth import get_session_secret, register_auth
 from .dashboard import register_dashboard
 from .downloads import register_downloads
 from .login import register_login_page
@@ -208,4 +207,4 @@ def start(host: str, port: int) -> None:
     # state, round 2 D6): without it the request tracking middleware is
     # never added and every storage.user access raises.
     ui.run(host=host, port=port, title="BillCollector", show=False,
-           reload=False, storage_secret=config.storage_secret())
+           reload=False, storage_secret=get_session_secret(db))

@@ -27,7 +27,11 @@ from . import config
 from .login import recipe_uses_login, validate_login_recipe
 from .methods import validate_method_recipe
 from .notice import validate_notice_recipe
-from .recipe_safety import validate_control_words, validate_safety_method_surface
+from .recipe_safety import (
+    validate_control_words,
+    validate_goto_recipe,
+    validate_safety_method_surface,
+)
 from .variables import validate_variable_recipe
 
 #: Integer recipe contract version; bump only when a recipe uses runner
@@ -73,6 +77,7 @@ def _error_location(data, path):
 # The gate error prefix of the goto-first contract check (the recipe
 # editor's repair offer matches on it).
 GOTO_CONTRACT_ERROR = "invalid goto contract: "
+GOTO_POLICY_ERROR = "invalid goto policy: "
 
 # The gate error prefix of the R1 safety contract (closed method
 # surface, control words, press keys).
@@ -158,6 +163,10 @@ def validate_recipe(text: str, schema_path=None, *, check_methods=True) -> tuple
         validate_variable_recipe(data)
     except ValueError as e:
         return False, f"invalid variable contract: {e}", None
+    try:
+        validate_goto_recipe(data)
+    except ValueError as e:
+        return False, f"{GOTO_POLICY_ERROR}{e}", None
     try:
         if check_methods:
             validate_method_recipe(data)

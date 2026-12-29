@@ -260,6 +260,10 @@ def build_layout(active: str = "", daemon_running: bool = True,
                 _refresh_active_sessions()
                 ui.timer(2.0, _refresh_active_sessions)
 
+            with ui.element("form").props('method="post" action="/logout"'):
+                ui.button("Sign out", icon="logout") \
+                    .props('type="submit" flat dense').mark("logout-button")
+
             # The System pill: the system-wide setup check (all tasks),
             # operator-initiated (round 2, D2b). It starts neutral; a
             # click opens (or reopens) the panel immediately with the

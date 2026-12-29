@@ -10,11 +10,10 @@ session - no noVNC ports are published:
   (``ui/auth.py``) 307s unauthenticated requests to ``/login`` - no
   client file is ever served without a session.
 - ``WS /vnc/<port>/websockify`` tunnels the RFB WebSocket to the
-  run's loopback-bound websockify. The auth middleware does not cover
-  websocket scopes, so the route checks the session itself (the
-  SessionMiddleware decodes the cookie into ``scope["session"]`` for
-  websocket scopes as well) and rejects the upgrade before the
-  handshake when the session is missing or invalid.
+  run's loopback-bound websockify. The route checks both the browser
+  Origin and the UI session itself (defense in depth behind the outer
+  Host/Origin/session middleware) and rejects the upgrade before the
+  handshake when either is missing or invalid.
 
 The port must be inside the configured display range (websockify port
 = ``WEBSOCKIFY_BASE_PORT`` + index within the range) **and** the
@@ -33,6 +32,7 @@ from starlette.responses import FileResponse, PlainTextResponse
 
 from . import display
 from .db import Database
+from .ui.http_security import _origin_allowed
 
 logger = logging.getLogger("billcollector.vncproxy")
 
@@ -134,10 +134,15 @@ def register_vnc_proxy(app, db: Database) -> None:
 
     @app.websocket("/vnc/{port}/websockify")
     async def websockify_tunnel(websocket: WebSocket, port: int) -> None:
-        # The auth middleware does not cover websocket scopes: check
-        # the session here (the SessionMiddleware decoded the cookie
-        # into scope["session"]) and reject before the handshake when
-        # it is missing or invalid.
+        # Defense in depth: validate the browser Origin here as well as in
+        # the outer middleware, then require the UI session before accept.
+        try:
+            origin_ok = _origin_allowed(websocket.scope)
+        except ValueError:
+            origin_ok = False
+        if not origin_ok:
+            await websocket.close(code=1008)
+            return
         session = websocket.scope.get("session")
         if not (session or {}).get("authenticated"):
             await websocket.close(code=1008)

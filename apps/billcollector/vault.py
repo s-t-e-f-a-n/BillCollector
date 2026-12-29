@@ -302,9 +302,9 @@ def fetch_credentials(api_url, service, user):
     """Resolve the portal credentials of one task from the vault.
 
     The item name is the name-based link ``<service> <user>`` (decision 7).
-    Returns ``{"item_id", "user", "password", "otp", "url"}``; ``otp`` is None when the
-    item has no TOTP entry, ``url`` is the item's first login URI
-    (informational - the recipe's goto step holds the URL the engine visits).
+    Returns ``{"item_id", "user", "password", "otp", "url", "urls"}``; ``otp`` is None when the
+    item has no TOTP entry, ``url`` is the item's first login URI and ``urls``
+    contains every login URI used for credential origin binding.
     Raises VaultAPIError on any real failure.
     """
     item_name = f"{service} {user}".strip()
@@ -320,6 +320,17 @@ def fetch_credentials(api_url, service, user):
         if (detail.get("success") is not True or detail["data"].get("id") != item_id
                 or detail["data"].get("name") != item_name):
             raise ValueError
+        login = detail["data"].get("login") or {}
+        raw_uris = login.get("uris") or []
+        if not isinstance(raw_uris, list):
+            raise ValueError
+        urls = []
+        for entry in raw_uris:
+            if (not isinstance(entry, dict)
+                    or not isinstance(entry.get("uri"), str)
+                    or not entry["uri"].strip()):
+                raise ValueError
+            urls.append(entry["uri"])
     except (ValueError, TypeError, KeyError, AttributeError):
         raise VaultAPIError("Invalid vault item response") from None
     totp_item = get_totp(f"{api_url}/object/totp/{item_id}")
@@ -328,5 +339,6 @@ def fetch_credentials(api_url, service, user):
         "user": get_json_property_value(item, "data_login_username"),
         "password": get_json_property_value(item, "data_login_password"),
         "otp": get_json_property_value(totp_item, "data_data") if totp_item is not None else None,
-        "url": get_json_property_value(item, "data_login_uris_0_uri"),
+        "url": urls[0] if urls else None,
+        "urls": urls,
     }

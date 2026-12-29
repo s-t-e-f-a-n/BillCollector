@@ -5,10 +5,10 @@ The ``country`` key of a catalog entry records the country the service
 operates in (e.g. ``bge`` is ``US``, ``datev`` is ``DE``) - not the
 contributor's country. The canonical list is the 249 officially-assigned
 ISO 3166-1 alpha-2 codes; the user-assigned Kosovo code ``XK`` is not
-ISO-official and is deliberately excluded. This module is the single
-source of truth in the engine; the recipes repo's CI gate
-(``tools/validate_catalog.py``) embeds the same 249 codes so the two
-never disagree about what a country code may be.
+ISO-official and is deliberately excluded. The app catalog gate imports this
+module as its single source of truth; the recipes repo's CI gate
+(``tools/validate_catalog.py``) embeds the same 249 codes and is covered by the
+optional canonical-validator comparison test.
 """
 
 # The 249 officially-assigned ISO 3166-1 alpha-2 codes (sorted).

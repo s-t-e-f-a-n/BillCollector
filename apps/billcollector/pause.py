@@ -268,7 +268,8 @@ def make_capture_action_handlers(capture):
     actions as :func:`make_action_handlers`, but the page is resolved
     per request from the capture's newest not-closed attached page
     (``capture.primary_page()``) - a manual session has no single
-    ``ctx.page`` (phase A is CDP-free), so there is no ``context``
+    ``ctx.page`` (trace capture has not started, although the egress CDP
+    barrier is attached), so there is no ``context``
     action and no pre-resolved page. When no page is open (the operator
     closed the tab), the action fails with a clean ``ok: false`` error
     the session page surfaces as a notify.

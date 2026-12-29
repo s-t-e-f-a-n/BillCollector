@@ -48,6 +48,7 @@ import json
 import logging
 import os
 import select
+import secrets
 import shutil
 import signal
 import sqlite3
@@ -65,7 +66,7 @@ from playwright.sync_api import sync_playwright
 from websockets.exceptions import ConnectionClosed as WsConnectionClosed
 from websockets.sync.client import connect as ws_connect
 
-from . import collection, config, display, downloads, notify, recipe_safety
+from . import collection, config, display, downloads, egress, notify, recipe_safety
 from .capture import _CAPTURE_CONSOLE_PREFIX, _CAPTURE_INSTALLER_JS
 from .db import Database, now
 from .interrupt import RunInterrupted
@@ -80,7 +81,12 @@ from .redaction import (failure_category, failure_record,
                         sanitize_url)
 from .recipes import _locator_prefix_len, load_recipe, recipe_file_sha256
 from .trainer import train_recipe, train_recipe_candidates
-from .variables import DateContext, expand_argument, validate_variable_recipe
+from .variables import (
+    DateContext,
+    expand_argument,
+    validate_credential_arguments,
+    validate_variable_recipe,
+)
 from .vault import (
     VAULT_MAX_ATTEMPTS,
     VAULT_RETRY_BACKOFF,
@@ -299,6 +305,12 @@ class _RunContext:
         self.bcs.vault_item_name = f"{task['service']} {task['user']}".strip()
         self.bcs.vault_item_id = creds.get("item_id")
         self.bcs.otp_fallback = creds.get("otp")
+        if credentials and "urls" in credentials:
+            self.bcs.credential_uris = credentials["urls"]
+        elif credentials and "uris" in credentials:
+            self.bcs.credential_uris = credentials["uris"]
+        elif credentials and credentials.get("url") is not None:
+            self.bcs.credential_uris = (credentials["url"],)
         # Pause state (C5): the pause loop and the Copilot context handler
         # read these off the context.
         self.pause_count = 0
@@ -341,18 +353,18 @@ def _vault_preflight(task, db):
 
 
 def _start_display_stack(db, run_id, display_number):
-    """Start the run's Xvfb/x11vnc/websockify stack (C6.2) and return its
-    child Popen list (the run teardown reaps it).
+    """Start the display stack with a fresh per-run RFB credential.
 
-    The per-run VNC auth file is created only when the ``vnc_password``
-    setting is non-empty (default: empty -> localhost-only x11vnc, no
-    auth). Raises DisplayError when the stack cannot start."""
-    password = db.get_setting("vnc_password")
-    rfb_auth = None
-    if password is not None and str(password).strip():
-        rfb_auth = display.rfb_auth_file_for(run_id)
-        display.write_rfb_auth(rfb_auth, str(password).strip())
-    return display.start_display_stack(display_number, rfb_auth_file=rfb_auth)
+    The password is stored only in ``RunVncSecret`` for the authenticated
+    session view and cleared when the terminal result is written. The auth
+    file lives outside the served run tree and is deleted during teardown.
+    """
+    password = secrets.token_urlsafe(18)
+    rfb_auth = display.rfb_auth_file_for(run_id)
+    display.write_rfb_auth(rfb_auth, password)
+    children = display.start_display_stack(display_number, rfb_auth_file=rfb_auth)
+    db.set_run_vnc_password(run_id, password)
+    return children
 
 
 def _ensure_pdf_preference(profile_dir):
@@ -686,6 +698,42 @@ def _x11_clipboard(value):
     raise RuntimeError("xclip failed to set the clipboard")
 
 
+_CLIPBOARD_TIMER = None
+_CLIPBOARD_TIMER_LOCK = threading.Lock()
+
+
+def _clear_clipboard_now():
+    try:
+        _x11_clipboard(" ")
+    except RuntimeError as e:
+        logger.warning("could not clear the X11 clipboard: %s", e)
+
+
+def _schedule_clipboard_clear(seconds=30.0):
+    """Clear a copied credential after a short bounded lifetime."""
+    global _CLIPBOARD_TIMER
+    with _CLIPBOARD_TIMER_LOCK:
+        if _CLIPBOARD_TIMER is not None:
+            _CLIPBOARD_TIMER.cancel()
+        _CLIPBOARD_TIMER = threading.Timer(seconds, _clear_clipboard_now)
+        _CLIPBOARD_TIMER.daemon = True
+        _CLIPBOARD_TIMER.start()
+
+
+def _cancel_clipboard_clear():
+    global _CLIPBOARD_TIMER
+    with _CLIPBOARD_TIMER_LOCK:
+        if _CLIPBOARD_TIMER is not None:
+            _CLIPBOARD_TIMER.cancel()
+            _CLIPBOARD_TIMER = None
+
+
+def _clipboard_pasted():
+    """Clear on the first browser paste without recording the pasted value."""
+    _cancel_clipboard_clear()
+    _clear_clipboard_now()
+
+
 def _manual_clipboard_value(db, credentials, field):
     """Resolve one clipboard-assist field to its value.
 
@@ -992,10 +1040,9 @@ class _CdpDownloadEvents:
 class _ManualCapture:
     """Phase B trace capture for a manual session (one-shot per run).
 
-    Attaches to the session's plain Chrome over CDP (the
-    ``--remote-debugging-port`` enabled at launch; nothing connects
-    during the phase A hold) and records a deterministic trace for
-    recipe training:
+    Attaches to the session's plain Chrome over CDP when capture starts
+    (the egress route barrier is already attached from launch) and records
+    a deterministic trace for recipe training:
 
     - **click / change** - ``_CAPTURE_INSTALLER_JS`` reports element
       metadata (never field values) over prefixed ``console.debug``
@@ -1159,6 +1206,7 @@ class _ManualCapture:
             browser = pw.chromium.connect_over_cdp(
                 f"http://127.0.0.1:{int(port)}", no_defaults=True)
             context = browser.contexts[0]
+            context.clear_permissions()
             context.add_init_script(_CAPTURE_INSTALLER_JS)
             for page in context.pages:
                 self._attach_page(page)
@@ -1465,6 +1513,7 @@ def _last_trace_elements(run_id):
 def _reset_profile_dir(profile_dir: Path) -> None:
     """Wipe and recreate the task's shared browser profile directory
     (opt-in Re-record reset, W3 / Q2)."""
+    profile_dir = config.confined_profile_dir(profile_dir)
     if profile_dir.exists():
         try:
             shutil.rmtree(profile_dir)
@@ -1474,17 +1523,45 @@ def _reset_profile_dir(profile_dir: Path) -> None:
     profile_dir.mkdir(parents=True, exist_ok=True)
 
 
+def _launch_manual_browser(binary, args, cdp_port, start_url):
+    """Launch about:blank behind the proxy, then attach before navigation."""
+    proxy = egress.EgressProxy()
+    proc = None
+    manual = None
+    try:
+        if start_url:
+            proxy.policy.validate_url(start_url)
+        proc = subprocess.Popen(
+            [*args, *egress.chrome_proxy_args(proxy), "--", "about:blank"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        manual = egress.ManualEgress(
+            cdp_port, start_url, proxy.policy, process=proc,
+            on_paste=_clipboard_pasted)
+        return proc, manual, proxy
+    except Exception:
+        if manual is not None:
+            manual.close()
+        proxy.close()
+        if proc is not None and proc.poll() is None:
+            proc.kill()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
+        raise
+
+
 def _run_manual_session(task, db, run_id, display_number, debug, api_url,
                         reset_profile: bool = False):
     """One manual task run (task mode ``manual``): a user-driven plain
     browser on the run's display stack, held open until the operator
     finishes.
 
-    Phase A is CDP-free by design: Chrome launches with
-    ``--remote-debugging-port`` enabled (the mid-session capture attach
-    connects to it later; attaching after a passed challenge cannot
-    re-trigger it) but nothing connects during the hold, so the user
-    passes any challenge and logs in exactly like a desktop operator.
+    Chrome launches ``about:blank`` behind the loopback egress proxy. A CDP
+    route barrier is attached before the validated ``start_url`` navigation,
+    so manual sessions have the same egress policy from their first request.
+    Trace capture still attaches only when the operator starts it; attaching
+    after a passed challenge cannot re-trigger it.
     The run is held open by :func:`billcollector.pause.pause_loop`
     (reason='manual') until the operator resumes ("Finish session"),
     cancels, the ``manual_session_deadline_seconds`` deadline passes, or
@@ -1525,9 +1602,9 @@ def _run_manual_session(task, db, run_id, display_number, debug, api_url,
     staging_dir = config.RUN_DIR / str(run_id) / "downloads"
     staging_dir.mkdir(parents=True, exist_ok=True)
     display_start, _ = display.display_range(db)
-    # The loopback-only CDP port of the allocated display family: enabled
-    # at launch (phase B may attach mid-session), never connected during
-    # the phase A hold.
+    # The loopback-only CDP port of the allocated display family: the egress
+    # barrier attaches at launch and the phase B trace capture may attach
+    # later; neither is exposed off the host.
     cdp_port = display.cdp_port_for(display_number, display_start)
     screen_w, screen_h = display.xvfb_default_size()
     binary = _manual_browser_binary()
@@ -1560,13 +1637,10 @@ def _run_manual_session(task, db, run_id, display_number, debug, api_url,
         "--time-zone-for-testing=Europe/Berlin",
         *config.chromium_args(),
     ]
-    if start_url:
-        args.append(start_url)
-    # No setsid: Chrome stays in the runner's process group, so the
-    # orchestrator's shutdown killpg and the runner's own SIGTERM teardown
-    # reach it, like the display-stack children.
-    proc = subprocess.Popen(
-        args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    # Only about:blank appears in argv. The real start URL is validated
+    # before launch and navigated after the CDP route barrier is attached.
+    proc, manual_egress, proxy = _launch_manual_browser(
+        binary, args, cdp_port, start_url)
     # The phase B capture (one-shot CDP attach) and the download watcher,
     # which tracks every file that completes in the staging dir through
     # the normal downloads pipeline while the session is open (dedup,
@@ -1585,6 +1659,7 @@ def _run_manual_session(task, db, run_id, display_number, debug, api_url,
         pastes with Ctrl+V in the noVNC view)."""
         value = _manual_clipboard_value(db, credentials, field)
         _x11_clipboard(value)
+        _schedule_clipboard_clear()
         return {}
 
     def capture_start():
@@ -1618,6 +1693,10 @@ def _run_manual_session(task, db, run_id, display_number, debug, api_url,
         }
 
     def tick():
+        try:
+            manual_egress.pump()
+        except Exception:
+            pass
         # The capture pump runs on the main thread (the waiting loop), so
         # the sync Playwright calls of the navigation record are safe; it
         # is best-effort - a degraded capture must not end the session
@@ -1691,28 +1770,29 @@ def _run_manual_session(task, db, run_id, display_number, debug, api_url,
             )
             reviewed = True
     finally:
-        # Stop tracking before Chrome is killed: a download that finished
-        # before the end decision is still tracked (the join waits for an
-        # in-flight track), nothing after it is.
-        watcher.stop()
-        # The CDP capture connection is torn down before the Chrome child
-        # is killed (a disconnect against a live browser is clean); the
-        # trace is written to the run's data dir as part of the close.
-        capture.close()
-        # The assist values (username/password/TOTP) are wiped from the
-        # X11 CLIPBOARD at session end (a single space); best-effort - a
-        # failed clear must not disturb the run end.
         try:
-            _x11_clipboard(" ")
-        except RuntimeError as e:
-            logger.warning(
-                "Manual session end: could not clear the X11 clipboard: %s",
-                e)
-        # A normal end (resume/cancel/timeout) still has Chrome running:
-        # kill it. A child exit (browser_closed) already reaped it, and a
-        # shutdown signal propagating through the hold takes this path
-        # before the run teardown reaps the display stack.
-        _stop_manual_browser(proc)
+            # Stop tracking before Chrome is killed: a download that finished
+            # before the end decision is still tracked (the join waits for an
+            # in-flight track), nothing after it is.
+            watcher.stop()
+            # The CDP capture connection is torn down before the Chrome child
+            # is killed (a disconnect against a live browser is clean); the
+            # trace is written to the run's data dir as part of the close.
+            capture.close()
+            # The common run teardown clears the X11 clipboard after this
+            # manual-specific cleanup, exactly once for manual and auto runs.
+            # A normal end (resume/cancel/timeout) still has Chrome running:
+            # kill it. A child exit (browser_closed) already reaped it, and a
+            # shutdown signal propagating through the hold takes this path
+            # before the run teardown reaps the display stack.
+            _stop_manual_browser(proc)
+        finally:
+            _cancel_clipboard_clear()
+            try:
+                manual_egress.close()
+            except Exception:
+                pass
+            proxy.close()
 
     # Session end (every normal outcome: resume, cancel, the deadline
     # timeout, and the browser close): the trace was written above, and a
@@ -1738,6 +1818,24 @@ def _run_manual_session(task, db, run_id, display_number, debug, api_url,
 
 
 def _launch_browser(ctx, p):
+    proxy = egress.EgressProxy()
+    ctx.egress_proxy = proxy
+    try:
+        _launch_browser_context(ctx, p, proxy)
+    except Exception:
+        proxy.close()
+        ctx.egress_proxy = None
+        raise
+
+
+def _close_browser_egress(ctx):
+    proxy = getattr(ctx, "egress_proxy", None)
+    if proxy is not None:
+        proxy.close()
+        ctx.egress_proxy = None
+
+
+def _launch_browser_context(ctx, p, proxy):
     """Launch the persistent per-task browser context (headful on the run's
     allocated display, C6) and open the run's page.
 
@@ -1756,6 +1854,7 @@ def _launch_browser(ctx, p):
         channel=config.browser_channel(),
         locale="de-DE",
         timezone_id="Europe/Berlin",
+        permissions=[],
         # Without this, Playwright imposes its default 1280x720 viewport and
         # resizes the OS window to fit it (~1288x851), leaving a black
         # desktop band below the browser in the noVNC view. no_viewport lets
@@ -1783,8 +1882,11 @@ def _launch_browser(ctx, p):
         "--disable-features=Translate",
         "--disable-save-password-bubble",
             *config.chromium_args(),
+            *egress.chrome_proxy_args(proxy),
         ],
     )
+    ctx.context.clear_permissions()
+    egress.install_context_egress(ctx.context, proxy.policy)
     ctx.page = ctx.context.new_page()
     ctx.bcs.page = ctx.page  # the step loop dispatches methods on bcs.page
 
@@ -1905,6 +2007,7 @@ def _process_step(bcs, step, collection_actions=None):
                 collection.validate_terminal_action(
                     methods, method_index, method_name
                 )
+                validate_credential_arguments(method_name, arguments)
                 processed_args = arguments if method_name == "download_filtered_rows" else [
                     process_argument(arg, bcs) for arg in arguments
                 ]
@@ -1947,7 +2050,23 @@ def _process_step(bcs, step, collection_actions=None):
                 })
                 break
             try:
+                credential_names = validate_credential_arguments(
+                    method_name, arguments)
+                if credential_names and method_name == 'press' and previous_result is bcs.page:
+                    raise ValueError(
+                        'credential input refused: OTP press requires a frame or locator target')
+                if (credential_names and method_name in {'fill', 'press'}
+                        and (hasattr(bcs, 'credential_uris')
+                             or getattr(bcs, 'vault_item_id', None))):
+                    recipe_safety.ensure_credential_target(
+                        previous_result, getattr(bcs, 'credential_uris', ()), bcs.page)
                 processed_args = [process_argument(arg, bcs) for arg in arguments]
+                if method_name == 'goto':
+                    for argument in processed_args:
+                        if isinstance(argument, dict) and 'url' in argument:
+                            recipe_safety.validate_goto_url(
+                                argument['url'],
+                                f'service {bcs.service}, step {step_number}, method goto')
                 method_executor = getattr(previous_result, method_name, None)
                 if method_executor is None and method_name == "get_by_id":
                     kwargs = {}
@@ -2295,6 +2414,7 @@ def _execute_wait_user_step(ctx, step, method):
     the step completes only once the locator is visible, bounded by the pause
     deadline; a missed deadline re-pauses with the same prompt. Cancel and
     timeout abort the run with their terminal outcome."""
+    validate_credential_arguments('wait_user', method.get('arguments', []))
     prompt, until = _wait_user_args(step, method)
     bcs = getattr(ctx, "bcs", None)
     # Pause prompts are retained in Run/notifications. Expand dates while
@@ -2421,6 +2541,10 @@ def _execute_login(ctx, step):
     """One durable transaction; each phase submits once, resume only verifies."""
     options = login_options(step)
     locator = _locator_for(ctx.page, process_argument(options["success"], ctx.bcs))
+    for entry in step.get('methods', []):
+        if entry.get('method') == 'login':
+            validate_credential_arguments('login', entry.get('arguments', []))
+    validate_credential_arguments(None, step.get('success'))
 
     def record_proof():
         if not ctx.db.login_succeeded(ctx.task["id"], ctx.run_id):
@@ -2662,13 +2786,16 @@ def _run_recipe(ctx, recipe):
             aborted = True
             logger.error("Unexpected recipe error: run aborted: %s", failure_record("run_recipe", e))
         finally:
-            for closer in (ctx.page.close, ctx.context.close):
-                try:
-                    closer()
-                except RunInterrupted:
-                    raise  # a shutdown signal during the close still ends the run interrupted
-                except Exception:
-                    pass
+            try:
+                for closer in (ctx.page.close, ctx.context.close):
+                    try:
+                        closer()
+                    except RunInterrupted:
+                        raise  # a shutdown signal during the close still ends the run interrupted
+                    except Exception:
+                        pass
+            finally:
+                _close_browser_egress(ctx)
     files_downloaded = ctx.files_downloaded
     return files_downloaded, aborted, pause_outcome
 
@@ -2875,6 +3002,14 @@ def _run_task(task_id: int, debug: bool = False, *, date_from=None,
                 # The display stack is reaped and the row finalized with
                 # the run, so a finished run never leaks the stack or
                 # leaves the row open.
+                if run_id is not None:
+                    display.delete_rfb_auth(run_id)
+                    _cancel_clipboard_clear()
+                    if os.environ.get("DISPLAY"):
+                        try:
+                            _x11_clipboard(" ")
+                        except RuntimeError as e:
+                            logger.warning("run end: could not clear the X11 clipboard: %s", e)
                 if children is not None:
                     display.stop_display_stack(children)
                 if run_id is not None:

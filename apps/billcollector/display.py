@@ -159,26 +159,42 @@ def remove_display_lock(display, display_dir=None):
 
 
 def rfb_auth_file_for(run_id):
-    """Per-run x11vnc auth file (deleted with the run's artifacts)."""
-    return config.RUN_DIR / str(run_id) / "vnc.rfbauth"
+    """Per-run x11vnc auth file outside the served run-artifact tree."""
+    return config.VNC_AUTH_DIR / f"{run_id}.rfbauth"
+
+
+def _rfb_auth_path(path):
+    path = Path(path)
+    try:
+        if not path.resolve().is_relative_to(config.VNC_AUTH_DIR.resolve()):
+            raise DisplayError("VNC auth file escapes its private directory")
+    except (OSError, RuntimeError):
+        raise DisplayError("invalid VNC auth file path") from None
+    return path
 
 
 def write_rfb_auth(path, password):
-    """Create the x11vnc auth file for a password (``x11vnc -storepasswd``).
-
-    Raises DisplayError when x11vnc is missing or refuses the password."""
-    path = Path(path)
+    """Create a mode-0600 x11vnc auth file without password argv."""
+    path = _rfb_auth_path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     try:
         proc = subprocess.run(
-            ["x11vnc", "-storepasswd", password, str(path)],
-            capture_output=True, text=True, timeout=15)
+            ["x11vnc", "-storepasswd", "%stdin", str(path)],
+            input=f"{password}\n", capture_output=True, text=True, timeout=15)
     except (FileNotFoundError, subprocess.TimeoutExpired, OSError) as e:
         raise DisplayError(f"could not create the VNC auth file: {e}") from e
     if proc.returncode != 0:
-        raise DisplayError(f"x11vnc -storepasswd failed: "
-                           f"{proc.stderr.strip() or proc.stdout.strip()}")
+        raise DisplayError("x11vnc -storepasswd failed")
+    os.chmod(path, 0o600)
     return path
+
+
+def delete_rfb_auth(run_id) -> None:
+    """Delete one run's RFB auth file; missing files are already clean."""
+    try:
+        _rfb_auth_path(rfb_auth_file_for(run_id)).unlink(missing_ok=True)
+    except OSError as e:
+        logger.warning("could not delete VNC auth file for run %s: %s", run_id, e)
 
 
 def _stack_env():
@@ -305,8 +321,13 @@ def start_display_stack(display, rfb_auth_file=None, websockify_port=None,
     bins = {"Xvfb": "Xvfb", "x11vnc": "x11vnc", "websockify": "websockify"}
     if binaries:
         bins.update(binaries)
-    if rfb_auth_file is not None and not Path(rfb_auth_file).exists():
+    if rfb_auth_file is None:
+        raise DisplayError("a per-run VNC auth file is required")
+    rfb_auth_file = _rfb_auth_path(rfb_auth_file)
+    if not rfb_auth_file.exists():
         raise DisplayError(f"VNC auth file missing: {rfb_auth_file}")
+    if rfb_auth_file.stat().st_mode & 0o077:
+        raise DisplayError("VNC auth file permissions are too broad")
     if websockify_port is None:
         websockify_port = websockify_port_for(
             display, int(config.DEFAULT_SETTINGS["display_start"]))
@@ -329,16 +350,13 @@ def start_display_stack(display, rfb_auth_file=None, websockify_port=None,
 
         vnc_args = ["-display", display_ref, "-rfbport",
                     VNC_BASE_PORT + display, "-localhost", "-forever",
-                    "-shared"]
+                    "-shared", "-noclipboard", "-nosetclipboard"]
         if transport == "tcp":
             # Over a TCP X connection the MIT-SHM (shared memory) extension
             # cannot attach (BadAccess on X_ShmAttach) and x11vnc exits;
             # disable it so the VNC server polls via XGetImage instead.
             vnc_args.append("-noshm")
-        if rfb_auth_file is not None:
-            vnc_args += ["-rfbauth", str(rfb_auth_file)]
-        else:
-            vnc_args += ["-nopw"]
+        vnc_args += ["-rfbauth", str(rfb_auth_file)]
         children.append(_spawn(bins["x11vnc"], *vnc_args, env=env))
 
         ws_args = [f"127.0.0.1:{websockify_port}",

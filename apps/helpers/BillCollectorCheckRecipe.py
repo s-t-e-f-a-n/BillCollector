@@ -5,6 +5,8 @@ import yaml
 import jsonschema
 from jsonschema import validate, ValidationError
 from helpers import *
+from billcollector.recipe_safety import validate_goto_recipe
+from billcollector.variables import validate_credential_recipe
 
 logger = logging.getLogger(__name__)
 
@@ -67,10 +69,15 @@ def CheckRecipe(recipe_file, schema_file=None):
         return None
     try:
         validate(instance=recipe, schema=schema)
+        validate_credential_recipe(recipe)
+        validate_goto_recipe(recipe)
         logger.debug(f"Recipe {recipe_file} is a valid BillCollector yaml!")
         return recipe
     except ValidationError as e:
         logger.error(f"Validation fault: {e}")
+        return None
+    except ValueError as e:
+        logger.error(f"Recipe safety fault: {e}")
         return None
     except Exception as e:
         logger.exception(f"Error: {e}")

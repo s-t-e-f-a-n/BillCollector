@@ -12,6 +12,7 @@ from datetime import date, datetime, timedelta, timezone
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 _CREDENTIALS = frozenset({'USERNAME', 'PASSWORD', 'OTP'})
+_CREDENTIAL_TOKEN = re.compile(r'\{\{(USERNAME|PASSWORD|OTP)(?:\|[^{}]*)?\}\}')
 _DATE = re.compile(r'(TODAY(?:[+-][0-9]+d)?|DATE_FROM|DATE_TO)\Z')
 _FORMAT = re.compile(r'(?:%[Ymd%]|[-/._ ])+\Z')
 
@@ -149,19 +150,66 @@ def expand_argument(value, credentials, dates=None, location='arguments'):
     return ''.join(parts)
 
 
-def validate_variable_recipe(recipe, dates=None):
-    """Shared UI/run-start validation of every original method argument."""
+def validate_credential_arguments(method, arguments, location='arguments'):
+    """Validate credential sinks and return the credential names used."""
+    found = set()
+
+    def visit(value, current_location, key=None, depth=0):
+        if isinstance(value, str):
+            for match in _CREDENTIAL_TOKEN.finditer(value):
+                expression = match.group(1)
+                found.add(expression)
+                exact = value == f'{{{{{expression}}}}}'
+                allowed = ((method == 'fill' and depth == 2
+                            and key == 'value' and exact)
+                           or (method == 'press' and expression == 'OTP' and exact
+                               and ((depth == 1 and key is None)
+                                    or (depth == 2 and key == 'key'))))
+                if not allowed:
+                    raise ValueError(
+                        f'{current_location}: credential variable is only allowed '
+                        'as an exact fill value (OTP also as a press key)')
+        elif isinstance(value, dict):
+            for index, (item_key, item) in enumerate(value.items()):
+                visit(item_key, f'{current_location}/{index}/key',
+                      '<key>', depth + 1)
+                visit(item, f'{current_location}/{index}', item_key, depth + 1)
+        elif isinstance(value, list):
+            for index, item in enumerate(value):
+                visit(item, f'{current_location}/{index}', depth=depth + 1)
+
+    visit(arguments, location)
+    return frozenset(found)
+
+
+def _validate_recipe_variables(recipe, dates=None, *, syntax=True):
     def visit(value, location):
         if isinstance(value, dict):
             for key, label in (("serviceName", "service"), ("step", "step"), ("method", "method")):
                 if key in value:
                     location += f", {label} {value[key]}"
+            method = value.get('method') if isinstance(value.get('method'), str) else None
             for key, item in value.items():
                 if key in {'arguments', 'success'}:
-                    expand_argument(item, None, dates, f'{location}/{key}')
+                    argument_location = f'{location}/{key}'
+                    validate_credential_arguments(
+                        method if key == 'arguments' else None,
+                        item, argument_location)
+                    if syntax:
+                        expand_argument(item, None, dates, argument_location)
                 else:
                     visit(item, f'{location}/{key}')
         elif isinstance(value, list):
             for index, item in enumerate(value):
                 visit(item, f'{location}/{index}')
     visit(recipe, 'recipe')
+
+
+def validate_credential_recipe(recipe):
+    """Shared credential-sink validation without daemon date syntax rules."""
+    _validate_recipe_variables(recipe, syntax=False)
+
+
+def validate_variable_recipe(recipe, dates=None):
+    """Shared UI/run-start validation of every original method argument."""
+    _validate_recipe_variables(recipe, dates, syntax=True)

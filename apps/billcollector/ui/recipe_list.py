@@ -24,10 +24,10 @@ page load (a bounded 10 s fetch in a worker thread; the page re-fetches
 on every load, so there is no Refresh control), and two columns appear
 when the catalog is enabled: **Catalog** (the entry's origin badge
 ``community``/``maintainer`` + display version) and **Action**
-(``Install`` when the local file is missing, ``Update`` with an
-overwrite confirmation when it differs from the index's sha256 pin, and
-a **New task** link - catalog rows only - that deep-links to
-``/?new_task=<service>``). A local-file row gains the catalog columns
+(``Install`` when the local file is missing, ``Update`` when it differs
+from the index's sha256 pin; both open the shared diff review and write
+only after explicit confirmation, and a **New task** link - catalog rows
+only - that deep-links to ``/?new_task=<service>``). A local-file row gains the catalog columns
 when its key is in the index; a catalog key without a local file
 becomes a flagged row (the no-recipe-file pattern, Install offered)
 even when no task exists. A disabled catalog (or the column-less state
@@ -70,6 +70,7 @@ from ..db import Database
 from ..recipes import (CONCLUSIVE_RESULTS, list_recipe_files, load_recipe,
                        recipe_file_sha256, recipe_lifecycle)
 from .auth import require_auth
+from .catalog_review import open_review
 from .format import table_column
 from .layout import build_layout
 
@@ -689,12 +690,8 @@ def register_recipe_index(db: Database) -> None:
         ui.keyboard(on_key=_on_key)
 
         async def on_row_action(e) -> None:
-            """The Action cell's buttons (the body slot dispatches the
-            bubbling rowaction CustomEvent; see ROW_BODY): Install runs
-            the full catalog install gate in a worker thread and reloads
-            the page on success (failure: the first error line in a
-            notify, nothing written); Update first asks for the
-            overwrite confirmation (D4)."""
+            """Open the shared diff review for Install and Update; only the
+            dialog's explicit confirmation writes and reloads the page."""
             detail = e.args if isinstance(e.args, dict) else {}
             action = detail.get("action")
             key = str(detail.get("key") or "")
@@ -702,29 +699,19 @@ def register_recipe_index(db: Database) -> None:
             if action not in ("install", "update") or entry is None:
                 return
 
-            async def do_install() -> None:
-                ok, error = await asyncio.to_thread(catalog.install, db, entry)
-                if ok:
-                    ui.navigate.to("/recipes")
-                else:
-                    ui.notify((error or "").split("\n")[0] or "install failed",
-                              type="negative")
+            def installed() -> None:
+                ui.navigate.to("/recipes")
 
-            if action == "install":
-                await do_install()
-                return
-            name = str(detail.get("name") or key)
-            with ui.dialog() as confirm, ui.card().classes("w-96"):
-                ui.label(f"Replace the local recipe for {name}? Local "
-                         "edits will be overwritten.").classes("text-h6") \
-                    .mark("recipe-update-message")
-                with ui.row().classes("w-full justify-end gap-2"):
-                    ui.button("Cancel", on_click=confirm.close) \
-                        .props("flat").mark("recipe-update-cancel")
-                    replace_btn = ui.button("Replace") \
-                        .props("color=primary").mark("recipe-update-confirm")
-            confirm.open()
-            replace_btn.on("click", lambda _e: do_install())
+            prefix = "recipe-update" if action == "update" else "recipe-install"
+            await open_review(
+                db, entry, grouped.get(key, []), installed,
+                confirm_marker=f"{prefix}-confirm",
+                cancel_marker=f"{prefix}-cancel",
+                diff_marker=f"{prefix}-diff",
+                message_marker=f"{prefix}-message",
+                message=(f"Replace the local recipe for "
+                         f"{detail.get('name') or key}? Local edits will be "
+                         "overwritten." if action == "update" else None))
 
         table.on("rowaction", on_row_action,
                  js_handler="(event) => emit(event.detail)")

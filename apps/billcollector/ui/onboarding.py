@@ -77,6 +77,7 @@ from vault_transport import VaultTransportError, pinned_api_url
 
 from . import setup_check
 from .auth import is_onboarding_active, require_auth
+from .catalog_review import open_review
 from .layout import build_layout
 from .tasks import DEFAULT_CRON, _valid_cron
 from .theme import ACTION_ICONS
@@ -309,33 +310,26 @@ def register_onboarding(db: Database, orchestrator: Orchestrator,
                                 task["service"].lower().replace(" ", "_"))
                             if entry is not None:
                                 # O2: the catalog lists this service -
-                                # offer the full install gate in a worker
-                                # thread; once the file exists only this
-                                # row's recipe cell is refreshed (NFR-3).
+                                # offer the shared diff review; once the
+                                # reviewed file exists only this row's recipe
+                                # cell is refreshed (NFR-3).
                                 async def on_install(
-                                        _e=None,
-                                        entry=entry) -> None:
-                                    ok, error = await asyncio.to_thread(
-                                        catalog.install, db, entry)
-                                    if ok:
-                                        ui.notify(
-                                            "Recipe installed from the "
-                                            "catalog"
-                                            + (f" ({error})"
-                                               if error else ""),
-                                            type="warning"
-                                            if error else "positive")
+                                        _e=None, entry=entry, task=task) -> None:
+                                    def installed() -> None:
+                                        ui.notify("Recipe installed from the catalog",
+                                                  type="positive")
                                         fresh = db.get_task(task["id"])
                                         live = task_rows.get(task["id"])
-                                        if fresh is not None \
-                                                and live is not None:
-                                            refresh_recipe_cell(fresh,
-                                                                live)
-                                    else:
-                                        ui.notify(
-                                            (error or "install "
-                                             "failed").split("\n")[0],
-                                            type="negative")
+                                        if fresh is not None and live is not None:
+                                            refresh_recipe_cell(fresh, live)
+
+                                    prefix = f"onb-install-{task['id']}"
+                                    await open_review(
+                                        db, entry, [task], installed,
+                                        confirm_marker=f"{prefix}-confirm",
+                                        cancel_marker=f"{prefix}-cancel",
+                                        diff_marker=f"{prefix}-diff",
+                                        message_marker=f"{prefix}-message")
                                 install_btn = ui.button(
                                     "Install",
                                     icon="download") \

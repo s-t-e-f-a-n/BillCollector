@@ -24,9 +24,8 @@ item 1: four tabs, one Save per tab).
   (empty = the built-in official-repo URL), and the
   ``recipe_contribute_repo`` field (the Git PR target for the recipe
   editor's Contribute / Push; empty = derived from the catalog URL)
-- **Display & System** - the **Display** card (``display_start``,
-  ``vnc_password`` - optional RFB auth second layer) and the
-  **Security** card (the UI password change, bcrypt hash, with its
+- **Display & System** - the **Display** card (``display_start``)
+  and the **Security** card (the UI password change, bcrypt hash, with its
   confirm field and its own **Change password** action; a separate
   transaction, not covered by the tab's Save)
 
@@ -56,7 +55,13 @@ from nicegui import ui
 
 from .. import catalog, config
 from ..db import Database
-from .auth import MIN_PASSWORD_LENGTH, hash_password, require_auth, set_password_hash
+from .auth import (
+    MIN_PASSWORD_LENGTH,
+    hash_password,
+    require_auth,
+    rotate_session_secret,
+    set_password_hash,
+)
 from .layout import build_layout
 from .setup_check import request_sync
 from .theme import pill
@@ -84,9 +89,6 @@ FIELDS = (
      "Takes effect on the next daemon start."),
     ("display_start", "Display start", "int", ""),
     ("download_dir", "Download directory", "text", ""),
-    ("vnc_password", "VNC password", "password",
-     "Optional second layer (RFB auth) for non-standard deployments that "
-     "publish the websockify ports; the supported path is the UI session."),
     ("vault_api_url", "Vault API URL", "optional_text",
      "Empty: use the BW_API_URL environment value."),
     ("vault_api_host", "Vault API host", "optional_text",
@@ -116,7 +118,7 @@ TAB_FIELDS = {
                 "manual_session_deadline_seconds", "max_concurrency"),
     "vault": ("vault_api_url", "vault_api_host", "download_dir"),
     "catalog": ("recipe_catalog_url", "recipe_contribute_repo"),
-    "system": ("display_start", "vnc_password"),
+    "system": ("display_start",),
 }
 
 # The tabs whose fields change the setup check's targets (vault URL,
@@ -428,7 +430,7 @@ def register_settings(db: Database) -> None:
                     with ui.card().classes("w-full"):
                         ui.label("Display").classes("text-subtitle1")
                         with ui.column().classes("w-full gap-4"):
-                            for key in ("display_start", "vnc_password"):
+                            for key in ("display_start",):
                                 k, label, kind, hint = _field_spec(key)
                                 controls[key] = field_row(
                                     label, k, kind, hint)
@@ -470,10 +472,13 @@ def register_settings(db: Database) -> None:
                                     "match.", type="negative")
                                 return
                             set_password_hash(db, hash_password(new))
+                            rotate_session_secret(db)
+                            ui.context.client.request.session.clear()
                             password_input.value = ""
                             confirm_input.value = ""
-                            ui.notify("Password updated",
+                            ui.notify("Password updated; sign in again",
                                       type="positive")
+                            ui.navigate.to("/login?error=password_updated")
 
                         password_btn.on("click", on_password)
                     tab_save_row("system")

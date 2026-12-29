@@ -18,8 +18,13 @@ allowlisted document types archived - not a proof of portal semantics.
 Expanding any set here is an explicit contract change (user decision).
 """
 
+import ipaddress
 import os
 import re
+import socket
+from urllib.parse import urlsplit
+
+import tldextract
 
 from .methods import _RESERVED as RESERVED_METHODS
 
@@ -54,8 +59,8 @@ PLAYWRIGHT_RESERVED = frozenset({'login', 'wait_user', 'expect_download'})
 # (the reserved collection methods have their own schema definitions).
 PLAYWRIGHT_METHOD_SURFACE = SAFETY_METHOD_ALLOWLIST | PLAYWRIGHT_RESERVED
 
-# The keys press may send (the baseline recipes use Enter and Tab only).
-PRESS_KEY_ALLOWLIST = frozenset({'Enter', 'Tab'})
+# The keys press may send (Enter, Tab and an exact OTP placeholder).
+PRESS_KEY_ALLOWLIST = frozenset({'Enter', 'Tab', '{{OTP}}'})
 
 # The locator methods whose targeting argument values are scanned for
 # control words.
@@ -90,6 +95,12 @@ CONTROL_WORD_BLOCKLIST = frozenset({
 # plan section 2.3). Deny-by-default: a missing or unknown extension is
 # refused at the download chokepoint.
 DOCUMENT_EXTENSION_ALLOWLIST = frozenset({'pdf', 'csv', 'xlsx', 'zip'})
+
+ALLOW_INSECURE_HTTP_ENV = 'BC_RECIPE_ALLOW_INSECURE_HTTP'
+_TLD_EXTRACT = tldextract.TLDExtract(suffix_list_urls=())
+_LOCAL_HOSTNAMES = frozenset({
+    'localhost', 'host.docker.internal', 'metadata.google.internal',
+})
 
 
 def _step_entries(step, service_name):
@@ -232,6 +243,141 @@ def validate_control_words(recipe):
                 if key not in LOCATOR_TARGET_KEYS or not isinstance(value, str):
                     continue
                 _refuse_control_word(service_name, step_number, name, key, value)
+
+
+def _env_enabled(name):
+    return os.environ.get(name) == '1'
+
+
+def _http_url(value, location):
+    if (not isinstance(value, str) or not value
+            or any(ord(character) < 33 or ord(character) == 127
+                   for character in value)):
+        raise ValueError(f'{location}: invalid URL')
+    try:
+        parsed = urlsplit(value)
+        port = parsed.port
+    except ValueError:
+        raise ValueError(f'{location}: invalid URL') from None
+    scheme = parsed.scheme.lower()
+    if (scheme not in {'http', 'https'} or not parsed.hostname
+            or parsed.username is not None or parsed.password is not None):
+        raise ValueError(f'{location}: invalid URL')
+    host = parsed.hostname.rstrip('.').lower()
+    if not host or any(character in host for character in '/\\@%'):
+        raise ValueError(f'{location}: invalid URL')
+    try:
+        host = host.encode('idna').decode('ascii')
+    except UnicodeError:
+        raise ValueError(f'{location}: invalid URL') from None
+    address = _ip_address(host)
+    if address is not None:
+        host = address.compressed
+    if port is None:
+        port = 443 if scheme == 'https' else 80
+    return parsed, scheme, host, port
+
+
+def _ip_address(host):
+    try:
+        return ipaddress.ip_address(host)
+    except ValueError:
+        if ':' in host:
+            return None
+        try:
+            packed = socket.inet_aton(host)
+            return ipaddress.ip_address(socket.inet_ntoa(packed))
+        except (OSError, ValueError):
+            return None
+
+
+def _forbidden_ip(address):
+    return (address.is_unspecified or address.is_multicast
+            or address.is_reserved or not address.is_global)
+
+
+def validate_goto_url(url, location='goto', *, allow_insecure_http=None):
+    """Enforce the recipe navigation destination policy without network I/O."""
+    parsed, scheme, host, port = _http_url(url, location)
+    if allow_insecure_http is None:
+        allow_insecure_http = _env_enabled(ALLOW_INSECURE_HTTP_ENV)
+    if scheme == 'http' and not allow_insecure_http:
+        raise ValueError(f'{location}: goto requires https unless explicitly allowed')
+    local_hostname = (host in _LOCAL_HOSTNAMES
+                      or any(host.endswith(f'.{name}') for name in _LOCAL_HOSTNAMES))
+    address = _ip_address(host)
+    if local_hostname or (address is not None and _forbidden_ip(address)):
+        raise ValueError(f'{location}: goto destination is local or private')
+    return parsed
+
+
+def iter_goto_urls(recipe):
+    """Yield ``(service, step, url)`` for every original goto argument."""
+    for service_name, step_number, entry in _method_entries(recipe):
+        if entry.get('method') != 'goto':
+            continue
+        for argument in entry.get('arguments') or []:
+            if isinstance(argument, dict) and 'url' in argument:
+                yield service_name, step_number, argument['url']
+
+
+def validate_goto_recipe(recipe):
+    """Apply the destination policy to every original goto argument."""
+    for service_name, step_number, url in iter_goto_urls(recipe):
+        location = (f'service {service_name}, step {step_number}, '
+                    'method goto')
+        validate_goto_url(url, location)
+
+
+def _registrable_domain(host):
+    if _ip_address(host) is not None:
+        return ''
+    return _TLD_EXTRACT(host).top_domain_under_public_suffix
+
+
+def ensure_credential_origin(target_url, item_uris):
+    """Fail closed unless the target origin matches a provider item URI."""
+    if isinstance(item_uris, str):
+        item_uris = (item_uris,)
+    if not item_uris:
+        raise ValueError('credential input refused: provider item has no URI')
+    try:
+        _parsed, target_scheme, target_host, target_port = _http_url(
+            target_url, 'credential target')
+        candidates = [_http_url(uri, 'provider URI') for uri in item_uris]
+        target_domain = _registrable_domain(target_host)
+        candidate_domains = [_registrable_domain(candidate[2])
+                             for candidate in candidates]
+    except (TypeError, ValueError, UnicodeError):
+        raise ValueError(
+            'credential input refused: invalid target or provider URI') from None
+    for (_parsed, scheme, host, port), domain in zip(candidates, candidate_domains):
+        if scheme != target_scheme or port != target_port:
+            continue
+        if host == target_host:
+            return
+        if target_domain and domain and domain == target_domain:
+            return
+    raise ValueError(
+        'credential input refused: target origin does not match provider item URIs')
+
+
+def ensure_credential_target(target, item_uris, page=None):
+    """Resolve the actual target frame URL and enforce credential binding."""
+    url = None
+    if target is page:
+        url = getattr(page, 'url', None)
+    if not isinstance(url, str) or not url:
+        url = getattr(target, 'url', None)
+    if not isinstance(url, str) or not url:
+        evaluate = getattr(target, 'evaluate', None)
+        if callable(evaluate):
+            url = evaluate(
+                '(element) => element.ownerDocument.defaultView.location.href')
+    if not isinstance(url, str) or not url:
+        raise ValueError(
+            'credential input refused: target frame origin is unavailable')
+    ensure_credential_origin(url, item_uris)
 
 
 def check_document_extension(filename):

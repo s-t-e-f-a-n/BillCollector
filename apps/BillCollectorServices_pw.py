@@ -9,10 +9,11 @@ import json
 from datetime import datetime
 from playwright.sync_api import Playwright, sync_playwright, Route, Request, Page
 from helpers import *
-from billcollector import collection
+from billcollector import collection, egress, recipe_safety
 from billcollector.config import chromium_args
 from billcollector.redaction import failure_category, failure_record, sanitize_url
 from billcollector.interrupt import RunInterrupted
+from billcollector.variables import validate_credential_arguments
 
 logger = logging.getLogger(__name__)
 
@@ -29,17 +30,25 @@ def InitBrowser(p, bcs):
     try:
         if not init_browser_profile():
             raise Exception("Failed to initialize browser profile.")
+        proxy = getattr(bcs, "egress_proxy", None)
+        args = chromium_args()
+        if proxy is not None:
+            args += egress.chrome_proxy_args(proxy)
         browser = p.chromium.launch_persistent_context(
             headless=not bcs.dbg,
             chromium_sandbox=True,
             user_data_dir=CHROMIUM_PLAYWRIGHT_PROFILE,
+            permissions=[],
             user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 \
                      (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36",
-            args=chromium_args(),
+            args=args,
             )
     except Exception as e:
         logger.error(f"Error: {e}")
         return None
+    if proxy is not None:
+        egress.install_context_egress(browser, proxy.policy)
+    browser.clear_permissions()
     return browser
 
 def init_browser_profile():
@@ -175,6 +184,7 @@ def retrieve_from_service_with_playwright(service, url, user, pwd, otp, debug):
     """
 
     bcs = ServiceObj(service=service, usr=user, pwd=pwd, otp=otp, dbg=debug, dld=DOWNLOAD_DIR)
+    bcs.credential_uris = (url,) if url else ()
     if not os.path.exists(bcs.dld):
         os.makedirs(bcs.dld)
     
@@ -212,6 +222,7 @@ def perform_actions(bcs):
     files_downloaded = []
     aborted = False
 
+    bcs.egress_proxy = egress.EgressProxy()
     try:
         with sync_playwright() as p:
             bcs.drv = InitBrowser(p, bcs)
@@ -372,6 +383,7 @@ def perform_actions(bcs):
         aborted = True
         logger.exception(f"EXCEPTION in {inspect.currentframe().f_code.co_name}(): {e}")
     finally:
+        bcs.egress_proxy.close()
         return files_downloaded, aborted
 
 def process_step(bcs, step, collection_actions=None):
@@ -497,6 +509,7 @@ def process_step(bcs, step, collection_actions=None):
                 collection.validate_terminal_action(
                     methods, method_index, method_name
                 )
+                validate_credential_arguments(method_name, arguments)
                 processed_args = [process_argument(arg, bcs) for arg in arguments]
                 if previous_result is bcs.page:
                     raise ValueError(
@@ -524,7 +537,23 @@ def process_step(bcs, step, collection_actions=None):
         # Standard handling of methods
         else:
             try:
+                credential_names = validate_credential_arguments(
+                    method_name, arguments)
+                if (credential_names and method_name == "press"
+                        and previous_result is bcs.page):
+                    raise ValueError(
+                        "credential input refused: OTP press requires a frame or locator target")
+                if (credential_names and method_name in {"fill", "press"}
+                        and hasattr(bcs, "credential_uris")):
+                    recipe_safety.ensure_credential_target(
+                        previous_result, bcs.credential_uris, bcs.page)
                 processed_args = [process_argument(arg, bcs) for arg in arguments]
+                if method_name == "goto":
+                    for argument in processed_args:
+                        if isinstance(argument, dict) and "url" in argument:
+                            recipe_safety.validate_goto_url(
+                                argument["url"],
+                                f"service {bcs.service}, step {step_number}, method goto")
                 method_executor = getattr(previous_result, method_name, None)
                 if method_executor is None:
                     raise AttributeError(f"Method '{method_name}' not found on {type(previous_result).__name__}.")

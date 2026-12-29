@@ -214,6 +214,7 @@ class Orchestrator:
             if run["pid"] is not None and _pid_alive(run["pid"]):
                 continue
             self._db.update_run(run["id"], result="interrupted", ended_at=now())
+            display.delete_rfb_auth(run["id"])
             settle_attempt(self._db, run["task_id"], run["id"],
                            dispatch=self._dispatch_notification)
             if run["display"] is not None:
@@ -267,6 +268,7 @@ class Orchestrator:
             row = self._db.get_run_for_pid(task_id, proc.pid)
             if row is not None and row["result"] is None:
                 self._db.update_run(row["id"], result="interrupted", ended_at=now())
+                display.delete_rfb_auth(row["id"])
                 settle_attempt(self._db, task_id, row["id"],
                                dispatch=self._dispatch_notification)
             self._db.release_task_run(task_id)
@@ -606,6 +608,7 @@ class Orchestrator:
                 updates["notes"] = (existing + "\n" if existing else "") + notes_tail
         if updates:
             self._db.update_run(run_id, **updates)
+        display.delete_rfb_auth(run_id)
         self._db.release_task_run(task_id)
         logger.info("runner for task %s (run %s) exited with code %s",
                     task_id, run_id, exit_code)

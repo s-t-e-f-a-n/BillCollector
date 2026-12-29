@@ -4,9 +4,10 @@
 ``config.RUN_DIR`` (``<data>/runs/<run_id>/…``) is exposed to the UI as the
 NiceGUI static directory ``/runfiles`` (locked decision 10: deliberately not
 ``/runs``, which is reserved for the ntfy deep-link route). Step screenshots
-(``step_N.png``), pause screenshots (``pause_N.png``), and the VNC auth file
-live there; :func:`runfile_url` maps a stored absolute path back to its
-``/runfiles`` URL.
+(``step_N.png``) and pause screenshots (``pause_N.png``) live there;
+:func:`runfile_url` maps a stored absolute path back to its ``/runfiles``
+URL. Per-run VNC auth files deliberately live outside this served tree in
+``config.VNC_AUTH_DIR``.
 """
 
 from pathlib import Path

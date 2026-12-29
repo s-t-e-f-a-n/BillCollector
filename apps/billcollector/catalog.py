@@ -5,7 +5,8 @@ The discovery/install layer of the recipe library: the
 ``index.json`` of the official ``billcollector-recipes`` repo (or of
 any self-hosted catalog source - recipe file URLs are derived from the
 catalog URL, so a plain directory of files works too) lists the
-available recipes with a sha256 pin each.
+available recipes with a sha256 pin each. The default index and recipe
+URLs use one reviewed, immutable commit SHA.
 
 API (Design contract section 3 of
 ``.kilo/plans/1796796611393-community-recipe-library-phase1.md``):
@@ -26,12 +27,13 @@ API (Design contract section 3 of
 - :func:`raw_url` / :func:`fetch_recipe_file` - the recipe file URL
   derived from the catalog base + the engine filename convention; the
   sha256 pin is verified against the raw file bytes.
-- :func:`install` - fetch + the full ``recipes.validate_recipe`` gate
-  + write via ``config.recipe_save_path_for``; a validation failure
-  writes nothing. The local write never commits - publishing is the
-  editor's explicit, quality-gated Contribute / Push action.
-- :func:`seed_missing` - the D6 startup auto-seed (missing files
-  only, never overwrites).
+- :func:`review_recipe` / :func:`install` - fetch + the full
+  ``recipes.validate_recipe`` gate + an explicit diff review; manual writes
+  require the reviewed text and re-check every hash at write time. The local
+  write never commits - publishing is the editor's explicit, quality-gated
+  Contribute / Push action.
+- :func:`seed_missing` - the D6 startup auto-seed (missing files only, never
+  overwrites), restricted to full-SHA raw-GitHub catalog URLs.
 - :func:`row_state` - install / installed / update_available.
 
 Every entry point fails soft: a tuple result, never an exception to
@@ -39,6 +41,7 @@ the caller; the local recipe table renders regardless of the catalog
 state (the D3 hard guarantee).
 """
 
+import difflib
 import hashlib
 import json
 import logging
@@ -47,19 +50,20 @@ import re
 import time
 from datetime import datetime, timezone
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import requests
 
-from . import config, recipes, version
+from . import config, recipe_safety, recipes, version
 
 logger = logging.getLogger(__name__)
 
-# The built-in catalog source (D1/D3): the official
-# billcollector-recipes repo, main branch.
+CATALOG_COMMIT = "a3093d9d2109c52b34ef4b8df255a0dbd277785f"
 DEFAULT_CATALOG_URL = (
     "https://raw.githubusercontent.com/s-t-e-f-a-n/"
-    "billcollector-recipes/main/index.json"
+    f"billcollector-recipes/{CATALOG_COMMIT}/index.json"
 )
+COMMIT_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 
 # The index fetch is a 10 s bound, the per-file fetch a 15 s bound
 # (page-load-only and worker-thread trade-off, documented in the UI).
@@ -145,6 +149,8 @@ def contribute_repo_for(db):
     if match is None:
         return None
     owner, repo, branch = match.groups()
+    if COMMIT_SHA_RE.fullmatch(branch):
+        branch = "main"
     return f"https://github.com/{owner}/{repo}.git", branch
 
 
@@ -224,8 +230,11 @@ def _parse_entries(payload):
     for item in items:
         if not isinstance(item, dict):
             continue
-        if (str(item.get("service") or "").strip()
-                and str(item.get("sha256") or "").strip()):
+        try:
+            service = config.validate_service_key(item.get("service"))
+        except ValueError:
+            continue
+        if (service.strip() and str(item.get("sha256") or "").strip()):
             entries.append(item)
     return entries
 
@@ -246,7 +255,7 @@ def _fetch_fresh(url, timeout=INDEX_TIMEOUT, deadline=None):
             return [], "check timed out", None
         timeout = min(timeout, remaining)
     try:
-        response = requests.get(url, timeout=timeout)
+        response = requests.get(url, timeout=timeout, allow_redirects=False)
     except requests.RequestException as e:
         return [], f"fetch failed: {type(e).__name__}: {e}", None
     if response.status_code != 200:
@@ -363,9 +372,13 @@ def fetch_recipe_file(catalog_url, entry, timeout=FILE_TIMEOUT):
     Returns ``(text, error)``; the digest is computed over the raw
     file bytes (the index pins the bytes). Shared by the install and
     the detail-view preview. Never raises to the caller."""
-    url = raw_url(catalog_url, str(entry["service"]))
     try:
-        response = requests.get(url, timeout=timeout)
+        service = config.validate_service_key(entry.get("service"))
+    except (AttributeError, ValueError):
+        return None, "invalid service key"
+    url = raw_url(catalog_url, service)
+    try:
+        response = requests.get(url, timeout=timeout, allow_redirects=False)
     except requests.RequestException as e:
         return None, f"fetch failed: {type(e).__name__}: {e}"
     if response.status_code != 200:
@@ -382,40 +395,144 @@ def fetch_recipe_file(catalog_url, entry, timeout=FILE_TIMEOUT):
         return None, f"recipe file is not valid UTF-8: {e}"
 
 
-def install(db, entry):
-    """Fetch + validate + write the recipe of ``entry`` (D4).
+def catalog_revision(url) -> str | None:
+    """Return the full commit SHA of a raw-GitHub index URL, if pinned."""
+    match = _RAW_GITHUB_INDEX_RE.match(str(url or ""))
+    if match and COMMIT_SHA_RE.fullmatch(match.group(3)):
+        return match.group(3)
+    return None
 
-    The file is fetched via :func:`fetch_recipe_file`, passed through
-    the full ``recipes.validate_recipe`` gate, and written atomically
-    to ``config.recipe_save_path_for`` (the overlay when configured,
-    else the built-in dir): the content goes to a ``.tmp`` sibling and
-    ``os.replace`` moves it into place, so a reader never observes an
-    empty or partial recipe file (the install runs in a worker thread
-    while the UI keeps serving). The write never commits - publishing
-    is the editor's explicit, quality-gated Contribute / Push action.
-    A validation failure writes nothing. Returns ``(ok, error)``; with
-    ``ok`` True, ``error`` is None."""
+
+def is_pinned_catalog_url(url) -> bool:
+    return catalog_revision(url) is not None
+
+
+def _hostname(url) -> str | None:
+    try:
+        host = urlsplit(str(url)).hostname
+        return host.rstrip(".").lower() if host else None
+    except ValueError:
+        return None
+
+
+def _host_warnings(data, vault_uris) -> list[str]:
+    vault_hosts = {host for host in
+                   (_hostname(uri) for uri in vault_uris) if host}
+    if not vault_hosts:
+        return ["vault item URI unavailable; goto host match not checked"]
+    warnings = set()
+    for _service, _step, url in recipe_safety.iter_goto_urls(data):
+        host = _hostname(url)
+        if host and host not in vault_hosts:
+            warnings.add(
+                f"goto host {host} differs from vault item URI host(s): "
+                + ", ".join(sorted(vault_hosts)))
+    return sorted(warnings)
+
+
+def review_recipe(db, entry, *, vault_uris=()) -> dict:
+    """Fetch and validate a recipe and build its explicit review record."""
     url = catalog_url(db)
+    review = {
+        "ok": False,
+        "error": None,
+        "catalog_url": url,
+        "entry_sha256": str(entry.get("sha256") or "").strip(),
+        "text": None,
+        "recipe_sha256": None,
+        "local_sha256": None,
+        "destination_sha256": None,
+        "diff": [],
+        "host_warnings": [],
+        "pinned": is_pinned_catalog_url(url),
+        "revision": catalog_revision(url),
+    }
     if url is None:
-        return False, "catalog disabled"
-    service = str(entry.get("service") or "").strip()
-    if not service:
-        return False, "entry has no service"
+        review["error"] = "catalog disabled"
+        return review
+    try:
+        service = config.validate_service_key(entry.get("service"))
+    except ValueError:
+        review["error"] = "invalid service key"
+        return review
+    compat, reason = is_entry_compatible(entry)
+    if not compat:
+        review["error"] = reason
+        return review
+    local_path = config.recipe_path_for(service)
+    destination = config.recipe_save_path_for(service)
+    review["local_sha256"] = recipes.recipe_file_sha256(local_path)
+    review["destination_sha256"] = recipes.recipe_file_sha256(destination)
+    if ((local_path.exists() and review["local_sha256"] is None)
+            or (destination.exists() and review["destination_sha256"] is None)):
+        review["error"] = "local recipe is unreadable; review again"
+        return review
+    try:
+        local_text = (local_path.read_text(encoding="utf-8")
+                      if local_path.exists() else "")
+    except OSError:
+        review["error"] = "local recipe is unreadable; review again"
+        return review
+    text, error = fetch_recipe_file(url, entry)
+    if error is not None:
+        review["error"] = error
+        return review
+    review["text"] = text
+    review["recipe_sha256"] = hashlib.sha256(text.encode()).hexdigest()
+    review["diff"] = list(difflib.unified_diff(
+        local_text.splitlines(), text.splitlines(),
+        fromfile="local", tofile="catalog", lineterm=""))
+    ok, gate_error, data = recipes.validate_recipe(text)
+    if not ok:
+        review["error"] = f"validation failed: {gate_error}"
+        return review
+    review["host_warnings"] = _host_warnings(data, vault_uris)
+    review["ok"] = True
+    return review
+
+
+def _install_review(url, entry, review, *, overwrite=True):
+    try:
+        service = config.validate_service_key(entry.get("service"))
+    except ValueError:
+        return False, "invalid service key"
     compat, reason = is_entry_compatible(entry)
     if not compat:
         return False, reason
-    text, error = fetch_recipe_file(url, entry)
-    if error is not None:
-        return False, error
+    if (not isinstance(review, dict) or review.get("catalog_url") != url
+            or review.get("entry_sha256") != str(entry.get("sha256") or "").strip()):
+        return False, "catalog changed; review again"
+    text = review.get("text")
+    if not isinstance(text, str):
+        return False, "catalog review required; no file written"
+    digest = hashlib.sha256(text.encode()).hexdigest()
+    if digest != str(entry.get("sha256") or "").strip():
+        return False, "catalog changed; review again"
+    local_path = config.recipe_path_for(service)
+    destination = config.recipe_save_path_for(service)
+    if (recipes.recipe_file_sha256(local_path) != review.get("local_sha256")
+            or recipes.recipe_file_sha256(destination)
+            != review.get("destination_sha256")):
+        return False, "local recipe changed; review again"
     ok, gate_error, _data = recipes.validate_recipe(text)
     if not ok:
         return False, f"validation failed: {gate_error}"
-    path = config.recipe_save_path_for(service)
-    tmp = path.with_name(path.name + ".tmp")
+    tmp = destination.with_name(destination.name + ".tmp")
     try:
-        path.parent.mkdir(parents=True, exist_ok=True)
+        destination.parent.mkdir(parents=True, exist_ok=True)
         tmp.write_text(text, encoding="utf-8")
-        os.replace(tmp, path)
+        if overwrite:
+            os.replace(tmp, destination)
+        else:
+            try:
+                os.link(tmp, destination)
+            except FileExistsError:
+                return False, "local recipe already exists"
+            finally:
+                try:
+                    tmp.unlink(missing_ok=True)
+                except OSError:
+                    pass
     except OSError as e:
         try:
             tmp.unlink(missing_ok=True)
@@ -423,6 +540,33 @@ def install(db, entry):
             pass
         return False, f"cannot write recipe file: {e}"
     return True, None
+
+
+def install(db, entry, *, review=None, allow_pinned_seed=False, overwrite=True):
+    """Write only a current reviewed recipe, or an allowed pinned seed.
+
+    Manual callers must supply :func:`review_recipe`'s record. Startup seeding
+    may omit it only for a raw-GitHub URL pinned to a full commit SHA. The
+    entry, catalog URL, local/destination hashes and full validation gate are
+    checked again at write time. Returns ``(ok, error)`` and never commits.
+    """
+    url = catalog_url(db)
+    if url is None:
+        return False, "catalog disabled"
+    try:
+        config.validate_service_key(entry.get("service"))
+    except ValueError:
+        return False, "invalid service key"
+    compat, reason = is_entry_compatible(entry)
+    if not compat:
+        return False, reason
+    if review is None:
+        if not allow_pinned_seed or not is_pinned_catalog_url(url):
+            return False, "catalog review required; no file written"
+        review = review_recipe(db, entry)
+        if not review["ok"]:
+            return False, review["error"]
+    return _install_review(url, entry, review, overwrite=overwrite)
 
 
 def seed_missing(db) -> int:
@@ -443,6 +587,10 @@ def seed_missing(db) -> int:
         url = catalog_url(db)
         if url is None:
             return 0
+        if not is_pinned_catalog_url(url):
+            logger.warning("auto-seed disabled for an unpinned catalog; "
+                           "review manual installs instead")
+            return 0
         entries, error, _fetched_at, stale = fetch_index_full(url)
         if error is not None and not entries:
             logger.info("auto-seed: catalog unavailable (%s)", error)
@@ -457,7 +605,8 @@ def seed_missing(db) -> int:
                 continue
             if config.recipe_path_for(key).exists():
                 continue
-            ok, ierror = install(db, entry)
+            ok, ierror = install(db, entry, overwrite=False,
+                                 allow_pinned_seed=True)
             if ok:
                 seeded += 1
                 logger.info("auto-seed: installed %s from the catalog%s",

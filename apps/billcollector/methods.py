@@ -100,11 +100,12 @@ def _check_arguments(attribute, hints, arguments):
             raise ValueError('property does not accept arguments')
         return
     signature = inspect.signature(attribute)
-    # C3 explicitly retains press("Enter") in login submit chains.
-    positional = arguments == ['Enter'] and attribute.__name__ == 'press'
+    # C3 retains positional press keys in login submit chains.
+    positional = (arguments in (['Enter'], ['{{OTP}}'])
+                  and attribute.__name__ == 'press')
     kwargs = {} if positional else _kwargs(arguments)
     try:
-        signature.bind(None, *(['Enter'] if positional else []), **kwargs)
+        signature.bind(None, *(arguments if positional else []), **kwargs)
     except TypeError:
         raise ValueError('missing or unsupported argument name') from None
     parameters = signature.parameters

@@ -6,9 +6,11 @@ at runtime. Paths can be redirected with ``BC_*`` environment variables, which
 keeps the test suite from touching the production ``apps/`` data.
 """
 
+import hashlib
 import os
+import re
 import secrets
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 # The package lives at apps/billcollector/, so the app root is the parent dir.
 APP_DIR = Path(__file__).resolve().parent.parent
@@ -26,6 +28,7 @@ DB_FILE = _path("BC_DB_FILE", APP_DIR / "db" / "bc.db")
 LOG_DIR = _path("BC_LOG_DIR", DATA_DIR / "logs")
 DISPLAY_DIR = DATA_DIR / "displays"
 RUN_DIR = DATA_DIR / "runs"
+VNC_AUTH_DIR = DATA_DIR / "vnc-auth"
 
 # Browser + downloads. Per-task profiles are never auto-deleted (decision 9).
 BROWSER_DIR = Path(os.environ.get("BC_BROWSER_DIR") or APP_DIR / "browser")
@@ -86,17 +89,15 @@ DEFAULT_SETTINGS = {
     "ntfy_topic": "",
     "download_dir": str(DOWNLOAD_DIR),
     "download_recovery_timeout_seconds": "300",
-    # Empty: no RFB auth. The supported noVNC path is the UI session; this is
-    # the optional second layer only for non-standard deployments that publish
-    # the websockify ports.
-    "vnc_password": "",
 }
 
 
 def ensure_dirs() -> None:
     """Create the runtime directories the daemon writes to."""
-    for d in (DATA_DIR, DB_DIR, LOG_DIR, DISPLAY_DIR, RUN_DIR, DOWNLOAD_DIR, PROFILE_ROOT):
+    for d in (DATA_DIR, DB_DIR, LOG_DIR, DISPLAY_DIR, RUN_DIR, DOWNLOAD_DIR,
+              PROFILE_ROOT, VNC_AUTH_DIR):
         d.mkdir(parents=True, exist_ok=True)
+    os.chmod(VNC_AUTH_DIR, 0o700)
     if RECIPE_EXTRA_DIR is not None:
         RECIPE_EXTRA_DIR.mkdir(parents=True, exist_ok=True)
 
@@ -181,10 +182,70 @@ def browser_channel() -> str | None:
     return channel or None
 
 
+SERVICE_KEY_RE = re.compile(r"^[a-z0-9_ -]+$")
+
+
+def validate_service_key(service):
+    """Return a raw canonical catalog key or raise ``ValueError``."""
+    if not isinstance(service, str) or not SERVICE_KEY_RE.fullmatch(service):
+        raise ValueError("invalid service key")
+    return service
+
+
+def _raw_path_component(value, label):
+    if not isinstance(value, str):
+        raise ValueError(f'invalid {label} path component')
+    windows = PureWindowsPath(value)
+    if ('\0' in value or '/' in value or '\\' in value
+            or Path(value).is_absolute() or windows.is_absolute() or windows.drive):
+        raise ValueError(f'invalid {label} path component')
+    return value
+
+
+def _path_component(value, label, *, allow_empty=False):
+    value = _raw_path_component(value, label)
+    normalized = value.lower().replace(' ', '_')
+    if not SERVICE_KEY_RE.fullmatch(normalized):
+        raise ValueError(f'invalid {label} path component')
+    if normalized.strip('_') in {'.', '..'}:
+        raise ValueError(f'invalid {label} path component')
+    if not allow_empty and not normalized.strip('_'):
+        raise ValueError(f'invalid {label} path component')
+    return normalized
+
+
+def _confined_path(base, name):
+    base = Path(base)
+    if not name or Path(name).name != name or name in {'.', '..'}:
+        raise ValueError('invalid confined path component')
+    candidate = base / name
+    try:
+        if not candidate.resolve().is_relative_to(base.resolve()):
+            raise ValueError('confined path escapes its configured root')
+    except (OSError, RuntimeError):
+        raise ValueError('invalid confined path') from None
+    return candidate
+
+
+def confined_profile_dir(value) -> Path:
+    """Resolve a stored profile path and confine deletion to PROFILE_ROOT."""
+    try:
+        root = PROFILE_ROOT.resolve()
+        candidate = Path(value).resolve()
+    except (OSError, RuntimeError, TypeError, ValueError):
+        raise ValueError("invalid profile path") from None
+    if candidate == root:
+        raise ValueError("profile path is the configured root")
+    if not candidate.is_relative_to(root):
+        raise ValueError("profile path escapes its configured root")
+    return candidate
+
+
 def recipe_filename_for(service: str) -> str:
     """Per-service recipe file name, e.g. recipe-pw__winsim.yaml
     (lowercased, spaces -> underscores)."""
-    return f"{RECIPE_PREFIX}{service.lower().replace(' ', '_')}.yaml"
+    normalized = _path_component(service, 'service')
+    return f"{RECIPE_PREFIX}{normalized}.yaml"
 
 
 def recipe_path_for(service: str) -> Path:
@@ -194,14 +255,16 @@ def recipe_path_for(service: str) -> Path:
     for the service, that shadow path wins; otherwise the built-in path is
     used. The same normalization as before (lowercase, spaces -> underscores)."""
     name = recipe_filename_for(service)
-    if RECIPE_EXTRA_DIR is not None and (RECIPE_EXTRA_DIR / name).exists():
-        return RECIPE_EXTRA_DIR / name
-    return RECIPE_DIR / name
+    if RECIPE_EXTRA_DIR is not None:
+        overlay = _confined_path(RECIPE_EXTRA_DIR, name)
+        if overlay.exists():
+            return overlay
+    return _confined_path(RECIPE_DIR, name)
 
 
 def recipe_builtin_path_for(service: str) -> Path:
     """The built-in (image) recipe path, ignoring any overlay."""
-    return RECIPE_DIR / recipe_filename_for(service)
+    return _confined_path(RECIPE_DIR, recipe_filename_for(service))
 
 
 def recipe_save_path_for(service: str) -> Path:
@@ -212,8 +275,8 @@ def recipe_save_path_for(service: str) -> Path:
     (today's behavior)."""
     name = recipe_filename_for(service)
     if RECIPE_EXTRA_DIR is not None:
-        return RECIPE_EXTRA_DIR / name
-    return RECIPE_DIR / name
+        return _confined_path(RECIPE_EXTRA_DIR, name)
+    return _confined_path(RECIPE_DIR, name)
 
 
 def resolve_recipe_path(stored: str | None, service: str) -> str:
@@ -233,5 +296,14 @@ def resolve_recipe_path(stored: str | None, service: str) -> str:
 
 def profile_dir_for(service: str, user: str) -> Path:
     """Per-task persistent browser profile directory (decision 9)."""
-    safe = f"{service}_{user}".strip("_").replace(" ", "_").lower()
-    return PROFILE_ROOT / (safe or "default")
+    _path_component(service, 'service')
+    user = _raw_path_component(user, 'user')
+    normalized_user = user.lower().replace(' ', '_')
+    if normalized_user.strip('_') in {'.', '..'}:
+        raise ValueError('invalid user path component')
+    safe = f"{service}_{user}".strip("_").replace(" ", "_").lower() or "default"
+    if (not SERVICE_KEY_RE.fullmatch(safe) or len(safe) > 120):
+        digest = hashlib.sha256(safe.encode('utf-8')).hexdigest()[:12]
+        slug = re.sub(r'[^a-z0-9_-]+', '_', safe).strip('_-')[:100]
+        safe = f"{slug or 'profile'}-{digest}"
+    return _confined_path(PROFILE_ROOT, safe)

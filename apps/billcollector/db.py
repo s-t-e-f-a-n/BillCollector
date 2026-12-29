@@ -95,6 +95,11 @@ CREATE TABLE IF NOT EXISTS Run (
     date_from TEXT,
     recipe_sha256 TEXT
 );
+CREATE TABLE IF NOT EXISTS RunVncSecret (
+    run_id INTEGER PRIMARY KEY,
+    password TEXT NOT NULL,
+    FOREIGN KEY (run_id) REFERENCES Run(id) ON DELETE CASCADE
+);
 CREATE TABLE IF NOT EXISTS PageStatus (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     run_id INTEGER NOT NULL,
@@ -292,11 +297,16 @@ class Database:
             return False, (f"task {task_id} is {task['status']}; "
                            "reset the profile only while idle")
         profile = task["profile_dir"]
-        if profile and os.path.isdir(profile):
+        if profile:
             try:
-                shutil.rmtree(profile)
-            except OSError as e:
-                return False, f"could not remove {profile}: {e}"
+                profile = config.confined_profile_dir(profile)
+            except ValueError as e:
+                return False, str(e)
+            if os.path.isdir(profile):
+                try:
+                    shutil.rmtree(profile)
+                except OSError as e:
+                    return False, f"could not remove {profile}: {e}"
         self.update_task(task_id, profile_reset_at=now())
         return True, None
 
@@ -308,11 +318,16 @@ class Database:
             return False, (f"task {task_id} is {task['status']}; "
                            "delete only while idle")
         profile = task["profile_dir"]
-        if profile and os.path.isdir(profile):
+        if profile:
             try:
-                shutil.rmtree(profile)
-            except OSError as e:
-                return False, f"could not remove {profile}: {e}"
+                profile = config.confined_profile_dir(profile)
+            except ValueError as e:
+                return False, str(e)
+            if os.path.isdir(profile):
+                try:
+                    shutil.rmtree(profile)
+                except OSError as e:
+                    return False, f"could not remove {profile}: {e}"
         with self._lock:
             self.conn.execute("DELETE FROM Task WHERE id=?", (task_id,))
             self.conn.commit()
@@ -522,8 +537,29 @@ class Database:
         cols = ", ".join(f"{k}=?" for k in fields)
         vals = list(fields.values()) + [run_id]
         with self._lock:
+            if fields.get("result") is not None:
+                self.conn.execute(
+                    "DELETE FROM RunVncSecret WHERE run_id=?", (run_id,))
             self.conn.execute(f"UPDATE Run SET {cols} WHERE id=?", vals)
             self.conn.commit()
+
+    def set_run_vnc_password(self, run_id, password) -> None:
+        """Store one live run's RFB password outside general Run rows."""
+        if not password:
+            raise ValueError("empty VNC password")
+        with self._lock:
+            self.conn.execute(
+                "INSERT OR REPLACE INTO RunVncSecret (run_id, password) "
+                "VALUES (?, ?)", (run_id, password))
+            self.conn.commit()
+
+    def get_run_vnc_password(self, run_id):
+        """Return the live run's RFB password, or None when absent/ended."""
+        with self._lock:
+            row = self.conn.execute(
+                "SELECT password FROM RunVncSecret WHERE run_id=?",
+                (run_id,)).fetchone()
+        return row["password"] if row is not None else None
 
     def list_runs(self, task_id=None):
         with self._lock:

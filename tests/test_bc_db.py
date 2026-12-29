@@ -20,10 +20,13 @@ class ProfileResetTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name)
+        self._old_profile_root = config.PROFILE_ROOT
+        config.PROFILE_ROOT = self.root / "profiles"
         self.db = bcd.Database(path=self.root / "test.db")
 
     def tearDown(self):
         self.db.close()
+        config.PROFILE_ROOT = self._old_profile_root
         self.tmp.cleanup()
 
     def task_columns(self, conn):
@@ -92,6 +95,29 @@ class ProfileResetTests(unittest.TestCase):
         ok, err = self.db.reset_profile(tid)
         self.assertTrue(ok, err)
         self.assertIsNotNone(self.db.get_task(tid)["profile_reset_at"])
+
+    def test_reset_profile_rejects_outside_root(self):
+        outside = self.root / "outside"
+        outside.mkdir()
+        marker = outside / "marker.txt"
+        marker.write_text("keep", encoding="utf-8")
+        tid = self.db.create_task("svc", "outside", profile_dir=str(outside))
+        ok, err = self.db.reset_profile(tid)
+        self.assertFalse(ok)
+        self.assertIn("escapes", err)
+        self.assertTrue(marker.exists())
+        self.assertIsNone(self.db.get_task(tid)["profile_reset_at"])
+
+    def test_reset_profile_rejects_the_profile_root_itself(self):
+        config.PROFILE_ROOT.mkdir(parents=True, exist_ok=True)
+        marker = config.PROFILE_ROOT / "marker.txt"
+        marker.write_text("keep", encoding="utf-8")
+        tid = self.db.create_task(
+            "svc", "root", profile_dir=str(config.PROFILE_ROOT))
+        ok, err = self.db.reset_profile(tid)
+        self.assertFalse(ok)
+        self.assertIn("root", err)
+        self.assertTrue(marker.exists())
 
     def test_reset_profile_rejected_for_a_running_or_waiting_task(self):
         tid = self.db.create_task("svc", "u3")
@@ -526,6 +552,16 @@ class DatabaseTests(unittest.TestCase):
         import json
         self.assertIn("error", json.loads(ps[0]["error"]))
 
+    def test_vnc_secret_is_separate_and_cleared_with_the_result(self):
+        tid = self.db.create_task("svc", "u1")
+        rid = self.db.create_run(tid)
+        self.assertIsNone(self.db.get_run_vnc_password(rid))
+        self.db.set_run_vnc_password(rid, "random-secret")
+        self.assertEqual(self.db.get_run_vnc_password(rid), "random-secret")
+        self.assertNotIn("vnc_password", self.db.get_run(rid).keys())
+        self.db.update_run(rid, result="success")
+        self.assertIsNone(self.db.get_run_vnc_password(rid))
+
     def test_active_and_waiting_runs(self):
         tid = self.db.create_task("svc", "u1")
         rid1 = self.db.create_run(tid)
@@ -663,10 +699,13 @@ class TaskOmissionAndDeleteTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name)
-        self.db = bcd.Database(path=self.root / "bc.db")
+        self._old_profile_root = config.PROFILE_ROOT
+        config.PROFILE_ROOT = self.root / "profiles"
+        self.db = bcd.Database(path=self.root / "test.db")
 
     def tearDown(self):
         self.db.close()
+        config.PROFILE_ROOT = self._old_profile_root
         self.tmp.cleanup()
 
     def test_migrate_adds_omitted_column_with_default_zero(self):
@@ -706,7 +745,7 @@ class TaskOmissionAndDeleteTests(unittest.TestCase):
         self.assertEqual(self.db.get_task(tid)["omitted"], 0)
 
     def test_delete_task_idle_removes_row_and_profile_keeps_history(self):
-        profile = self.root / "profile-1"
+        profile = self.root / "profiles" / "profile-1"
         profile.mkdir(parents=True, exist_ok=True)
         (profile / "cookie").write_text("data", encoding="utf-8")
         tid = self.db.create_task("svc-d", "u1", profile_dir=str(profile))
@@ -725,7 +764,7 @@ class TaskOmissionAndDeleteTests(unittest.TestCase):
         self.assertEqual([d["id"] for d in self.db.list_downloads()], [dl_id])
 
     def test_delete_task_rejects_non_idle(self):
-        profile = self.root / "profile-2"
+        profile = self.root / "profiles" / "profile-2"
         profile.mkdir(parents=True, exist_ok=True)
         tid = self.db.create_task("svc-r", "u1", profile_dir=str(profile))
         for status in ("running", "waiting"):
@@ -736,8 +775,23 @@ class TaskOmissionAndDeleteTests(unittest.TestCase):
             self.assertIsNotNone(self.db.get_task(tid))
             self.assertTrue(profile.is_dir())
 
+    def test_delete_task_rejects_a_symlink_escape(self):
+        config.PROFILE_ROOT.mkdir(parents=True, exist_ok=True)
+        outside = self.root / "outside"
+        outside.mkdir()
+        marker = outside / "marker.txt"
+        marker.write_text("keep", encoding="utf-8")
+        link = config.PROFILE_ROOT / "linked-profile"
+        link.symlink_to(outside, target_is_directory=True)
+        tid = self.db.create_task("svc", "link", profile_dir=str(link))
+        ok, err = self.db.delete_task(tid)
+        self.assertFalse(ok)
+        self.assertIn("escapes", err)
+        self.assertTrue(marker.exists())
+        self.assertIsNotNone(self.db.get_task(tid))
+
     def test_delete_task_tolerates_missing_profile_dir(self):
-        missing = self.root / "does-not-exist"
+        missing = self.root / "profiles" / "does-not-exist"
         tid = self.db.create_task("svc-m", "u1", profile_dir=str(missing))
         ok, err = self.db.delete_task(tid)
         self.assertTrue(ok)

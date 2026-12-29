@@ -556,6 +556,22 @@ async def test_waiting_view_no_novnc_port_shows_a_hint(user, testdb,
     await user.should_not_see(marker="session-novnc")
 
 
+async def test_novnc_password_is_live_only_and_never_in_the_url(user, testdb):
+    _task, run = _seed_running(testdb, novnc_port=6081)
+    testdb.set_run_vnc_password(run, "random-secret")
+    await _login(user, testdb)
+    await user.open(f"/runs/{run}")
+    (label,) = user.find(marker="session-vnc-password").elements
+    assert label.text == "random-secret"
+    (html,) = user.find(marker="session-novnc").elements
+    assert "random-secret" not in html.content
+
+    testdb.update_run(run, result="success")
+    await user.open(f"/runs/{run}")
+    await user.should_not_see(marker="session-vnc-password")
+    assert testdb.get_run_vnc_password(run) is None
+
+
 async def test_badge_tap_selects_the_element(user, testdb, tmp_path,
                                              monkeypatch):
     """Tapping a numbered badge selects the element into the action bar
@@ -1646,8 +1662,9 @@ async def test_manual_waiting_renders_live_capture_feed_and_updates_from_status(
     assert count_el.text == "2"
 
 
-def test_reset_profile_dir_wipes_and_recreates_directory(tmp_path):
-    from billcollector import runner
+def test_reset_profile_dir_wipes_and_recreates_directory(tmp_path, monkeypatch):
+    from billcollector import config, runner
+    monkeypatch.setattr(config, "PROFILE_ROOT", tmp_path)
     prof = tmp_path / "profile_suewag"
     (prof / "Default").mkdir(parents=True)
     stale = prof / "Default" / "Cookies"
@@ -1657,6 +1674,19 @@ def test_reset_profile_dir_wipes_and_recreates_directory(tmp_path):
 
     assert prof.is_dir()
     assert not stale.exists()
+
+
+def test_reset_profile_dir_rejects_outside_root(tmp_path, monkeypatch):
+    from billcollector import config, runner
+    root = tmp_path / "profiles"
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    marker = outside / "marker.txt"
+    marker.write_text("keep", encoding="utf-8")
+    monkeypatch.setattr(config, "PROFILE_ROOT", root)
+    with pytest.raises(ValueError, match="escapes"):
+        runner._reset_profile_dir(outside)
+    assert marker.exists()
 
 
 def test_ensure_pdf_preference_disables_password_and_translate_bubbles(tmp_path):

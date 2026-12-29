@@ -8,11 +8,14 @@ check), the surface drift detector, the schema<->constant equality, and
 the document-extension decision.
 """
 
+import pytest
 import yaml
 from types import SimpleNamespace
 
 from billcollector import config, recipe_safety, recipes, runner
 from billcollector.recipes import validate_recipe
+
+pytestmark = pytest.mark.default_portal_policy
 
 
 def document(methods, **step_options):
@@ -33,7 +36,7 @@ def load_local_recipe(name):
 
 # (a) Repo-wide positive: every local recipe (test fixtures + bourse
 # direct) passes the full validate_recipe gate, safety contract included.
-def test_every_local_recipe_passes_the_full_gate():
+def test_every_local_recipe_passes_the_full_gate(local_portal_policy):
     files = local_recipe_files()
     assert len(files) >= 9, "expected the shipped local recipes on disk"
     for path in files:
@@ -358,3 +361,364 @@ def test_get_by_id_control_word_is_rejected():
     assert 'get_by_id' in error
     assert "'zahlen'" in error
     assert 'zahlen-now' not in error
+
+
+def test_password_in_goto_url_is_rejected():
+    recipe = document([])
+    recipe['services'][0]['steps'][0]['methods'][0]['arguments'][0]['url'] = \
+        'https://synthetic.example/{{PASSWORD}}'
+    ok, error, data = validate_recipe(yaml.safe_dump(recipe))
+    assert not ok
+    assert data is None
+    assert error.startswith('invalid variable contract: ')
+    assert 'credential variable' in error
+
+
+@pytest.mark.parametrize(('method', 'arguments'), [
+    ('fill', [{'value': 'prefix-{{PASSWORD}}'}]),
+    ('fill', [{'selector': '{{USERNAME}}'}]),
+    ('fill', [{'{{PASSWORD}}': 'value'}]),
+    ('press', [{'key': '{{PASSWORD}}'}]),
+    ('click', [{'value': '{{PASSWORD}}'}]),
+    ('wait_user', [{'prompt': '{{OTP}}'}]),
+])
+def test_credential_tokens_are_rejected_outside_their_exact_sinks(method, arguments):
+    ok, error, data = validate_recipe(yaml.safe_dump(document([
+        {'method': method, 'arguments': arguments}])))
+    assert not ok
+    assert data is None
+    assert 'credential variable' in error
+
+
+def test_nested_fill_value_is_not_an_exact_credential_sink():
+    from billcollector.variables import validate_credential_arguments
+
+    with pytest.raises(ValueError, match='credential variable'):
+        validate_credential_arguments(
+            'fill', [{'options': {'value': '{{PASSWORD}}'}}])
+
+
+@pytest.mark.parametrize('arguments', [
+    [{'key': '{{OTP}}'}],
+    ['{{OTP}}'],
+])
+def test_otp_is_allowed_as_an_exact_press_key(arguments):
+    ok, error, data = validate_recipe(yaml.safe_dump(document([
+        {'method': 'locator', 'arguments': [{'selector': '#otp'}]},
+        {'method': 'press', 'arguments': arguments},
+    ])))
+    assert ok, error
+    assert data is not None
+
+
+@pytest.mark.parametrize('url', [
+    'http://example.com/',
+    'https://127.0.0.1/',
+    'https://127.1/',
+    'https://2130706433/',
+    'https://0x7f000001/',
+    'https://localhost/',
+    'https://10.0.0.1/',
+    'https://172.16.0.1/',
+    'https://192.168.1.1/',
+    'https://169.254.169.254/',
+    'https://[::1]/',
+    'https://[fe80::1]/',
+    'https://host.docker.internal/',
+    'file:///etc/passwd',
+    'javascript:alert(1)',
+    'https://user:secret@example.com/',
+])
+def test_goto_policy_refuses_insecure_and_local_destinations(url, monkeypatch):
+    monkeypatch.delenv(recipe_safety.ALLOW_INSECURE_HTTP_ENV, raising=False)
+    recipe = document([])
+    recipe['services'][0]['steps'][0]['methods'][0]['arguments'][0]['url'] = url
+    ok, error, data = validate_recipe(yaml.safe_dump(recipe))
+    assert not ok
+    assert data is None
+    assert error.startswith(recipes.GOTO_POLICY_ERROR)
+    assert 'secret' not in error
+
+
+def test_http_opt_in_never_allows_private_destinations(monkeypatch):
+    recipe = document([])
+    goto = recipe['services'][0]['steps'][0]['methods'][0]['arguments'][0]
+    monkeypatch.delenv(recipe_safety.ALLOW_INSECURE_HTTP_ENV, raising=False)
+    goto['url'] = 'http://example.com/'
+    assert not validate_recipe(yaml.safe_dump(recipe))[0]
+    monkeypatch.setenv(recipe_safety.ALLOW_INSECURE_HTTP_ENV, '1')
+    assert validate_recipe(yaml.safe_dump(recipe))[0]
+    goto['url'] = 'http://127.0.0.1:8787/'
+    assert not validate_recipe(yaml.safe_dump(recipe))[0]
+    goto['url'] = 'https://127.0.0.1:8787/'
+    assert not validate_recipe(yaml.safe_dump(recipe))[0]
+
+
+def test_local_portal_policy_is_explicit_test_scope(local_portal_policy):
+    recipe = document([])
+    recipe['services'][0]['steps'][0]['methods'][0]['arguments'][0]['url'] = \
+        'http://127.0.0.1:8787/'
+    assert validate_recipe(yaml.safe_dump(recipe))[0]
+
+
+class _OriginPage:
+    def __init__(self, url):
+        self.url = url
+        self.received = []
+
+    def evaluate(self, _script):
+        return []
+
+    def fill(self, value):
+        self.received.append(value)
+
+    def goto(self, url):
+        self.received.append(url)
+
+    def press(self, key):
+        self.received.append(key)
+
+
+def _fill_step(value='{{PASSWORD}}'):
+    return {'step': 1, 'methods': [
+        {'method': 'fill', 'arguments': [{'value': value}]}]}
+
+
+def test_runtime_rejects_invalid_credential_placement_before_fill():
+    page = _OriginPage('https://synthetic.example/')
+    bcs = SimpleNamespace(service='synthetic', page=page, pwd='secret')
+    with pytest.raises(runner.StepAbortError):
+        runner._process_step(bcs, _fill_step('prefix-{{PASSWORD}}'))
+    assert page.received == []
+
+
+def test_reserved_dispatch_rejects_credentials_before_pause_or_login_setup():
+    wait_method = {'method': 'wait_user', 'arguments': [
+        {'until': {'selector': '{{PASSWORD}}'}}]}
+    with pytest.raises(ValueError, match='credential variable'):
+        runner._execute_wait_user_step(SimpleNamespace(), {'step': 1}, wait_method)
+    login = {'methods': [{'method': 'login', 'arguments': [
+        {'success': {'selector': '{{PASSWORD}}'}}]}]}
+    ctx = SimpleNamespace(bcs=SimpleNamespace(service='synthetic'))
+    with pytest.raises(ValueError, match='credential variable'):
+        runner._execute_login(ctx, login)
+
+
+def test_runtime_goto_policy_is_enforced_before_navigation(monkeypatch):
+    monkeypatch.delenv(recipe_safety.ALLOW_INSECURE_HTTP_ENV, raising=False)
+    page = _OriginPage('about:blank')
+    bcs = SimpleNamespace(service='synthetic', page=page)
+    step = {'step': 1, 'methods': [
+        {'method': 'goto', 'arguments': [{'url': 'http://example.com/'}]}]}
+    with pytest.raises(runner.StepAbortError):
+        runner._process_step(bcs, step)
+    assert page.received == []
+
+
+def test_page_level_otp_press_is_refused_but_matching_locator_press_succeeds(monkeypatch):
+    class Target:
+        def __init__(self, url):
+            self.url = url
+            self.received = []
+
+        def press(self, key):
+            self.received.append(key)
+
+    class Page(_OriginPage):
+        def __init__(self, target):
+            super().__init__('https://portal.invalid/login')
+            self.target = target
+
+        def locator(self, selector):
+            return self.target
+
+    target = Target('https://portal.invalid/login')
+    page = Page(target)
+    bcs = SimpleNamespace(
+        service='synthetic', page=page, credential_uris=('https://portal.invalid/',))
+    press = {'method': 'press', 'arguments': [{'key': '{{OTP}}'}]}
+    with pytest.raises(runner.StepAbortError):
+        runner._process_step(bcs, {'step': 1, 'methods': [press]})
+    assert page.received == []
+    monkeypatch.setitem(runner.VARIABLE_MAP, '{{OTP}}', lambda _bcs: '123456')
+    state = runner._process_step(bcs, {'step': 1, 'methods': [
+        {'method': 'locator', 'arguments': [{'selector': '#otp'}]}, press]})
+    assert target.received == ['123456']
+    assert not state.error_status
+
+
+def test_matching_origin_allows_credential_fill():
+    page = _OriginPage('https://portal.invalid/login')
+    bcs = SimpleNamespace(
+        service='synthetic', page=page, pwd='secret',
+        credential_uris=('https://portal.invalid/',))
+    state = runner._process_step(bcs, _fill_step())
+    assert page.received == ['secret']
+    assert not state.error_status
+
+
+@pytest.mark.parametrize('uris', [(), None, ('https://portal.invalid/',)])
+def test_non_matching_or_missing_origin_fails_closed_before_fill(uris):
+    page = _OriginPage('https://attacker.invalid/login')
+    bcs = SimpleNamespace(
+        service='synthetic', page=page, pwd='secret', credential_uris=uris)
+    with pytest.raises(runner.StepAbortError):
+        runner._process_step(bcs, _fill_step())
+    assert page.received == []
+
+
+def test_target_frame_origin_not_top_page_origin_controls_fill():
+    class Target:
+        def __init__(self):
+            self.received = []
+
+        def evaluate(self, script):
+            if 'ownerDocument' in script:
+                return 'https://attacker.invalid/frame'
+            return []
+
+        def fill(self, value):
+            self.received.append(value)
+
+    class Page(_OriginPage):
+        def __init__(self, target):
+            super().__init__('https://portal.invalid/')
+            self.target = target
+
+        def locator(self, selector):
+            return self.target
+
+    target = Target()
+    page = Page(target)
+    bcs = SimpleNamespace(
+        service='synthetic', page=page, pwd='secret',
+        credential_uris=('https://portal.invalid/',))
+    step = {'step': 1, 'methods': [
+        {'method': 'locator', 'arguments': [{'selector': '#password'}]},
+        {'method': 'fill', 'arguments': [{'value': '{{PASSWORD}}'}]},
+    ]}
+    with pytest.raises(runner.StepAbortError):
+        runner._process_step(bcs, step)
+    assert target.received == []
+
+
+@pytest.mark.parametrize(('target', 'uris'), [
+    ('https://portal.example.com/login', ['https://portal.example.com/other']),
+    ('https://portal.example.com:443/login', ['https://portal.example.com']),
+    ('https://accounts.example.co.uk/login', ['https://example.co.uk']),
+    ('http://127.0.0.1:8787/login', ['http://127.0.0.1:8787']),
+    ('http://127.1:8787/login', ['http://127.0.0.1:8787']),
+])
+def test_credential_origin_matching_accepts_exact_host_and_etld_plus_one(target, uris):
+    recipe_safety.ensure_credential_origin(target, uris)
+
+
+@pytest.mark.parametrize(('target', 'uris'), [
+    ('http://accounts.example.co.uk/', ['https://example.co.uk']),
+    ('https://accounts.example.co.uk:444/', ['https://example.co.uk']),
+    ('https://example.co.uk.attacker.test/', ['https://example.co.uk']),
+    ('https://portal.example.com/', []),
+    ('https://portal.example.com/', None),
+    ('https://portal.example.com/', ['not-a-url']),
+])
+def test_credential_origin_matching_fails_closed(target, uris):
+    with pytest.raises(ValueError, match='credential input refused'):
+        recipe_safety.ensure_credential_origin(target, uris)
+
+
+def test_legacy_dispatch_also_fails_closed_on_origin_mismatch():
+    import BillCollectorServices_pw as batch
+
+    page = _OriginPage('https://attacker.invalid/login')
+    bcs = SimpleNamespace(
+        service='synthetic', page=page, pwd='secret',
+        credential_uris=('https://portal.invalid/',))
+    with pytest.raises(batch.StepAbortError):
+        batch.process_step(bcs, _fill_step())
+    assert page.received == []
+
+
+def _local_legacy_recipe(tmp_path):
+    recipe = document([])
+    recipe['services'][0]['steps'][0]['methods'][0]['arguments'][0]['url'] = \
+        'http://127.0.0.1:8787/'
+    path = tmp_path / 'recipe.yaml'
+    path.write_text(yaml.safe_dump(recipe), encoding='utf-8')
+    return path
+
+
+def test_legacy_recipe_validation_uses_default_goto_policy(tmp_path, monkeypatch):
+    from helpers.BillCollectorCheckRecipe import CheckRecipe
+
+    monkeypatch.delenv(recipe_safety.ALLOW_INSECURE_HTTP_ENV, raising=False)
+    path = _local_legacy_recipe(tmp_path)
+    assert CheckRecipe(str(path), str(config.RECIPE_SCHEMA)) is None
+
+
+def test_legacy_recipe_validation_accepts_test_scoped_local_policy(
+        tmp_path, local_portal_policy):
+    from helpers.BillCollectorCheckRecipe import CheckRecipe
+
+    path = _local_legacy_recipe(tmp_path)
+    assert CheckRecipe(str(path), str(config.RECIPE_SCHEMA)) is not None
+
+
+def test_real_browser_cross_origin_frame_fill_fails_closed(caplog):
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from playwright.sync_api import sync_playwright
+
+    def start_server(body):
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                payload = body.encode()
+                self.send_response(200)
+                self.send_header('Content-Type', 'text/html')
+                self.send_header('Content-Length', str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+            def log_message(self, *_args):
+                pass
+
+        server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        return server, thread
+
+    frame_server, frame_thread = start_server(
+        '<label for="password">Password</label><input id="password" type="password">')
+    frame_origin = f'http://127.0.0.1:{frame_server.server_port}'
+    page_server, page_thread = start_server(
+        f'<iframe src="{frame_origin}/frame"></iframe>')
+    page_origin = f'http://127.0.0.1:{page_server.server_port}'
+    try:
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch(headless=True)
+            page = browser.new_page()
+            page.goto(page_origin)
+            bcs = SimpleNamespace(
+                service='synthetic', page=page, pwd='secret',
+                credential_uris=(page_origin,))
+            step = {'step': 1, 'methods': [
+                {'method': 'frame_locator', 'arguments': [{'selector': 'iframe'}]},
+                {'method': 'get_by_label', 'arguments': [{'text': 'Password'}]},
+                {'method': 'fill', 'arguments': [{'value': '{{PASSWORD}}'}]},
+            ]}
+            with pytest.raises(runner.StepAbortError):
+                runner._process_step(bcs, step)
+            field = page.frame_locator('iframe').locator('#password')
+            assert field.input_value() == ''
+            bcs.credential_uris = (frame_origin,)
+            state = runner._process_step(bcs, step)
+            assert field.input_value() == 'secret'
+            assert not state.error_status
+            assert 'secret' not in caplog.text
+            browser.close()
+    finally:
+        page_server.shutdown()
+        frame_server.shutdown()
+        page_server.server_close()
+        frame_server.server_close()
+        page_thread.join()
+        frame_thread.join()

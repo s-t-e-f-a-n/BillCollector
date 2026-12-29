@@ -437,8 +437,14 @@ async def test_catalog_key_without_local_file_offers_install(
     user.find(kind=ui.table).trigger(
         "rowaction", {"action": "install", "key": "svc-f"})
     path = config.recipe_save_path_for("svc-f")
+    assert not path.exists()
+    await user.should_see(marker="recipe-install-diff")
+    await _wait(lambda: next(iter(user.find(
+        marker="recipe-install-confirm").elements)).enabled,
+                "catalog review did not enable confirmation")
+    user.find(marker="recipe-install-confirm").click()
     await _wait(lambda: path.exists(),
-                "install did not write the recipe file")
+                "reviewed install did not write the recipe file")
     assert path.read_text(encoding="utf-8") == text
     assert hashlib.sha256(path.read_bytes()).hexdigest() == _sha(text)
     assert len(file_calls) == 1
@@ -454,12 +460,38 @@ async def test_catalog_key_without_local_file_offers_install(
     assert row_f["state"] == "installed"
 
 
+async def test_install_review_flags_vault_host_mismatch(
+        user, testdb, tmp_path, monkeypatch):
+    text = _recipe("svc-f")
+    _stub_fetch(monkeypatch, entries=[_entry("svc-f", sha=_sha(text))])
+    _stub_file_fetch(monkeypatch, text)
+    _seed_files(tmp_path, monkeypatch)
+    _seed_tasks(testdb)
+    testdb.create_task("svc-f", "user1", enabled=True)
+    from billcollector.ui import catalog_review
+    monkeypatch.setattr(
+        catalog_review, "vault_login_uris",
+        lambda *_args: ("https://portal.example/",))
+    await _login(user, testdb)
+    await user.open("/recipes")
+    await user.should_see(kind=ui.table, retries=10)
+    user.find(kind=ui.table).trigger(
+        "rowaction", {"action": "install", "key": "svc-f"})
+    await user.should_see(marker="catalog-review-warning")
+    warnings = user.find(marker="catalog-review-warning").elements
+    assert any("127.0.0.1" in warning.text
+               and "portal.example" in warning.text for warning in warnings)
+    path = config.recipe_save_path_for("svc-f")
+    assert not path.exists()
+    user.find(marker="recipe-install-cancel").click()
+    assert not path.exists()
+
+
 async def test_update_confirmation_replaces_the_local_file(
         user, testdb, tmp_path, monkeypatch):
     """A local file that differs from the index's sha pin offers Update;
-    the overwrite confirmation (D4) is explicit - Cancel keeps the local
-    file (and fetches nothing), Replace overwrites it with the pinned
-    content."""
+    the diff review is explicit - Cancel keeps the local file, and Replace
+    writes only the reviewed pinned content."""
     new_text = _recipe("svc-a").replace("Full happy path.",
                                         "Full happy path, updated.")
     _stub_fetch(monkeypatch, entries=[_entry("svc-a", sha=_sha(new_text),
@@ -485,14 +517,14 @@ async def test_update_confirmation_replaces_the_local_file(
     (message,) = user.find(marker="recipe-update-message").elements
     assert "Replace the local recipe for svc-a?" in message.text
 
-    # Cancel keeps the local file and does not run the install gate.
+    # Cancel keeps the local file; the preceding fetch is the diff review.
     # (The dialog's close itself is not assertable: Dialog.close sets
     # value=False, which the browserless ElementFilter does not model as
     # hidden - the file and the fetch call count are the contract.)
     user.find(marker="recipe-update-cancel").click()
     assert (recipe_dir / config.recipe_filename_for("svc-a")).read_text(
         encoding="utf-8") == original
-    assert file_calls == []
+    assert len(file_calls) == 1
 
     # Re-offer from a fresh page (the closed dialog's buttons would
     # still match the marker in the simulation): Replace overwrites,
@@ -501,13 +533,16 @@ async def test_update_confirmation_replaces_the_local_file(
     await user.should_see(kind=ui.table, retries=10)
     user.find(kind=ui.table).trigger(
         "rowaction", {"action": "update", "key": "svc-a", "name": "svc-a"})
-    await user.should_see(marker="recipe-update-confirm")
+    await user.should_see(marker="recipe-update-diff")
+    await _wait(lambda: next(iter(user.find(
+        marker="recipe-update-confirm").elements)).enabled,
+                "update review did not enable confirmation")
     user.find(marker="recipe-update-confirm").click()
     path = config.recipe_save_path_for("svc-a")
     await _wait(lambda: path.read_text(encoding="utf-8") == new_text,
                 "Replace did not overwrite the local recipe file")
     assert hashlib.sha256(path.read_bytes()).hexdigest() == _sha(new_text)
-    assert len(file_calls) == 1
+    assert len(file_calls) == 2
 
     await user.open("/recipes")
     await user.should_see(kind=ui.table, retries=10)

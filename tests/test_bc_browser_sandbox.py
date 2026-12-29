@@ -15,7 +15,22 @@ def test_daemon_requests_sandbox_on_persistent_browser(tmp_path, monkeypatch):
                               bcs=SimpleNamespace())
     playwright = Mock()
     runner._launch_browser(context, playwright)
-    assert playwright.chromium.launch_persistent_context.call_args.kwargs["chromium_sandbox"] is True
+    kwargs = playwright.chromium.launch_persistent_context.call_args.kwargs
+    assert kwargs["chromium_sandbox"] is True
+    assert kwargs["permissions"] == []
+    launched = playwright.chromium.launch_persistent_context.return_value
+    launched.clear_permissions.assert_called_once_with()
+
+
+def test_legacy_launch_clears_browser_permissions(tmp_path, monkeypatch):
+    monkeypatch.setattr(batch, "CHROMIUM_PLAYWRIGHT_PROFILE", str(tmp_path / "batch"))
+    monkeypatch.setattr(batch, "init_browser_profile", lambda: True)
+    playwright = Mock()
+    browser = playwright.chromium.launch_persistent_context.return_value
+    assert batch.InitBrowser(playwright, SimpleNamespace(dbg=False)) is browser
+    kwargs = playwright.chromium.launch_persistent_context.call_args.kwargs
+    assert kwargs["permissions"] == []
+    browser.clear_permissions.assert_called_once_with()
 
 
 @pytest.mark.parametrize("prefix", ["-", "--"])

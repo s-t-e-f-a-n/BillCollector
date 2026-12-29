@@ -45,12 +45,41 @@ os.environ["BC_DB_FILE"] = str(_TEST_ROOT / "db" / "bc.db")
 os.environ["BC_PROFILE_ROOT"] = str(_TEST_ROOT / "profiles")
 os.environ["BC_LOG_DIR"] = str(_TEST_ROOT / "logs")
 os.environ["BC_DOWNLOAD_DIR"] = str(_TEST_ROOT / "downloads")
+os.environ["BC_UI_ALLOWED_HOSTS"] = "test,testserver"
 # The collapsible-sidebar state (round 2 D6) persists in NiceGUI's
 # user storage. Storage.path is a class attribute read when
 # nicegui.storage is imported, so the path must be set here, before
 # any test module imports nicegui.
 os.environ["NICEGUI_STORAGE_PATH"] = str(_TEST_ROOT / ".nicegui")
 atexit.register(shutil.rmtree, _TEST_ROOT, ignore_errors=True)
+
+
+def _apply_local_portal_policy(monkeypatch):
+    from billcollector import egress, recipe_safety
+
+    monkeypatch.setenv(recipe_safety.ALLOW_INSECURE_HTTP_ENV, "1")
+    monkeypatch.setattr(egress, "ALLOW_PRIVATE_EGRESS", True)
+    monkeypatch.setattr(recipe_safety, "_LOCAL_HOSTNAMES", frozenset())
+    monkeypatch.setattr(
+        recipe_safety, "_forbidden_ip",
+        lambda address: (address.is_unspecified or address.is_multicast
+                         or address.is_reserved))
+
+
+@pytest.fixture
+def local_portal_policy(monkeypatch):
+    """Test-scoped loopback policy; production has no private-network opt-in."""
+    _apply_local_portal_policy(monkeypatch)
+
+
+@pytest.fixture(autouse=True)
+def portal_policy_by_default(request, monkeypatch):
+    """Apply the legacy loopback fixture unless a test opts into defaults."""
+    if request.node.get_closest_marker("default_portal_policy") is None:
+        _apply_local_portal_policy(monkeypatch)
+    yield
+    from billcollector import egress
+    egress.close_all_proxies()
 
 
 @pytest.fixture(autouse=True)

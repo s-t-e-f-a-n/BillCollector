@@ -43,7 +43,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "apps"))
 
 from billcollector import vncproxy  # noqa: E402
 from billcollector.db import Database  # noqa: E402
-from billcollector.ui.auth import get_session_secret  # noqa: E402
+from billcollector.ui.auth import (  # noqa: E402
+    get_session_secret,
+    hash_password,
+    set_password_hash,
+)
 
 
 # ---- shared helpers ---------------------------------------------------------
@@ -89,6 +93,7 @@ def testdb():
     ``user`` fixture runs ``tests/ui_test_main.py``, which publishes its DB
     path in ``BC_UI_TEST_DB``)."""
     db = Database(path=os.environ["BC_UI_TEST_DB"])
+    set_password_hash(db, hash_password("test-password"))
     yield db
     db.close()
 
@@ -116,7 +121,8 @@ async def test_authenticated_request_serves_the_client_files(user, testdb,
 
     headers = {"cookie": "session=" + _session_cookie(get_session_secret(testdb))}
     index = await user.http_client.get("/vnc/6080/", headers=headers)
-    assert index.status_code == 200
+    assert index.status_code == 200, (
+        index.status_code, index.headers.get("location"), index.text)
     assert "vnc client" in index.text
     assert index.headers["content-type"].startswith("text/html")
 
@@ -223,10 +229,13 @@ def ws_app(ws_db):
     return app
 
 
-def _ws_scope(port: int, cookie: str | None = None) -> dict:
+def _ws_scope(port: int, cookie: str | None = None,
+              origin: str | None = "http://test") -> dict:
     """A raw ASGI websocket scope for ``/vnc/<port>/websockify`` (with the
     session cookie when given) - the shape the server transport provides."""
     headers = [(b"host", b"test")]
+    if origin is not None:
+        headers.append((b"origin", origin.encode("utf-8")))
     if cookie is not None:
         headers.append((b"cookie", ("session=" + cookie).encode("utf-8")))
     path = f"/vnc/{port}/websockify"
@@ -307,6 +316,38 @@ async def test_websocket_upgrade_with_a_disallowed_port_is_rejected(ws_app, ws_d
                         "the disallowed-port upgrade was not closed")
         (close,) = [m for m in sent if m["type"] == "websocket.close"]
         assert close.get("code") == 1008
+        assert not any(m["type"] == "websocket.accept" for m in sent)
+    finally:
+        _cancel_task(task)
+
+
+async def test_websocket_without_origin_is_rejected(ws_app, ws_db):
+    port = _free_port_in_window()
+    ws_db.set_setting("display_count", str(port - 6080 + 1))
+    _seed_live_run(ws_db, port)
+    cookie = _session_cookie(get_session_secret(ws_db))
+    sent, _q, task = await _drive_websocket(
+        ws_app, _ws_scope(port, cookie, origin=None))
+    try:
+        await _wait_for(sent, lambda s: any(m["type"] == "websocket.close"
+                                            for m in s),
+                        "the origin-less upgrade was not closed")
+        assert not any(m["type"] == "websocket.accept" for m in sent)
+    finally:
+        _cancel_task(task)
+
+
+async def test_cross_origin_websocket_is_rejected(ws_app, ws_db):
+    port = _free_port_in_window()
+    ws_db.set_setting("display_count", str(port - 6080 + 1))
+    _seed_live_run(ws_db, port)
+    cookie = _session_cookie(get_session_secret(ws_db))
+    sent, _q, task = await _drive_websocket(
+        ws_app, _ws_scope(port, cookie, origin="http://evil.example"))
+    try:
+        await _wait_for(sent, lambda s: any(m["type"] == "websocket.close"
+                                            for m in s),
+                        "the cross-origin upgrade was not closed")
         assert not any(m["type"] == "websocket.accept" for m in sent)
     finally:
         _cancel_task(task)

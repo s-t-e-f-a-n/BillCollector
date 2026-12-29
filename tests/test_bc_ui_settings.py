@@ -54,7 +54,6 @@ TEXT_FIELDS = (
     ("display_start", "101", "101"),
     ("download_dir", "/data/downloads", "/data/downloads"),
     ("ui_base_url", "http://10.0.0.5:8000", "http://10.0.0.5:8000"),
-    ("vnc_password", "vnc-test-pass", "vnc-test-pass"),
 )
 
 # The tab of each field (Phase 4 item 1: the tab's Save validates +
@@ -72,7 +71,6 @@ TAB_OF = {
     "recipe_catalog_url": "catalog",
     "recipe_contribute_repo": "catalog",
     "display_start": "system",
-    "vnc_password": "system",
 }
 
 
@@ -308,7 +306,7 @@ async def test_vault_fields_round_trip_and_allow_empty(user, testdb):
 
 
 async def test_password_change_rejects_the_old_and_accepts_the_new(
-        user, testdb):
+        user, testdb, monkeypatch):
     """The change form (its own action, not the single Save) writes the
     new bcrypt hash; the old password is rejected at login, the new one
     accepted."""
@@ -321,12 +319,16 @@ async def test_password_change_rejects_the_old_and_accepts_the_new(
 
     assert user.notify.contains("Password updated")
     assert auth.verify_password(NEW_PASSWORD, auth.get_password_hash(testdb))
+    now = [1000.0]
+    monkeypatch.setattr(auth, "_now", lambda: now[0])
+    monkeypatch.setattr(auth, "_backoff_jitter", lambda: 0.0)
 
     response = await user.http_client.post(
         "/login", data={"password": GOOD_PASSWORD}, follow_redirects=False)
     assert response.status_code == 303
     assert response.headers["location"] == "/login?error=wrong_password"
 
+    now[0] = 1002.0
     response = await user.http_client.post(
         "/login", data={"password": NEW_PASSWORD}, follow_redirects=False)
     assert response.status_code == 303

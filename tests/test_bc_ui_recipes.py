@@ -1357,9 +1357,15 @@ async def test_preview_renders_and_install_writes_the_file(
 
     user.find(marker="recipe-install").click()
     path = config.recipe_save_path_for(service)
-    await _wait(lambda: path.exists(), "install did not write the file")
+    assert not path.exists()
+    await user.should_see(marker="recipe-install-diff")
+    await _wait(lambda: next(iter(user.find(
+        marker="recipe-install-confirm").elements)).enabled,
+                "preview review did not enable confirmation")
+    user.find(marker="recipe-install-confirm").click()
+    await _wait(lambda: path.exists(), "reviewed install did not write the file")
     assert path.read_text(encoding="utf-8") == text
-    assert len(file_calls) == 2  # the preview fetch, then the install's
+    assert len(file_calls) == 2  # the preview fetch, then the review fetch
 
     # The success navigation is client-side (the simulation cannot run
     # it): re-open the page - the file exists now, so the editor renders
@@ -1486,28 +1492,33 @@ async def test_card_offers_update_when_the_local_file_differs(
     assert editor.value == _recipe(service)
 
     user.find(marker="recipe-catalog-update").click()
+    await user.should_see(marker="recipe-catalog-update-message")
     (message,) = user.find(
         marker="recipe-catalog-update-message").elements
     assert message.text == (f"Replace the local recipe for {service}? "
                             "Local edits will be overwritten.")
-    # Cancel keeps the local file and does not run the install gate.
+    # Cancel keeps the local file; the preceding fetch is the diff review.
     # (The dialog's close itself is not assertable: Dialog.close sets
     # value=False, which the browserless ElementFilter does not model as
     # hidden - the file and the fetch call count are the contract.)
     user.find(marker="recipe-catalog-update-cancel").click()
     assert local["path"].read_text(encoding="utf-8") == _recipe(service)
-    assert file_calls == []
+    assert len(file_calls) == 1
 
     # Re-offer from a fresh page (the closed dialog's buttons would
     # still match the marker in the simulation): Replace overwrites.
     await user.open(f"/recipes/{service}")
     await user.should_see(marker="recipe-catalog-update", retries=10)
     user.find(marker="recipe-catalog-update").click()
+    await user.should_see(marker="recipe-catalog-update-diff")
+    await _wait(lambda: next(iter(user.find(
+        marker="recipe-catalog-update-confirm").elements)).enabled,
+                "card review did not enable confirmation")
     user.find(marker="recipe-catalog-update-confirm").click()
     await _wait(
         lambda: local["path"].read_text(encoding="utf-8") == updated_text,
         "Replace did not overwrite the local recipe file")
-    assert len(file_calls) == 1
+    assert len(file_calls) == 2
 
     # The success navigation is client-side (the simulation cannot run
     # it): re-open the page - the editor shows the updated content and
@@ -1962,8 +1973,7 @@ async def test_recipe_test_run_rerecord_and_catalog_preview_diff(
     await user.should_see(marker="recipe-catalog-update", retries=10)
 
     user.find(marker="recipe-catalog-update").click()
-    await user.should_see(marker="recipe-catalog-update-preview")
-    user.find(marker="recipe-catalog-update-preview").click()
+    await user.should_see(marker="recipe-catalog-update-diff")
     await user.should_see("+# catalog update", retries=10)
     assert fetched == [service]
     user.find(marker="recipe-catalog-update-cancel").click()

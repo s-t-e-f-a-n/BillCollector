@@ -50,15 +50,69 @@ from pathlib import Path
 from unittest import mock
 
 import yaml
+import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "apps"))
 
-from billcollector import config, display, pause, runner  # noqa: E402
+from billcollector import config, display, egress, pause, runner  # noqa: E402
 from billcollector.control import ControlClient, ControlError, PROTOCOL_VERSION  # noqa: E402
 from billcollector.db import Database  # noqa: E402
 from billcollector.recipes import validate_recipe  # noqa: E402
 from billcollector.redaction import sanitize_url  # noqa: E402
 from billcollector.vault import VaultAPIError  # noqa: E402
+
+
+def _dummy_auth_file(path, _password):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(b"test-auth")
+    path.chmod(0o600)
+    return path
+
+
+@pytest.fixture
+def manual_proxy():
+    proxy = mock.Mock()
+    proxy.url = "http://127.0.0.1:9999"
+    proxy.policy.validate_url = mock.Mock()
+    return proxy
+
+
+@pytest.fixture(autouse=True)
+def stub_manual_egress(request, manual_proxy):
+    manual = mock.Mock()
+    with tempfile.TemporaryDirectory() as auth_dir, \
+            mock.patch.object(config, "VNC_AUTH_DIR", Path(auth_dir)), \
+            mock.patch.object(display, "write_rfb_auth",
+                              side_effect=_dummy_auth_file), \
+            mock.patch.object(runner.egress, "EgressProxy",
+                              return_value=manual_proxy), \
+            mock.patch.object(runner.egress, "ManualEgress",
+                              return_value=manual) as manual_type:
+        if request.instance is not None:
+            request.instance.manual_proxy = manual_proxy
+            request.instance.manual_type = manual_type
+        yield manual_proxy, manual_type
+
+
+def test_clipboard_timer_clears_and_can_be_cancelled():
+    with mock.patch.object(runner, "_x11_clipboard") as write:
+        runner._schedule_clipboard_clear(0.01)
+        time.sleep(0.05)
+        write.assert_called_once_with(" ")
+        runner._schedule_clipboard_clear(30)
+        runner._cancel_clipboard_clear()
+        write.reset_mock()
+        time.sleep(0.02)
+        write.assert_not_called()
+
+
+def test_first_paste_cancels_timer_and_clears():
+    with mock.patch.object(runner, "_x11_clipboard") as write, \
+            mock.patch.object(runner, "_cancel_clipboard_clear") as cancel:
+        runner._clipboard_pasted()
+        cancel.assert_called_once_with()
+        write.assert_called_once_with(" ")
 
 
 class _FakeChromeProc:
@@ -257,20 +311,28 @@ class ManualSessionTests(unittest.TestCase):
             self.assertFalse(thread.is_alive())
 
     def test_start_url_vault_url_wins(self):
-        """The vault item's login URL beats the task's start URL."""
+        """The vault URL wins and reaches CDP, never Chrome argv."""
+        manual_type = self.manual_type
         self.fake_proc = _FakeChromeProc(exit_immediately=True)
         self._run_task(
             credentials={"item_id": "i1", "user": "u1", "password": "p",
                          "otp": None, "url": "https://vault.example/portal"})
-        self.assertEqual(self.popen_args[-1], "https://vault.example/portal")
+        self.assertEqual(self.popen_args[-1], "about:blank")
+        self.assertNotIn("https://vault.example/portal", self.popen_args)
+        self.assertEqual(manual_type.call_args.args[1],
+                         "https://vault.example/portal")
 
     def test_start_url_task_url_when_no_vault_url(self):
-        """Without a vault item URL the task's start URL is used."""
+        """Without a vault item URL the task URL reaches CDP, not argv."""
+        manual_type = self.manual_type
         self.fake_proc = _FakeChromeProc(exit_immediately=True)
         self._run_task(credentials={"item_id": "i1", "user": "u1",
                                     "password": "p", "otp": None,
                                     "url": None})
-        self.assertEqual(self.popen_args[-1], "http://task.example/start")
+        self.assertEqual(self.popen_args[-1], "about:blank")
+        self.assertNotIn("http://task.example/start", self.popen_args)
+        self.assertEqual(manual_type.call_args.args[1],
+                         "http://task.example/start")
 
     def test_blank_tab_when_no_start_url_configured(self):
         """Vault down and no task start URL: Chrome opens a plain new tab
@@ -279,8 +341,16 @@ class ManualSessionTests(unittest.TestCase):
         self.fake_proc = _FakeChromeProc(exit_immediately=True)
         self._run_task(vault_error=VaultAPIError("vault down"))
         self.assertNotIn("http://task.example/start", self.popen_args)
+        self.assertEqual(self.popen_args[-1], "about:blank")
         self.assertFalse(any(a.startswith(("http://", "https://"))
                              for a in self.popen_args))
+
+    def test_invalid_start_url_is_rejected_before_chrome(self):
+        self.manual_proxy.policy.validate_url.side_effect = egress.EgressDenied(
+            "invalid start URL")
+        self.fake_proc = _FakeChromeProc(exit_immediately=True)
+        assert self._run_task() == 1
+        assert self.popen_args is None
 
     def test_launch_flags(self):
         """The launch carries the session flags: shared profile, per-run
@@ -1088,6 +1158,12 @@ class _FakeCdpContext:
 
     def add_init_script(self, script):
         self.init_scripts.append(script)
+
+    def clear_permissions(self):
+        pass
+
+    def route(self, *_args):
+        pass
 
     def on(self, event, callback):
         self.handlers.append(event)

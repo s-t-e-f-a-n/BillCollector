@@ -94,6 +94,8 @@ async def _login(user, testdb) -> None:
     response = await user.http_client.post(
         "/login", data={"password": GOOD_PASSWORD}, follow_redirects=False)
     assert response.status_code == 303
+    assert len(response.headers.get_list("set-cookie")) == 1, \
+        response.headers.get_list("set-cookie")
     assert response.headers["location"] == "/"
 
 
@@ -155,6 +157,15 @@ async def _wait(predicate, message: str, timeout: float = 5.0) -> None:
         await asyncio.sleep(0.01)
 
 
+async def _confirm_catalog_install(user, task_id) -> None:
+    prefix = f"onb-install-{task_id}"
+    await user.should_see(marker=f"{prefix}-diff")
+    await _wait(lambda: next(iter(user.find(
+        marker=f"{prefix}-confirm").elements)).enabled,
+                "onboarding review did not enable confirmation")
+    user.find(marker=f"{prefix}-confirm").click()
+
+
 def _marker_absent(user, marker: str) -> bool:
     """True once no visible element carries ``marker`` (``user.find``
     raises for an absent element)."""
@@ -177,13 +188,18 @@ def _empty_recipe_dir(tmp_path, monkeypatch) -> Path:
 
 def _fake_install(monkeypatch, ok: bool = True,
                   error: str = None) -> list:
-    """A deterministic ``catalog.install``: the ok case writes the
-    recipe file to the overlay-aware save path (so the row re-render
-    sees it), the failure case writes nothing. Returns the list of
-    entries the gate was called with."""
+    """Deterministic review + install doubles; install requires a review."""
     calls: list = []
 
-    def fake(db, entry):
+    def fake_review(db, entry, **_kwargs):
+        return {
+            "ok": True, "error": None, "text": "services: []\n",
+            "diff": ["--- local", "+++ catalog", "+services: []"],
+            "host_warnings": [], "revision": catalog.CATALOG_COMMIT,
+        }
+
+    def fake(db, entry, *, review=None, **_kwargs):
+        assert review is not None
         calls.append(entry)
         if ok:
             path = config.recipe_save_path_for(str(entry["service"]))
@@ -191,6 +207,7 @@ def _fake_install(monkeypatch, ok: bool = True,
             path.write_text("services: []\n", encoding="utf-8")
         return ok, error
 
+    monkeypatch.setattr(catalog, "review_recipe", fake_review)
     monkeypatch.setattr(catalog, "install", fake)
     return calls
 
@@ -201,8 +218,16 @@ async def test_unauthenticated_request_goes_to_login_while_active(
         user, onboarding):
     """The unauthenticated redirect is unchanged by the wizard gate."""
     response = await user.http_client.get("/", follow_redirects=False)
-    assert response.status_code == 307
+    assert response.status_code == 307, (
+        response.text, response.request.headers.get("host"))
     assert response.headers["location"] == "/login"
+
+
+async def test_untrusted_host_header_is_rejected(user, testdb):
+    response = await user.http_client.get(
+        "/", headers={"Host": "evil.example"}, follow_redirects=False)
+    assert response.status_code == 400
+    assert response.text == "Invalid host header"
 
 
 async def test_authenticated_request_is_redirected_to_the_wizard(
@@ -270,21 +295,39 @@ async def test_wizard_navigation_moves_between_steps(
     assert stepper.value == "First run"
 
 
-async def test_first_start_password_targets_the_wizard(
+async def test_first_start_setup_token_then_login_targets_the_wizard(
         user, onboarding, testdb):
-    """A fresh first start (no stored hash) lands on the wizard, not on
-    the dashboard (M4 C2, decision 1)."""
+    """A fresh start requires the one-time token, then a fresh login."""
     testdb.conn.execute(
         "DELETE FROM Settings WHERE key='ui_password_hash'")
     testdb.conn.commit()
+    token = auth.rotate_setup_token(testdb)
 
     response = await user.http_client.post(
         "/login", data={"password": GOOD_PASSWORD,
                         "password_confirm": GOOD_PASSWORD},
         follow_redirects=False)
     assert response.status_code == 303
-    assert response.headers["location"] == "/onboarding"
+    assert response.headers["location"] == "/login?error=setup_required"
+    assert auth.get_password_hash(testdb) is None
+
+    response = await user.http_client.post(
+        "/login", data={"setup_token": token,
+                        "password": GOOD_PASSWORD,
+                        "password_confirm": GOOD_PASSWORD},
+        follow_redirects=False)
+    assert response.status_code == 303
+    assert response.headers["location"] == "/login?error=password_updated"
     assert auth.get_password_hash(testdb) is not None
+    assert not auth.setup_token_valid(testdb, token)
+
+    response = await user.http_client.post(
+        "/login", data={"password": GOOD_PASSWORD}, follow_redirects=False)
+    assert response.status_code == 303
+    assert response.headers["location"] == "/"
+    response = await user.http_client.get("/", follow_redirects=False)
+    assert response.status_code == 307
+    assert response.headers["location"] == "/onboarding"
 
 
 async def test_completed_wizard_is_not_enforced(user, testdb):
@@ -757,8 +800,14 @@ async def test_missing_recipe_with_catalog_entry_offers_install(
 
     user.find(marker=f"onb-install-{task_id}").click()
     path = config.recipe_save_path_for("onb-inst")
+    assert not path.exists()
+    await user.should_see(marker=f"onb-install-{task_id}-diff")
+    await _wait(lambda: next(iter(user.find(
+        marker=f"onb-install-{task_id}-confirm").elements)).enabled,
+                "onboarding review did not enable confirmation")
+    user.find(marker=f"onb-install-{task_id}-confirm").click()
     await _wait(lambda: path.exists(),
-                "install did not write the recipe file")
+                "reviewed install did not write the recipe file")
     assert [e["service"] for e in install_calls] == ["onb-inst"]
     # The row re-renders: no (missing) label, no Install button.
     await _wait(lambda: _marker_absent(user, f"onb-install-{task_id}"),
@@ -826,8 +875,9 @@ async def test_catalog_fetch_failure_with_stale_cache_offers_install(
     assert state.text == \
         "Catalog: 1 recipes (stale cache — fetch failed: HTTP 500)"
     user.find(marker=f"onb-install-{task_id}").click()
+    await _confirm_catalog_install(user, task_id)
     await _wait(lambda: config.recipe_save_path_for("onb-stale").exists(),
-                "stale-cache install did not write the recipe file")
+                "reviewed stale-cache install did not write the recipe file")
     assert [e["service"] for e in install_calls] == ["onb-stale"]
 
 
@@ -866,6 +916,7 @@ async def test_catalog_install_failure_notifies_and_keeps_the_row(
     await user.open("/onboarding")
 
     user.find(marker=f"onb-install-{task_id}").click()
+    await _confirm_catalog_install(user, task_id)
     await _wait(lambda: user.notify.contains(
         "validation failed: steps are missing"),
         "the install failure did not notify")
@@ -1127,6 +1178,7 @@ async def test_install_refreshes_only_the_installed_row(
     (readiness,) = user.find(marker=f"onb-readiness-{first}").elements
 
     user.find(marker=f"onb-install-{first}").click()
+    await _confirm_catalog_install(user, first)
     await _wait(lambda: _marker_absent(user, f"onb-install-{first}"),
                 "the installed row's recipe cell did not refresh")
     await user.should_not_see(

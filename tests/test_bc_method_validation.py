@@ -161,7 +161,7 @@ def test_run_start_rejects_unknown_method_before_resources(tmp_path, monkeypatch
     assert 'synthetic' in error and '17' in error and 'unknown_method' in error
 
 
-def test_shipped_recipes_and_documented_login_candidate_validate():
+def test_shipped_recipes_and_documented_login_candidate_validate(local_portal_policy):
     import re
     import subprocess
     from pathlib import Path

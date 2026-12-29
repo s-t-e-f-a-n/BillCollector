@@ -17,6 +17,8 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from unittest import mock
 
+import pytest
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "apps"))
 
 from playwright.sync_api import TimeoutError as PlaywrightTimeoutError  # noqa: E402
@@ -35,6 +37,8 @@ from billcollector.runner import (  # noqa: E402
     step_attempts,
     transform_step_to_json,
 )
+
+pytestmark = pytest.mark.usefixtures('local_portal_policy')
 
 
 class StaleSingletonTests(unittest.TestCase):
@@ -443,12 +447,29 @@ class _FakePage:
         pass
 
 
+def _stub_vnc_auth(testcase):
+    old_dir = config.VNC_AUTH_DIR
+    config.VNC_AUTH_DIR = testcase.tmp / "vnc-auth"
+    config.VNC_AUTH_DIR.mkdir(parents=True, exist_ok=True)
+    config.VNC_AUTH_DIR.chmod(0o700)
+    testcase.addCleanup(setattr, config, "VNC_AUTH_DIR", old_dir)
+    patcher = mock.patch.object(display, "write_rfb_auth")
+    patcher.start()
+    testcase.addCleanup(patcher.stop)
+
+
 class _FakeContext:
     def __init__(self):
         self._page = _FakePage()
 
     def new_page(self):
         return self._page
+
+    def clear_permissions(self):
+        pass
+
+    def route(self, *_args):
+        pass
 
     def close(self):
         pass
@@ -524,6 +545,7 @@ class RunTaskOutcomeTests(unittest.TestCase):
         self.task_id = self.db.create_task("svc", "u1")
         # No ntfy network access from the unit tests.
         self.db.set_setting("ntfy_topic", "")
+        _stub_vnc_auth(self)
 
     def tearDown(self):
         config.DB_FILE = self._old_db_file
@@ -683,6 +705,7 @@ class RunInterruptedTests(unittest.TestCase):
         self.task_id = self.db.create_task("svc", "u1")
         # No ntfy network access from the unit tests.
         self.db.set_setting("ntfy_topic", "")
+        _stub_vnc_auth(self)
         # run_task installs its own SIGTERM/SIGINT handlers (C7.5); restore
         # the test process' handlers after each test.
         self._old_term = signal.getsignal(signal.SIGTERM)
@@ -848,13 +871,20 @@ class DisplayLifecycleTests(unittest.TestCase):
         self._old_run_dir = config.RUN_DIR
         self._old_profile_root = config.PROFILE_ROOT
         self._old_display_dir = config.DISPLAY_DIR
+        self._old_vnc_auth_dir = config.VNC_AUTH_DIR
         self._old_display_env = os.environ.get("DISPLAY")
         config.DB_FILE = self.tmp / "bc.db"
         config.RUN_DIR = self.tmp / "runs"
         config.PROFILE_ROOT = self.tmp / "profiles"
         config.DISPLAY_DIR = self.tmp / "displays"
+        config.VNC_AUTH_DIR = self.tmp / "vnc-auth"
         config.DISPLAY_DIR.mkdir(parents=True)
+        config.VNC_AUTH_DIR.mkdir(parents=True)
+        config.VNC_AUTH_DIR.chmod(0o700)
         self.db = Database(self.tmp / "bc.db")
+        self._write_auth_patcher = mock.patch.object(display, "write_rfb_auth")
+        self._write_auth_mock = self._write_auth_patcher.start()
+        self.addCleanup(self._write_auth_patcher.stop)
         self.task_id = self.db.create_task("svc", "u1")
         self.db.set_setting("ntfy_topic", "")
 
@@ -863,6 +893,7 @@ class DisplayLifecycleTests(unittest.TestCase):
         config.RUN_DIR = self._old_run_dir
         config.PROFILE_ROOT = self._old_profile_root
         config.DISPLAY_DIR = self._old_display_dir
+        config.VNC_AUTH_DIR = self._old_vnc_auth_dir
         if self._old_display_env is None:
             os.environ.pop("DISPLAY", None)
         else:
@@ -929,7 +960,8 @@ class DisplayLifecycleTests(unittest.TestCase):
         self.assertEqual(run["pid"], os.getpid())
         self.assertEqual(run["display"], 99)
         self.assertEqual(run["novnc_port"], 6080)
-        start.assert_called_once_with(99, rfb_auth_file=None)
+        start.assert_called_once_with(
+            99, rfb_auth_file=config.VNC_AUTH_DIR / "1.rfbauth")
 
     def test_browser_launch_points_display_at_the_allocated_display(self):
         manager = _LaunchDisplayManager()
@@ -964,7 +996,8 @@ class DisplayLifecycleTests(unittest.TestCase):
         run = self.db.get_run(1)
         self.assertEqual(run["display"], 130)
         self.assertEqual(run["novnc_port"], 6080)
-        start.assert_called_once_with(130, rfb_auth_file=None)
+        start.assert_called_once_with(
+            130, rfb_auth_file=config.VNC_AUTH_DIR / "1.rfbauth")
         # Transport-agnostic display reference (see the lifecycle test above).
         self.assertIn(
             manager.display_at_launch,
@@ -992,25 +1025,36 @@ class DisplayLifecycleTests(unittest.TestCase):
         self.assertFalse((config.DISPLAY_DIR / ":99.lock").exists())
         self.assertEqual(self.db.get_task(self.task_id)["status"], "idle")
 
-    def test_run_task_writes_the_rfb_auth_when_vnc_password_is_set(self):
-        self.db.set_setting("vnc_password", "secret")
-        with mock.patch.object(display, "write_rfb_auth") as write, \
+    def test_run_task_generates_and_clears_a_per_run_vnc_credential(self):
+        original_set_password = Database.set_run_vnc_password
+        with mock.patch.object(runner.secrets, "token_urlsafe",
+                               return_value="random-secret"), \
                 mock.patch.object(display, "start_display_stack",
-                                  return_value=[]) as start:
+                                  return_value=[]) as start, \
+                mock.patch.object(Database, "set_run_vnc_password",
+                                  autospec=True,
+                                  side_effect=original_set_password) as set_password:
             self._run_task()
-        self.assertEqual(write.call_count, 1)
-        path = write.call_args[0][0]
-        self.assertEqual(path, config.RUN_DIR / "1" / "vnc.rfbauth")
-        self.assertEqual(write.call_args[0][1], "secret")
+        path = config.VNC_AUTH_DIR / "1.rfbauth"
+        self._write_auth_mock.assert_called_once_with(path, "random-secret")
         start.assert_called_once_with(99, rfb_auth_file=path)
+        set_password.assert_called_once_with(mock.ANY, 1, "random-secret")
+        self.assertIsNone(self.db.get_run_vnc_password(1))
 
-    def test_run_task_defaults_to_no_vnc_auth(self):
-        with mock.patch.object(display, "write_rfb_auth") as write, \
-                mock.patch.object(display, "start_display_stack",
-                                  return_value=[]) as start:
+    def test_run_task_deletes_the_rfb_auth_file_at_end(self):
+        with mock.patch.object(display, "start_display_stack",
+                               return_value=[]), \
+                mock.patch.object(display, "delete_rfb_auth") as delete:
             self._run_task()
-        write.assert_not_called()
-        start.assert_called_once_with(99, rfb_auth_file=None)
+        delete.assert_called_once_with(1)
+
+    def test_run_task_clears_the_x11_clipboard_at_end(self):
+        os.environ["DISPLAY"] = ":99"
+        with mock.patch.object(display, "start_display_stack",
+                               return_value=[]), \
+                mock.patch.object(runner, "_x11_clipboard") as clear:
+            self._run_task()
+        clear.assert_any_call(" ")
 
     def test_completed_run_without_downloads_finalizes_failed(self):
         # The goto recipe completes without downloading anything and without

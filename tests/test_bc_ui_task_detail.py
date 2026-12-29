@@ -402,9 +402,10 @@ async def test_detail_stop_routes_to_stop_run(user, testdb, tmp_path,
     assert started == []
 
 
-async def test_reset_profile_confirms_then_resets(user, testdb, tmp_path):
+async def test_reset_profile_confirms_then_resets(user, testdb, tmp_path, monkeypatch):
     """Reset profile: the confirmation dialog, then the profile dir is
     gone and ``profile_reset_at`` is recorded (D3.4/D4.1)."""
+    monkeypatch.setattr(config, "PROFILE_ROOT", tmp_path)
     profile = tmp_path / "profile-svc-p"
     profile.mkdir()
     task = testdb.create_task("svc-p", "user1", profile_dir=str(profile))
@@ -761,7 +762,8 @@ async def test_detail_omit_restore_toggle_and_non_idle_guard(
 
 
 async def test_detail_delete_idle_deletes_and_navigates_non_idle_disabled(
-        user, testdb, tmp_path):
+        user, testdb, tmp_path, monkeypatch):
+    monkeypatch.setattr(config, "PROFILE_ROOT", tmp_path)
     profile = tmp_path / "prof-del"
     profile.mkdir()
     (profile / "cookie").write_text("x", encoding="utf-8")

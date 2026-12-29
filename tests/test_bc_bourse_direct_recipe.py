@@ -18,6 +18,8 @@ from billcollector import config, downloads, recipes, runner
 from billcollector.db import Database
 from billcollector.variables import DateContext
 
+pytestmark = pytest.mark.usefixtures('local_portal_policy')
+
 
 def original(generation=0, correction=False):
     writer = PdfWriter()
@@ -215,7 +217,10 @@ def lab(tmp_path, monkeypatch):
     monkeypatch.setattr(runner.display, 'release_display', lambda *_a: None)
     monkeypatch.setattr(runner, '_start_display_stack', lambda *_a: [])
     monkeypatch.setattr(runner.display, 'stop_display_stack', lambda *_a: None)
-    monkeypatch.setattr(runner, '_vault_preflight', lambda *_a: {'user': 'invented', 'password': 'invented', 'otp': None, 'item_id': 'synthetic-item'})
+    monkeypatch.setattr(runner, '_vault_preflight', lambda *_a: {
+        'user': 'invented', 'password': 'invented', 'otp': None,
+        'item_id': 'synthetic-item', 'url': origin, 'urls': [origin],
+    })
     monkeypatch.setattr(runner, 'pause_loop', lambda *_a, **_k: 'cancel')
     monkeypatch.setattr(downloads, 'CONSUMERS', [])
 

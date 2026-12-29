@@ -23,6 +23,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "apps"))
 
 from billcollector import config, recipes  # noqa: E402
 
+pytestmark = pytest.mark.usefixtures('local_portal_policy')
+
 VALID = """\
 $schema: "recipe-pw-schema.yaml"
 services:
@@ -789,6 +791,76 @@ def test_recipe_extra_dir_none_when_env_unset_or_blank(monkeypatch):
 def test_recipe_extra_dir_reads_env(tmp_path, monkeypatch):
     monkeypatch.setenv("BC_RECIPE_EXTRA_DIR", str(tmp_path / "overlay"))
     assert config._recipe_extra_dir() == tmp_path / "overlay"
+
+
+@pytest.mark.parametrize('service', [
+    '', '.', '..', ' .. ', '../outside', 'foo/../bar', '/tmp/outside',
+    'foo/bar', 'foo\\bar', '..\\outside', 'bad\0name', 'C:outside',
+    'bad.dot', 'bad!name', 'üser',
+])
+def test_generated_recipe_paths_reject_unsafe_service_names(
+        service, tmp_path, monkeypatch):
+    monkeypatch.setattr(config, 'RECIPE_DIR', tmp_path / 'recipes')
+    monkeypatch.setattr(config, 'RECIPE_EXTRA_DIR', None)
+    monkeypatch.setattr(config, 'PROFILE_ROOT', tmp_path / 'profiles')
+    for path_for in (config.recipe_filename_for, config.recipe_path_for,
+                     config.recipe_builtin_path_for, config.recipe_save_path_for):
+        with pytest.raises(ValueError):
+            path_for(service)
+    with pytest.raises(ValueError):
+        config.profile_dir_for(service, 'user')
+
+
+@pytest.mark.parametrize('user', [
+    '.', '..', ' .. ', '../outside', '/tmp/outside', 'foo/bar',
+    'foo\\bar', '..\\outside', 'bad\0name', 'C:outside',
+])
+def test_profile_dir_rejects_unsafe_user_names(user, tmp_path, monkeypatch):
+    monkeypatch.setattr(config, 'PROFILE_ROOT', tmp_path / 'profiles')
+    with pytest.raises(ValueError):
+        config.profile_dir_for('service', user)
+
+
+def test_generated_paths_reject_symlink_escapes(tmp_path, monkeypatch):
+    recipes = tmp_path / 'recipes'
+    profiles = tmp_path / 'profiles'
+    outside = tmp_path / 'outside'
+    recipes.mkdir()
+    profiles.mkdir()
+    outside.mkdir()
+    monkeypatch.setattr(config, 'RECIPE_DIR', recipes)
+    monkeypatch.setattr(config, 'RECIPE_EXTRA_DIR', None)
+    monkeypatch.setattr(config, 'PROFILE_ROOT', profiles)
+    recipe_name = config.recipe_filename_for('svc')
+    (recipes / recipe_name).symlink_to(outside / 'recipe.yaml')
+    (profiles / 'svc_user').symlink_to(outside, target_is_directory=True)
+    for path_for in (config.recipe_path_for, config.recipe_builtin_path_for,
+                     config.recipe_save_path_for):
+        with pytest.raises(ValueError):
+            path_for('svc')
+    with pytest.raises(ValueError):
+        config.profile_dir_for('svc', 'user')
+
+
+def test_profile_dir_preserves_valid_name_normalization(tmp_path, monkeypatch):
+    root = tmp_path / 'profiles'
+    monkeypatch.setattr(config, 'PROFILE_ROOT', root)
+    assert config.profile_dir_for('My Service', 'User Name') == \
+        root / 'my_service_user_name'
+
+
+def test_profile_dir_sanitizes_unsafe_user_characters_stably(
+        tmp_path, monkeypatch):
+    root = tmp_path / 'profiles'
+    monkeypatch.setattr(config, 'PROFILE_ROOT', root)
+    users = ['user@example.com', 'bad!name', 'üser', 'bad.dot']
+    paths = [config.profile_dir_for('service', user) for user in users]
+    assert len(set(paths)) == len(users)
+    for user, path in zip(users, paths):
+        assert path.parent == root
+        assert config.SERVICE_KEY_RE.fullmatch(path.name)
+        assert path == config.profile_dir_for('service', user)
+        assert len(path.name.rsplit('-', 1)[-1]) == 12
 
 
 # --- Login-method kind (the dashboard's Login column) -----------------

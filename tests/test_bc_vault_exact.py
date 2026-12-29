@@ -23,10 +23,27 @@ def test_case_variants_resolve_exact_id_and_totp_by_id():
     assert result["user"] == "synthetic-user"
     assert result["password"] == "synthetic-password"
     assert result["otp"] is None
+    assert result["url"] == "https://portal.invalid"
+    assert result["urls"] == ["https://portal.invalid"]
     assert get.call_args_list == [
         mock.call("http://127.0.0.1:8087/list/object/items?search=CC%20Genevois"),
         mock.call("http://127.0.0.1:8087/object/item/exact-id")]
     totp.assert_called_once_with("http://127.0.0.1:8087/object/totp/exact-id")
+
+
+def test_all_login_uris_are_returned_for_origin_binding():
+    chosen = {"id": "exact-id", "name": "CC Genevois"}
+    detail = {**chosen, "login": {
+        "username": "synthetic-user", "password": "synthetic-password",
+        "uris": [{"uri": "https://portal.invalid"},
+                 {"uri": "https://accounts.portal.invalid"}]}}
+    with mock.patch.object(vault, "get_json", side_effect=[
+            response({"data": [chosen]}), response(detail)]), \
+            mock.patch.object(vault, "get_totp", return_value=None):
+        result = vault.fetch_credentials("http://127.0.0.1:8087", "CC", "Genevois")
+    assert result["url"] == "https://portal.invalid"
+    assert result["urls"] == [
+        "https://portal.invalid", "https://accounts.portal.invalid"]
 
 
 @pytest.mark.parametrize("items", [[], [{"id": "one", "name": "CC genevois"}],
@@ -111,7 +128,8 @@ def test_daemon_preflight_fetches_credentials_through_real_transport(monkeypatch
         thread.join()
     assert result == {"item_id": "exact-id", "user": "synthetic-user",
                       "password": "synthetic-password", "otp": None,
-                      "url": "https://portal.invalid"}
+                      "url": "https://portal.invalid",
+                      "urls": ["https://portal.invalid"]}
     assert received == [(path, f"127.0.0.1:{server.server_port}") for path in routes]
 
 

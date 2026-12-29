@@ -10,6 +10,7 @@ and the public ``/_alive`` endpoint."""
 import os
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -29,11 +30,24 @@ def testdb():
     db.close()
 
 
-async def _set_password(user, password: str) -> None:
-    """Complete the first-start set-password form (hash is persisted)."""
+@pytest.fixture(autouse=True)
+def clear_login_backoff():
+    auth.reset_login_backoff()
+    yield
+    auth.reset_login_backoff()
+
+
+async def _set_password(user, testdb, password: str) -> None:
+    """Complete setup-token validation, then authenticate afresh."""
+    token = auth.rotate_setup_token(testdb)
     response = await user.http_client.post(
-        "/login", data={"password": password, "password_confirm": password},
+        "/login", data={"setup_token": token, "password": password,
+                        "password_confirm": password},
         follow_redirects=False)
+    assert response.status_code == 303
+    assert response.headers["location"] == "/login?error=password_updated"
+    response = await user.http_client.post(
+        "/login", data={"password": password}, follow_redirects=False)
     assert response.status_code == 303
     assert response.headers["location"] == "/"
 
@@ -73,13 +87,13 @@ async def test_set_password_mismatch_is_rejected_with_error(user, testdb):
 
 
 async def test_set_password_success_redirects_and_persists(user, testdb):
-    await _set_password(user, GOOD_PASSWORD)
+    await _set_password(user, testdb, GOOD_PASSWORD)
     assert auth.get_password_hash(testdb) is not None
     assert auth.verify_password(GOOD_PASSWORD, auth.get_password_hash(testdb))
 
 
 async def test_wrong_password_stays_on_login_with_error(user, testdb):
-    await _set_password(user, GOOD_PASSWORD)
+    await _set_password(user, testdb, GOOD_PASSWORD)
     response = await user.http_client.post(
         "/login", data={"password": "wrong-pass"}, follow_redirects=False)
     assert response.status_code == 303
@@ -91,10 +105,75 @@ async def test_wrong_password_stays_on_login_with_error(user, testdb):
 async def test_correct_password_reaches_the_protected_index(user, testdb):
     # D2 replaced the D1 index placeholder with the dashboard; the header
     # and the (empty) queued badge are the page's identity now.
-    await _set_password(user, GOOD_PASSWORD)
+    await _set_password(user, testdb, GOOD_PASSWORD)
     await user.open("/")
     await user.should_see("BillCollector")
     await user.should_see("0 queued")
+
+
+async def test_login_backoff_exponential_jitter_and_success_reset(
+        user, testdb, monkeypatch):
+    await _set_password(user, testdb, GOOD_PASSWORD)
+    now = [1000.0]
+    monkeypatch.setattr(auth, "_now", lambda: now[0])
+    monkeypatch.setattr(auth, "_backoff_jitter", lambda: 0.25)
+
+    response = await user.http_client.post(
+        "/login", data={"password": "wrong-pass"}, follow_redirects=False)
+    assert response.status_code == 303
+    assert response.headers["location"] == "/login?error=wrong_password"
+    assert response.headers["Retry-After"] == "2"
+    response = await user.http_client.post(
+        "/login", data={"password": "wrong-pass"}, follow_redirects=False)
+    assert response.status_code == 429
+    assert response.text == "Wrong password."
+    assert response.headers["Retry-After"] == "2"
+
+    now[0] = 1001.3
+    response = await user.http_client.post(
+        "/login", data={"password": "wrong-pass"}, follow_redirects=False)
+    assert response.status_code == 303
+    assert response.headers["Retry-After"] == "3"
+    now[0] = 1003.6
+    response = await user.http_client.post(
+        "/login", data={"password": GOOD_PASSWORD}, follow_redirects=False)
+    assert response.status_code == 303
+    assert response.headers["location"] == "/"
+    response = await user.http_client.post(
+        "/login", data={"password": "wrong-pass"}, follow_redirects=False)
+    assert response.headers["Retry-After"] == "2"
+
+
+def test_backoff_is_isolated_per_client_ip(testdb, monkeypatch):
+    now = [1000.0]
+    monkeypatch.setattr(auth, "_now", lambda: now[0])
+    monkeypatch.setattr(auth, "_backoff_jitter", lambda: 0.0)
+    first = SimpleNamespace(client=SimpleNamespace(host="192.0.2.1"))
+    second = SimpleNamespace(client=SimpleNamespace(host="192.0.2.2"))
+    auth.record_login_failure(testdb, first)
+    assert auth.login_retry_after(testdb, first) == 1
+    assert auth.login_retry_after(testdb, second) == 0
+
+
+async def test_logout_invalidates_a_replayed_cookie(user, testdb):
+    await _set_password(user, testdb, GOOD_PASSWORD)
+    await user.open("/")
+    await user.should_see(marker="logout-button")
+    old_cookie = user.http_client.cookies.get("session")
+    old_secret = testdb.get_setting("session_secret")
+    response = await user.http_client.post("/logout", follow_redirects=False)
+    assert response.status_code == 303
+    assert response.headers["location"] == "/login"
+    assert testdb.get_setting("session_secret") != old_secret
+
+    user.http_client.cookies.set("session", old_cookie)
+    response = await user.http_client.get("/", follow_redirects=False)
+    assert response.status_code == 307
+    assert response.headers["location"] == "/login"
+    response = await user.http_client.post(
+        "/login", data={"password": GOOD_PASSWORD}, follow_redirects=False)
+    assert response.status_code == 303
+    assert response.headers["location"] == "/"
 
 
 async def test_alive_is_public_without_authentication(user):

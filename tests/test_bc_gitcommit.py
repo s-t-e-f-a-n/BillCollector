@@ -9,6 +9,7 @@ file is never swept in (only the recipe file is staged/committed).
 
 import hashlib
 import json
+import os
 import subprocess
 import sys
 from datetime import datetime
@@ -19,7 +20,9 @@ import requests
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "apps"))
 
-from billcollector import config, gitcommit  # noqa: E402
+from billcollector import catalog_gate, config, gitcommit  # noqa: E402
+
+pytestmark = pytest.mark.usefixtures('local_portal_policy')
 
 RECIPE_NAME = "recipe-pw__testhappy.yaml"
 
@@ -110,19 +113,12 @@ def test_missing_repo_fails_cleanly(tmp_path):
 TOKEN = "SECRET-TOKEN"
 CONTRIB_URL = "https://github.com/acme/recipes.git"
 
-# A stand-in for the recipes repo's tools/validate_catalog.py: records
-# its own invocation (argv + PYTHONPATH) and exits with GATE_EXIT.
-GATE_STUB = """\
-import json, os, sys
-probe = os.environ.get("GATE_PROBE")
-if probe:
-    with open(probe, "w", encoding="utf-8") as f:
-        json.dump({"argv": sys.argv,
-                   "pythonpath": os.environ.get("PYTHONPATH", "")}, f)
-sys.exit(int(os.environ.get("GATE_EXIT", "0")))
-"""
+CLONE_GATE_STUB = 'raise RuntimeError("contributor validator executed")\n'
 
-SEED_RECIPE = RECIPE.replace("testhappy", "seedsvc")
+
+def _recipe_text(service):
+    return RECIPE.replace("testhappy", service).replace(
+        "http://127.0.0.1:8787/happy/", "https://example.com/")
 
 
 class _SettingsDB:
@@ -338,8 +334,7 @@ def test_derive_contribution_meta_falls_back_to_service_for_bad_yaml():
 # -- end-to-end against a local bare remote -----------------------------------
 
 def _seed_bare(tmp_path, entries):
-    """A local bare remote seeded with index.json, one recipe file per
-    entry, and the stub catalog gate on branch ``main``."""
+    """A local bare remote with valid catalog data and hostile clone code."""
     bare = tmp_path / "remote.git"
     bare.mkdir()
     _git(bare, "init", "--bare", "-b", "main")
@@ -348,17 +343,21 @@ def _seed_bare(tmp_path, entries):
     _git(work, "init", "-b", "main")
     _git(work, "config", "user.email", "seed@test.local")
     _git(work, "config", "user.name", "Seed")
-    (work / "index.json").write_text(
-        json.dumps({"recipes": [dict(e) for e in entries]}, indent=2,
-                   ensure_ascii=False) + "\n", encoding="utf-8")
+    entries = [dict(entry) for entry in entries]
     files = ["index.json"]
     for entry in entries:
         name = config.recipe_filename_for(entry["service"])
-        (work / name).write_text(SEED_RECIPE, encoding="utf-8")
+        text = _recipe_text(entry["service"]).replace(
+            "Full happy path.", "Seed happy path.")
+        entry["sha256"] = hashlib.sha256(text.encode()).hexdigest()
+        (work / name).write_text(text, encoding="utf-8")
         files.append(name)
+    (work / "index.json").write_text(
+        json.dumps({"recipes": entries}, indent=2, ensure_ascii=False) + "\n",
+        encoding="utf-8")
     tools = work / "tools"
     tools.mkdir()
-    (tools / "validate_catalog.py").write_text(GATE_STUB, encoding="utf-8")
+    (tools / "validate_catalog.py").write_text(CLONE_GATE_STUB, encoding="utf-8")
     _git(work, "add", "--", *files, "tools/validate_catalog.py")
     _git(work, "commit", "-m", "seed")
     _git(work, "push", str(bare), "main")
@@ -366,10 +365,25 @@ def _seed_bare(tmp_path, entries):
 
 
 def _recipe_path(tmp_path, service):
-    text = RECIPE.replace("testhappy", service)
     path = tmp_path / config.recipe_filename_for(service)
-    path.write_text(text, encoding="utf-8")
+    path.write_text(_recipe_text(service), encoding="utf-8")
     return path
+
+
+def _write_valid_catalog(root, service="testhappy"):
+    root.mkdir(parents=True, exist_ok=True)
+    text = _recipe_text(service)
+    (root / config.recipe_filename_for(service)).write_text(
+        text, encoding="utf-8")
+    entry = {
+        "service": service, "name": service, "description": "Catalog fixture",
+        "sha256": hashlib.sha256(text.encode()).hexdigest(), "version": "1",
+        "origin": "community", "updated": "2026-12-01",
+        "source": "https://example.com/source",
+    }
+    (root / "index.json").write_text(
+        json.dumps({"recipes": [entry]}), encoding="utf-8")
+    return root
 
 
 class _Resp:
@@ -528,9 +542,9 @@ def test_contribute_pr_new_recipe_adds_index_entry(monkeypatch, tmp_path):
 
 def test_contribute_pr_gate_failure_blocks_push(monkeypatch, tmp_path):
     e2e = _e2e(monkeypatch, tmp_path, _seed_entries())
-    probe = tmp_path / "gate-probe.json"
-    monkeypatch.setenv("GATE_PROBE", str(probe))
-    monkeypatch.setenv("GATE_EXIT", "1")
+    monkeypatch.setattr(
+        gitcommit, "_run_catalog_gate",
+        lambda _clone: (False, "synthetic gate rejection"))
     recipe = _recipe_path(tmp_path, "coned")
     ok, out = gitcommit.contribute_recipe_pr("coned", recipe, None,
                                              repo_url=CONTRIB_URL)
@@ -538,13 +552,133 @@ def test_contribute_pr_gate_failure_blocks_push(monkeypatch, tmp_path):
     assert "catalog gate failed" in out
     branches = _git(e2e["bare"], "branch",
                     "--format=%(refname:short)").splitlines()
-    assert branches == ["main"]  # nothing pushed
+    assert branches == ["main"]
     assert e2e["calls"]["post"] is None
     assert list(e2e["data_dir"].glob("contribute/*/")) == []
-    # The gate ran the clone's own script with the apps dir on PYTHONPATH.
-    probe_data = json.loads(probe.read_text(encoding="utf-8"))
-    assert probe_data["argv"][-2:] == ["--root", probe_data["argv"][-1]]
-    assert str(gitcommit.REPO_ROOT / "apps") in probe_data["pythonpath"]
+
+
+def test_catalog_gate_uses_app_code_and_scrubs_environment(tmp_path, monkeypatch):
+    clone = _write_valid_catalog(tmp_path / "clone")
+    marker = tmp_path / "contributor-executed"
+    payload = (
+        "from pathlib import Path\n"
+        f"Path({str(marker)!r}).write_text('executed', encoding='utf-8')\n"
+        "raise RuntimeError('contributor code executed')\n")
+    tools = clone / "tools"
+    tools.mkdir()
+    (tools / "validate_catalog.py").write_text(payload, encoding="utf-8")
+    (clone / "sitecustomize.py").write_text(payload, encoding="utf-8")
+    monkeypatch.setenv("GITHUB_TOKEN", TOKEN)
+    monkeypatch.setenv("HTTPS_PROXY", "http://proxy.invalid")
+    monkeypatch.setenv("PYTHONPATH", "/tmp/contributor")
+    real_run = subprocess.run
+    seen = {}
+
+    def capturing_run(*args, **kwargs):
+        seen["args"] = args
+        seen.update(kwargs)
+        return real_run(*args, **kwargs)
+
+    monkeypatch.setattr(gitcommit.subprocess, "run", capturing_run)
+    ok, out = gitcommit._run_catalog_gate(clone)
+    assert ok, out
+    assert not marker.exists()
+    assert seen["args"][0][1] == str(
+        gitcommit.REPO_ROOT / "apps" / "billcollector" / "catalog_gate.py")
+    assert seen["cwd"] == str(gitcommit.REPO_ROOT)
+    assert set(seen["env"]) == {
+        "PATH", "HOME", "LANG", "LC_ALL", "PYTHONPATH",
+        "PYTHONNOUSERSITE", "PYTHONDONTWRITEBYTECODE", "PYTHONSAFEPATH",
+    }
+    assert seen["env"]["PYTHONPATH"] == str(gitcommit.REPO_ROOT / "apps")
+    assert TOKEN not in seen["env"].values()
+
+
+def test_catalog_gate_does_not_require_a_clone_script(tmp_path):
+    clone = _write_valid_catalog(tmp_path / "clone")
+    ok, out = gitcommit._run_catalog_gate(clone)
+    assert ok, out
+
+
+def test_catalog_gate_missing_app_script_fails_closed(tmp_path, monkeypatch):
+    monkeypatch.setattr(gitcommit, "REPO_ROOT", tmp_path / "missing-app")
+    ok, out = gitcommit._run_catalog_gate(tmp_path)
+    assert not ok
+    assert "catalog gate unavailable" in out
+
+
+def test_catalog_gate_rejects_invalid_catalog_hash(tmp_path):
+    clone = _write_valid_catalog(tmp_path / "clone")
+    recipe = clone / config.recipe_filename_for("testhappy")
+    recipe.write_text(recipe.read_text(encoding="utf-8") + "\n", encoding="utf-8")
+    ok, out = gitcommit._run_catalog_gate(clone)
+    assert not ok
+    assert "sha256 does not match" in out
+
+
+def test_app_validator_matches_canonical_catalog_validator(tmp_path):
+    canonical = Path(
+        "/home/stefan/projects/billcollector-recipes/tools/validate_catalog.py")
+    if not canonical.is_file():
+        pytest.skip("canonical recipes checkout is not available")
+    clone = _write_valid_catalog(tmp_path / "clone")
+    env = {
+        "PATH": os.defpath,
+        "HOME": str(gitcommit.REPO_ROOT),
+        "PYTHONPATH": str(gitcommit.REPO_ROOT / "apps"),
+        "PYTHONNOUSERSITE": "1",
+    }
+
+    def run_canonical():
+        return subprocess.run(
+            [sys.executable, str(canonical), "--root", str(clone)],
+            capture_output=True, text=True, timeout=gitcommit.GIT_TIMEOUT,
+            env=env, cwd=str(gitcommit.REPO_ROOT))
+
+    app_ok, app_out = gitcommit._run_catalog_gate(clone)
+    canonical_result = run_canonical()
+    assert app_ok, app_out
+    assert canonical_result.returncode == 0, canonical_result.stderr
+    assert app_out.strip().splitlines()[-1] == \
+        (canonical_result.stdout + canonical_result.stderr).strip().splitlines()[-1]
+
+    recipe = clone / config.recipe_filename_for("testhappy")
+    recipe.write_text(recipe.read_text(encoding="utf-8") + "\n", encoding="utf-8")
+    app_ok, app_out = gitcommit._run_catalog_gate(clone)
+    canonical_result = run_canonical()
+    assert not app_ok
+    assert canonical_result.returncode != 0
+    assert "sha256 does not match" in app_out
+    assert "sha256 does not match" in canonical_result.stdout
+
+
+def test_app_catalog_gate_rejects_noncanonical_service_key(tmp_path):
+    root = tmp_path / "clone"
+    root.mkdir()
+    entry = {
+        "service": "Bad.Key", "name": "Bad", "description": "Bad",
+        "sha256": "a" * 64, "version": "1", "origin": "community",
+        "updated": "2026-12-01", "source": "https://example.com/source",
+    }
+    (root / "index.json").write_text(
+        json.dumps({"recipes": [entry]}), encoding="utf-8")
+    errors = []
+    catalog_gate.check_index(root, errors)
+    assert any("invalid service key" in error for error in errors)
+
+
+@pytest.mark.parametrize('error', [
+    subprocess.TimeoutExpired(cmd='catalog-gate', timeout=1),
+    OSError('validator unavailable'),
+])
+def test_catalog_gate_execution_errors_fail_closed(tmp_path, monkeypatch, error):
+    def fail(*_args, **_kwargs):
+        raise error
+
+    monkeypatch.setattr(gitcommit.subprocess, "run", fail)
+    ok, out = gitcommit._run_catalog_gate(tmp_path)
+    assert not ok
+    assert "catalog gate failed" in out
 
 
 def test_contribute_pr_without_token_reports_the_env_instruction(monkeypatch):

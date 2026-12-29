@@ -8,9 +8,11 @@ orchestrator terminates the live runners (see the orchestrator/scheduler
 module docstrings for why the shutdown order matters)."""
 
 import asyncio
+import os
 import sys
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "apps"))
 
@@ -18,6 +20,7 @@ import socketio  # noqa: E402
 from nicegui import core as nicegui_core  # noqa: E402
 
 from billcollector.ui import app as ui_app  # noqa: E402
+from billcollector.ui import http_security  # noqa: E402
 
 
 def _disconnect_first_receive(event_type):
@@ -105,6 +108,88 @@ class SocketIoDisconnectToleranceTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(events)
         self.assertEqual(events[0]["type"], "http.response.start")
         self.assertEqual(events[0]["status"], 499)
+
+
+class HttpSecurityTests(unittest.IsolatedAsyncioTestCase):
+    def _scope(self, scope_type="http", headers=()):
+        return {"type": scope_type, "method": "POST", "path": "/login",
+                "raw_path": b"/login", "query_string": b"",
+                "headers": [(key.lower().encode(), value.encode())
+                            for key, value in headers],
+                "root_path": "", "client": ("127.0.0.1", 12345),
+                "server": ("127.0.0.1", 8000), "scheme": "http",
+                "http_version": "1.1", "asgi": {"version": "3.0"}}
+
+    def test_host_allowlist_is_exact_and_validated(self):
+        with mock.patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(http_security.ui_allowed_hosts(),
+                             ["127.0.0.1", "::1", "localhost"])
+        with mock.patch.dict(os.environ, {
+                "BC_UI_ALLOWED_HOSTS": "nas.local,192.168.1.20:8080"},
+                clear=True):
+            hosts = http_security.ui_allowed_hosts()
+            self.assertIn("nas.local", hosts)
+            self.assertIn("192.168.1.20", hosts)
+        for invalid in ("*", "https://nas.local", "bad host", "nas.local/path"):
+            with self.subTest(invalid=invalid), mock.patch.dict(
+                    os.environ, {"BC_UI_ALLOWED_HOSTS": invalid}, clear=True):
+                with self.assertRaises(ValueError):
+                    http_security.ui_allowed_hosts()
+
+    def test_origin_referer_and_proxy_allowlist(self):
+        with mock.patch.dict(os.environ, {}, clear=True):
+            self.assertTrue(http_security._origin_allowed(
+                self._scope(headers=(("host", "test"),))))
+            self.assertTrue(http_security._origin_allowed(self._scope(headers=(
+                ("host", "test:80"), ("origin", "http://test")))))
+            self.assertFalse(http_security._origin_allowed(self._scope(headers=(
+                ("host", "test"), ("origin", "http://evil.example")))))
+            self.assertTrue(http_security._origin_allowed(self._scope(headers=(
+                ("host", "test"), ("referer", "http://test/login")))))
+            self.assertFalse(http_security._origin_allowed(self._scope(headers=(
+                ("host", "test"), ("referer", "http://evil.example/login")))))
+            self.assertFalse(http_security._origin_allowed(self._scope(headers=(
+                ("host", "test"), ("origin", "https://test")))))
+        with mock.patch.dict(os.environ, {
+                "BC_UI_ALLOWED_ORIGINS": "https://test"}, clear=True):
+            self.assertTrue(http_security._origin_allowed(self._scope(headers=(
+                ("host", "test"), ("origin", "https://test")))))
+
+    def test_websocket_origin_is_required_and_checked(self):
+        with mock.patch.dict(os.environ, {}, clear=True):
+            self.assertFalse(http_security._origin_allowed(
+                self._scope("websocket", (("host", "test"),))))
+            self.assertTrue(http_security._origin_allowed(
+                self._scope("websocket", (("host", "test"),
+                                          ("origin", "http://test")))))
+            self.assertFalse(http_security._origin_allowed(
+                self._scope("websocket", (("host", "test"),
+                                          ("origin", "http://evil.example")))))
+
+    async def test_origin_middleware_rejects_before_the_app(self):
+        called = []
+
+        async def app(_scope, _receive, _send):
+            called.append(True)
+
+        middleware = http_security.OriginMiddleware(app)
+        events = []
+        await middleware(
+            self._scope(headers=(("host", "test"),
+                                 ("origin", "http://evil.example"))),
+            _disconnect_first_receive("http.disconnect"),
+            _collecting_send(events))
+        self.assertFalse(called)
+        self.assertEqual(events[0]["status"], 403)
+
+        events = []
+        await middleware(
+            self._scope("websocket", (("host", "test"),)),
+            _disconnect_first_receive("websocket.connect"),
+            _collecting_send(events))
+        self.assertFalse(called)
+        self.assertEqual(events[0]["type"], "websocket.close")
+        self.assertEqual(events[0]["code"], 1008)
 
 
 class BuildLifecycleTests(unittest.TestCase):

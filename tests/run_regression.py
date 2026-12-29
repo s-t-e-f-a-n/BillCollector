@@ -27,6 +27,7 @@ Exit codes:
 """
 
 import argparse
+import atexit
 import configparser
 import fcntl
 import json
@@ -46,6 +47,24 @@ LOCK_FILE = os.path.join(APPS_DIR, ".bc.lock")
 
 sys.path.insert(0, REPO_ROOT)
 sys.path.insert(0, APPS_DIR)
+
+os.environ["BC_RECIPE_ALLOW_INSECURE_HTTP"] = "1"
+
+from billcollector import recipe_safety as _recipe_safety  # noqa: E402
+from billcollector import egress as _egress  # noqa: E402
+
+_egress.ALLOW_PRIVATE_EGRESS = True
+atexit.register(_egress.close_all_proxies)
+
+_recipe_safety._LOCAL_HOSTNAMES = frozenset()
+
+
+def _regression_forbidden_ip(address):
+    return (address.is_unspecified or address.is_multicast
+            or address.is_reserved)
+
+
+_recipe_safety._forbidden_ip = _regression_forbidden_ip
 
 from tests.scenarios import (  # noqa: E402
     CREDENTIALS,

@@ -29,16 +29,31 @@ class DisplayTestBase(unittest.TestCase):
         self.tmp = Path(self._tmp.name)
         self._old_display_dir = config.DISPLAY_DIR
         self._old_run_dir = config.RUN_DIR
+        self._old_vnc_auth_dir = config.VNC_AUTH_DIR
         config.DISPLAY_DIR = self.tmp / "displays"
         config.RUN_DIR = self.tmp / "runs"
+        config.VNC_AUTH_DIR = self.tmp / "vnc-auth"
         config.DISPLAY_DIR.mkdir(parents=True)
+        config.VNC_AUTH_DIR.mkdir(parents=True)
+        config.VNC_AUTH_DIR.chmod(0o700)
         self.db = Database(self.tmp / "test.db")
 
     def tearDown(self):
         self.db.close()
         config.DISPLAY_DIR = self._old_display_dir
         config.RUN_DIR = self._old_run_dir
+        config.VNC_AUTH_DIR = self._old_vnc_auth_dir
         self._tmp.cleanup()
+
+    def _auth_file(self):
+        path = config.VNC_AUTH_DIR / "test.rfbauth"
+        path.write_bytes(b"test-auth")
+        path.chmod(0o600)
+        return path
+
+    def start_stack(self, *args, **kwargs):
+        kwargs.setdefault("rfb_auth_file", self._auth_file())
+        return display.start_display_stack(*args, **kwargs)
 
 
 class AllocateDisplayTests(DisplayTestBase):
@@ -133,7 +148,7 @@ class DisplayStackTests(DisplayTestBase):
 
     def test_stubbed_stack_starts_alive_and_reaps(self):
         with mock.patch.object(display, "_wait_for_x_display"):
-            children = display.start_display_stack(
+            children = self.start_stack(
                 99, websockify_port=6080, binaries=self._stub_binaries())
         try:
             self.assertEqual(len(children), 3)
@@ -154,7 +169,7 @@ class DisplayStackTests(DisplayTestBase):
 
         with mock.patch.object(display, "_wait_for_x_display"), \
                 mock.patch.object(display, "_spawn", recording_spawn):
-            children = display.start_display_stack(
+            children = self.start_stack(
                 99, websockify_port=None, binaries=self._stub_binaries())
             try:
                 # the websockify child is the spawn targeting the localhost
@@ -181,12 +196,16 @@ class DisplayStackTests(DisplayTestBase):
 
         with mock.patch.object(display, "_wait_for_x_display"), \
                 mock.patch.object(display, "_spawn", recording_spawn):
-            children = display.start_display_stack(
+            children = self.start_stack(
                 99, websockify_port=6080, binaries=self._stub_binaries())
             try:
                 vnc_args = next(a for a in spawned if "-rfbport" in a)
                 self.assertIn("-forever", vnc_args)
                 self.assertIn("-localhost", vnc_args)
+                self.assertIn("-rfbauth", vnc_args)
+                self.assertIn("-noclipboard", vnc_args)
+                self.assertIn("-nosetclipboard", vnc_args)
+                self.assertNotIn("-nopw", vnc_args)
             finally:
                 display.stop_display_stack(children)
 
@@ -205,7 +224,7 @@ class DisplayStackTests(DisplayTestBase):
         try:
             with mock.patch.object(display, "_wait_for_x_display"), \
                     mock.patch.object(display, "_spawn", recording_spawn):
-                children = display.start_display_stack(
+                children = self.start_stack(
                     99, websockify_port=6080,
                     binaries=self._stub_binaries())
                 try:
@@ -236,7 +255,7 @@ class DisplayStackTests(DisplayTestBase):
         with mock.patch.object(display, "_wait_for_x_display"), \
                 mock.patch.object(display, "_spawn", recording_spawn):
             with self.assertRaises(display.DisplayError):
-                display.start_display_stack(
+                self.start_stack(
                     99, websockify_port=6080,
                     binaries={"Xvfb": stub, "x11vnc": "/nonexistent/x11vnc",
                               "websockify": stub})
@@ -249,13 +268,32 @@ class DisplayStackTests(DisplayTestBase):
         with mock.patch.object(display, "_spawn") as spawn:
             with self.assertRaises(display.DisplayError):
                 display.start_display_stack(
-                    99, rfb_auth_file=self.tmp / "nope",
+                    99, rfb_auth_file=config.VNC_AUTH_DIR / "nope",
+                    websockify_port=6080, binaries=self._stub_binaries())
+        spawn.assert_not_called()
+
+    def test_auth_file_is_required_and_must_be_private(self):
+        with mock.patch.object(display, "_spawn") as spawn:
+            with self.assertRaises(display.DisplayError):
+                display.start_display_stack(
+                    99, rfb_auth_file=None, websockify_port=6080,
+                    binaries=self._stub_binaries())
+            insecure = self._auth_file()
+            insecure.chmod(0o644)
+            with self.assertRaises(display.DisplayError):
+                display.start_display_stack(
+                    99, rfb_auth_file=insecure, websockify_port=6080,
+                    binaries=self._stub_binaries())
+            with self.assertRaises(display.DisplayError):
+                display.start_display_stack(
+                    99, rfb_auth_file=self.tmp / "outside",
                     websockify_port=6080, binaries=self._stub_binaries())
         spawn.assert_not_called()
 
     def test_rfb_auth_file_path_is_per_run(self):
         path = display.rfb_auth_file_for(7)
-        self.assertEqual(path, config.RUN_DIR / "7" / "vnc.rfbauth")
+        self.assertEqual(path, config.VNC_AUTH_DIR / "7.rfbauth")
+        self.assertFalse(path.is_relative_to(config.RUN_DIR))
 
     @unittest.skipUnless(
         display.binaries_present(),
@@ -265,8 +303,11 @@ class DisplayStackTests(DisplayTestBase):
         self.db.set_setting("display_start", "120")
         n, port = display.allocate_display(self.db)
         self.assertEqual(n, 120)
+        auth = display.rfb_auth_file_for(n)
+        display.write_rfb_auth(auth, "test-secret")
         try:
-            children = display.start_display_stack(n, websockify_port=port)
+            children = display.start_display_stack(
+                n, rfb_auth_file=auth, websockify_port=port)
         except display.DisplayError:
             self.skipTest("real stack could not start on this host")
         try:
@@ -293,14 +334,28 @@ class DisplayStackTests(DisplayTestBase):
         display.write_rfb_auth(path, "secret")
         self.assertTrue(path.exists())
         self.assertGreater(path.stat().st_size, 0)
+        self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+
+    def test_write_rfb_auth_uses_stdin_not_password_argv(self):
+        path = config.VNC_AUTH_DIR / "mock.rfbauth"
+        with mock.patch.object(
+                display.subprocess, "run",
+                return_value=mock.Mock(returncode=0)) as run, \
+                mock.patch.object(display.os, "chmod"):
+            display.write_rfb_auth(path, "secret")
+        argv = run.call_args.args[0]
+        self.assertEqual(argv[1:3], ["-storepasswd", "%stdin"])
+        self.assertNotIn("secret", argv)
+        self.assertEqual(run.call_args.kwargs["input"], "secret\n")
 
     def test_write_rfb_auth_raises_when_the_binary_is_missing(self):
+        path = config.VNC_AUTH_DIR / "auth"
         with mock.patch.object(
                 display.subprocess, "run",
                 side_effect=FileNotFoundError("x11vnc")):
             with self.assertRaises(display.DisplayError):
-                display.write_rfb_auth(self.tmp / "auth", "secret")
-        self.assertFalse((self.tmp / "auth").exists())
+                display.write_rfb_auth(path, "secret")
+        self.assertFalse(path.exists())
 
 
 class XTransportTests(DisplayTestBase):

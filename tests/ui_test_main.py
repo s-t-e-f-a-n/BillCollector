@@ -16,11 +16,11 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT / "apps"))
 
-from billcollector import config  # noqa: E402
 from billcollector.db import Database  # noqa: E402
 from billcollector.orchestrator import Orchestrator  # noqa: E402
 from billcollector.scheduler import TaskScheduler  # noqa: E402
 from billcollector.ui import app as ui_app  # noqa: E402
+from billcollector.ui.auth import get_session_secret  # noqa: E402
 from nicegui import app as nicegui_app  # noqa: E402
 from nicegui import ui  # noqa: E402
 
@@ -46,4 +46,4 @@ nicegui_app.on_shutdown(shutdown)
 # collapsible-sidebar state persists into. Same wiring as production
 # (ui.app.start); in the simulation ui.run performs no server start.
 ui.run(host="127.0.0.1", port=8000, title="BillCollector",
-       show=False, reload=False, storage_secret=config.storage_secret())
+       show=False, reload=False, storage_secret=get_session_secret(db))

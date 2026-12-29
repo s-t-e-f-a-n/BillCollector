@@ -3,6 +3,7 @@
 import asyncio
 import copy
 import fcntl
+import hashlib
 import os
 import socket
 import sqlite3
@@ -21,13 +22,16 @@ import pytest
 import yaml
 from playwright.sync_api import sync_playwright
 
-from billcollector import config, runner
-from billcollector.db import Database, SCHEMA
+from billcollector import config, pause, runner  # noqa: E402
+from billcollector.control import ControlClient, ControlError  # noqa: E402
+from billcollector.db import Database, SCHEMA  # noqa: E402
 from billcollector.interrupt import RunInterrupted
 from billcollector.login import (
     is_login, login_options, recipe_uses_login, settle_attempt, validate_login_recipe)
 from billcollector.orchestrator import Orchestrator
 from billcollector.recipes import validate_recipe
+
+pytestmark = pytest.mark.usefixtures('local_portal_policy')
 
 
 @pytest.fixture(autouse=True)
@@ -325,6 +329,248 @@ def test_real_browser_failure_pause_resume_never_resubmits(browser_ctx, portal):
     assert pauses == [1, 1]
     assert portal.submissions == 1
     assert ctx.db.get_task(ctx.task["id"])["login_failures"] == 0
+
+
+def test_verified_login_resume_outcome_does_not_replay(browser_ctx, portal):
+    ctx = browser_ctx
+
+    def pause(*_args, **_kwargs):
+        ctx._verified_login_resume = {
+            "step": login_step(),
+            "recipe_sha256": "snapshot",
+        }
+        return "resume"
+
+    with mock.patch.object(runner, "pause_loop", side_effect=pause):
+        runner._execute_login(ctx, login_step())
+    assert portal.submissions == 1
+    assert ctx._verified_login_resume is None
+
+
+def test_resume_login_socket_verifies_reloaded_marker_without_replay(
+        browser_ctx, portal, tmp_path, monkeypatch):
+    ctx = browser_ctx
+    recipe_path = tmp_path / "recipe-pw__mock.yaml"
+    recipe_path.write_text(yaml.safe_dump({
+        "services": [{"serviceName": "mock",
+                      "steps": [goto_step(), login_step()]}],
+    }), encoding="utf-8")
+    ctx.db.update_task(ctx.task["id"], recipe_file=str(recipe_path))
+    ctx.task = ctx.db.get_task(ctx.task["id"])
+    ctx.pause_count = 0
+    expected_hash = hashlib.sha256(recipe_path.read_bytes()).hexdigest()
+    real_locator_for = runner._locator_for
+
+    class ReloadingLocator:
+        def __init__(self, locator):
+            self._locator = locator
+
+        def wait_for(self, *args, **kwargs):
+            if portal.success:
+                ctx.page.goto(portal.url)
+            return self._locator.wait_for(*args, **kwargs)
+
+        def is_visible(self):
+            if portal.success:
+                ctx.page.goto(portal.url)
+            return self._locator.is_visible()
+
+    def locator_for(page, until):
+        return ReloadingLocator(real_locator_for(page, until))
+
+    monkeypatch.setattr(runner, "_locator_for", locator_for)
+    outcome = {}
+
+    def client():
+        try:
+            sock_path = pause.control_sock_path(ctx.run_id)
+            deadline = time.time() + 15
+            while not sock_path.exists() and time.time() < deadline:
+                time.sleep(0.02)
+            if not sock_path.exists():
+                raise AssertionError("login pause socket did not open")
+            portal.success = True
+            outcome["response"] = ControlClient(sock_path).request(
+                "resume_login",
+                expected_recipe_sha256=expected_hash,
+                mode="verify",
+            )
+        except Exception as error:
+            outcome["error"] = error
+
+    thread = threading.Thread(target=client)
+    thread.start()
+    try:
+        runner._execute_login(ctx, login_step(), service_name="mock")
+    finally:
+        thread.join(timeout=10)
+        if thread.is_alive():
+            try:
+                ControlClient(pause.control_sock_path(ctx.run_id)).request("cancel")
+            except Exception:
+                pass
+            thread.join(timeout=5)
+    assert not thread.is_alive()
+    assert "error" not in outcome, outcome.get("error")
+    assert outcome["response"]["verified"] is True
+    assert outcome["response"]["mode"] == "verify"
+    assert portal.submissions == 1
+    assert ctx._verified_login_resume is None
+    assert ctx.db.get_run(ctx.run_id)["recipe_sha256"] == expected_hash
+    assert ctx.db.get_run(ctx.run_id)["pause_reason"] == "login_failed"
+    assert ctx.db.get_task(ctx.task["id"])["login_failures"] == 0
+
+
+def test_retry_socket_submits_once_and_proves_final_session(
+        browser_ctx, portal, tmp_path, monkeypatch):
+    ctx = browser_ctx
+    recipe_path = tmp_path / "recipe-pw__mock.yaml"
+    recipe_path.write_text(yaml.safe_dump({
+        "services": [{"serviceName": "mock",
+                      "steps": [goto_step(), login_step()]}],
+    }), encoding="utf-8")
+    ctx.db.update_task(ctx.task["id"], recipe_file=str(recipe_path))
+    ctx.task = ctx.db.get_task(ctx.task["id"])
+    ctx.pause_count = 0
+    expected_hash = hashlib.sha256(recipe_path.read_bytes()).hexdigest()
+    flags = {"retry": False, "submitted": False}
+    real_locator_for = runner._locator_for
+    real_execute_step = runner._execute_step
+
+    class ReloadingLocator:
+        def __init__(self, locator):
+            self._locator = locator
+
+        def _reload(self):
+            if flags["retry"] and flags["submitted"] and portal.success:
+                ctx.page.goto(portal.url)
+
+        def wait_for(self, *args, **kwargs):
+            self._reload()
+            return self._locator.wait_for(*args, **kwargs)
+
+        def is_visible(self):
+            self._reload()
+            return self._locator.is_visible()
+
+    def locator_for(page, until):
+        return ReloadingLocator(real_locator_for(page, until))
+
+    def execute_step(exec_ctx, step, *args, **kwargs):
+        result = real_execute_step(exec_ctx, step, *args, **kwargs)
+        if flags["retry"] and any(
+                entry.get("method") == "click"
+                for entry in step.get("methods") or []
+                if isinstance(entry, dict)):
+            flags["submitted"] = True
+        return result
+
+    monkeypatch.setattr(runner, "_locator_for", locator_for)
+    monkeypatch.setattr(runner, "_execute_step", execute_step)
+    outcome = {}
+
+    def client():
+        try:
+            sock_path = pause.control_sock_path(ctx.run_id)
+            deadline = time.time() + 15
+            while not sock_path.exists() and time.time() < deadline:
+                time.sleep(0.02)
+            if not sock_path.exists():
+                raise AssertionError("login pause socket did not open")
+            flags["retry"] = True
+            portal.success = True
+            outcome["response"] = ControlClient(sock_path).request(
+                "resume_login",
+                expected_recipe_sha256=expected_hash,
+                mode="retry",
+            )
+        except Exception as error:
+            outcome["error"] = error
+
+    thread = threading.Thread(target=client)
+    thread.start()
+    try:
+        runner._execute_login(ctx, login_step(), service_name="mock")
+    finally:
+        thread.join(timeout=10)
+        if thread.is_alive():
+            try:
+                ControlClient(pause.control_sock_path(ctx.run_id)).request("cancel")
+            except Exception:
+                pass
+            thread.join(timeout=5)
+    assert not thread.is_alive()
+    assert "error" not in outcome, outcome.get("error")
+    response = outcome["response"]
+    assert response["verified"] is True
+    assert response["submitted"] is True
+    assert response["retry_used"] is True
+    assert portal.submissions == 2
+    assert ctx._verified_login_resume is None
+    assert ctx.db.get_run(ctx.run_id)["recipe_sha256"] == expected_hash
+    assert ctx.db.get_run(ctx.run_id)["pause_reason"] == "login_failed"
+    assert ctx.db.get_task(ctx.task["id"])["login_failures"] == 0
+
+
+def test_retry_budget_refusal_aborts_run_with_login_blocked(
+        browser_ctx, portal, tmp_path):
+    ctx = browser_ctx
+    recipe_path = tmp_path / "recipe-pw__mock.yaml"
+    recipe_path.write_text(yaml.safe_dump({
+        "services": [{"serviceName": "mock",
+                      "steps": [goto_step(), login_step()]}],
+    }), encoding="utf-8")
+    ctx.db.update_task(ctx.task["id"], recipe_file=str(recipe_path))
+    ctx.task = ctx.db.get_task(ctx.task["id"])
+    ctx.pause_count = 0
+    expected_hash = hashlib.sha256(recipe_path.read_bytes()).hexdigest()
+    outcome = {}
+
+    def client():
+        try:
+            sock_path = pause.control_sock_path(ctx.run_id)
+            deadline = time.time() + 15
+            while not sock_path.exists() and time.time() < deadline:
+                time.sleep(0.02)
+            if not sock_path.exists():
+                raise AssertionError("login pause socket did not open")
+            ctx.db.reserve_login_attempt(ctx.task["id"], ctx.run_id, 2)
+            ctx.db.settle_login_attempt(ctx.task["id"], ctx.run_id)
+            try:
+                ControlClient(sock_path).request(
+                    "resume_login",
+                    expected_recipe_sha256=expected_hash,
+                    mode="retry",
+                )
+                outcome["error"] = AssertionError("retry unexpectedly succeeded")
+            except ControlError as error:
+                outcome["response"] = error.response
+        except Exception as error:
+            outcome["error"] = error
+
+    thread = threading.Thread(target=client)
+    thread.start()
+    try:
+        runner._execute_login(ctx, login_step(), service_name="mock")
+        outcome["error"] = AssertionError("retry did not abort")
+    except runner.PauseOutcomeAbort as error:
+        outcome["outcome"] = error.outcome
+    finally:
+        thread.join(timeout=10)
+        if thread.is_alive():
+            try:
+                ControlClient(pause.control_sock_path(ctx.run_id)).request("cancel")
+            except Exception:
+                pass
+            thread.join(timeout=5)
+    assert not thread.is_alive()
+    assert "error" not in outcome, outcome.get("error")
+    assert outcome["outcome"] == "login_blocked"
+    assert outcome["response"]["outcome"] == "login_blocked"
+    assert outcome["response"]["retry_used"] is True
+    assert portal.submissions == 1
+    task = ctx.db.get_task(ctx.task["id"])
+    assert task["login_locked"] == 1
 
 
 def test_real_browser_threshold_blocks_and_clear_grants_one_attempt(browser_ctx, portal):

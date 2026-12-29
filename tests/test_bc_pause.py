@@ -8,6 +8,7 @@ browser, no vault, no network (the ntfy topic is emptied in the tests).
 """
 
 import base64
+import hashlib
 import json
 import sys
 import tempfile
@@ -18,13 +19,68 @@ from datetime import datetime
 from pathlib import Path
 from unittest import mock
 
+import pytest
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "apps"))
 
 from billcollector import config, pause  # noqa: E402
 from billcollector.control import ControlClient  # noqa: E402
 from billcollector.db import Database  # noqa: E402
 
+pytestmark = pytest.mark.usefixtures('local_portal_policy')
+
 FAKE_PNG = b"FAKEPNG"
+VERIFIED_RECIPE = """\
+$schema: "recipe-pw-schema.yaml"
+services:
+- serviceName: "svc"
+  description: "Verified resume fixture."
+  steps:
+  - step: 1
+    description: "Open"
+    methods:
+    - method: "goto"
+      arguments:
+      - url: "http://127.0.0.1:8787/"
+  - step: 2
+    description: "Click"
+    methods:
+    - method: "get_by_role"
+      arguments:
+      - role: "button"
+      - name: "Go"
+    - method: "click"
+"""
+VERIFIED_DOWNLOAD_RECIPE = """\
+$schema: "recipe-pw-schema.yaml"
+services:
+- serviceName: "svc"
+  description: "Verified download fixture."
+  steps:
+  - step: 1
+    description: "Open"
+    methods:
+    - method: "goto"
+      arguments:
+      - url: "http://127.0.0.1:8787/"
+  - step: 2
+    description: "Download"
+    methods:
+    - method: "expect_download"
+    steps:
+    - step: 3
+      description: "Click download"
+      methods:
+      - method: "get_by_role"
+        arguments:
+        - role: "link"
+        - name: "PDF"
+      - method: "click"
+  - step: 4
+    description: "Close"
+    methods:
+    - method: "close"
+"""
 # Raw pagestate scan entries (the js_collect output shape: tag/innerText/...).
 # PageState.set_interactive_elements derives the locator candidates:
 # - the button yields n=1 (get_by_role) + n=2 (get_by_text),
@@ -336,6 +392,190 @@ class ActionHandlerTests(PauseTestBase):
             response = self.handlers["locator_test"](candidate)
         self.assertEqual(response, {"matches": 1, "visible": True})
         p.assert_called_once_with(self.page, candidate)
+
+
+class VerifiedResumeHandlerTests(PauseTestBase):
+    def setUp(self):
+        super().setUp()
+        self.recipe_path = self.tmp / "recipe-pw__svc.yaml"
+        self._write_recipe(VERIFIED_RECIPE)
+        self.ctx.task["recipe_file"] = str(self.recipe_path)
+        self.ctx._pause_reason = "step_failed"
+        self.ctx._pause_service_name = "svc"
+        self.ctx._pause_step_number = 2
+        self.handlers = pause.make_action_handlers(self.ctx)
+
+    def _write_recipe(self, text):
+        self.recipe_path.write_text(text, encoding="utf-8")
+
+    def _expected_hash(self):
+        return hashlib.sha256(self.recipe_path.read_bytes()).hexdigest()
+
+    def _locators(self):
+        return [{"methods": [
+            {"method": "get_by_role",
+             "arguments": [{"role": "button"}, {"name": "Go"}]},
+        ]}]
+
+    def test_success_stores_snapshot_and_run_evidence(self):
+        candidate = self._locators()[0]
+        with mock.patch.object(pause, "probe",
+                               return_value={"matches": 1, "visible": True}) as probe:
+            response = self.handlers["resume_verified"](
+                expected_recipe_sha256=self._expected_hash(),
+                locators=[candidate],
+            )
+        self.assertTrue(response["verified"])
+        self.assertEqual(response["recipe_sha256"], self._expected_hash())
+        self.assertEqual(self.ctx._verified_resume["recipe_sha256"],
+                         self._expected_hash())
+        self.assertEqual(self.ctx._verified_resume["document"]["services"][0]
+                         ["serviceName"], "svc")
+        self.assertEqual(self.db.get_run(self.run_id)["recipe_sha256"],
+                         self._expected_hash())
+        probe.assert_called_once_with(self.page, candidate)
+
+    def test_hash_mismatch_stops_before_probe_or_evidence_update(self):
+        with mock.patch.object(pause, "probe") as probe:
+            with self.assertRaisesRegex(ValueError, "hash mismatch"):
+                self.handlers["resume_verified"](
+                    expected_recipe_sha256="0" * 64,
+                    locators=self._locators(),
+                )
+        probe.assert_not_called()
+        self.assertIsNone(self.ctx._verified_resume)
+        self.assertIsNone(self.db.get_run(self.run_id)["recipe_sha256"])
+
+    def test_probe_must_return_exactly_one_visible_match(self):
+        for result in ({"matches": 0, "visible": False},
+                       {"matches": 2, "visible": True},
+                       {"matches": 1, "visible": False},
+                       {"matches": None, "visible": None}):
+            with self.subTest(result=result):
+                self.ctx._verified_resume = None
+                self.db.update_run(self.run_id, recipe_sha256=None)
+                with mock.patch.object(pause, "probe", return_value=result):
+                    with self.assertRaisesRegex(ValueError, "exactly one visible"):
+                        self.handlers["resume_verified"](
+                            expected_recipe_sha256=self._expected_hash(),
+                            locators=self._locators(),
+                        )
+                self.assertIsNone(self.ctx._verified_resume)
+                self.assertIsNone(self.db.get_run(self.run_id)["recipe_sha256"])
+
+    def test_invalid_hash_and_empty_locators_are_rejected(self):
+        with self.assertRaisesRegex(ValueError, "lowercase hex"):
+            self.handlers["resume_verified"](
+                expected_recipe_sha256="ABC", locators=self._locators())
+        with self.assertRaisesRegex(ValueError, "non-empty"):
+            self.handlers["resume_verified"](
+                expected_recipe_sha256=self._expected_hash(), locators=[])
+
+    def test_missing_target_and_wrapper_loss_are_rejected(self):
+        self.ctx._pause_step_number = 99
+        with self.assertRaisesRegex(ValueError, "target"):
+            self.handlers["resume_verified"](
+                expected_recipe_sha256=self._expected_hash(),
+                locators=self._locators(),
+            )
+        self.ctx._pause_step_number = 2
+        self.ctx._pause_reason = "download_failed"
+        with mock.patch.object(pause, "probe") as probe:
+            with self.assertRaisesRegex(ValueError, "expect_download"):
+                self.handlers["resume_verified"](
+                    expected_recipe_sha256=self._expected_hash(),
+                    locators=self._locators(),
+                )
+        probe.assert_not_called()
+
+    def test_valid_download_wrapper_can_resume(self):
+        self._write_recipe(VERIFIED_DOWNLOAD_RECIPE)
+        self.ctx._pause_reason = "download_failed"
+        with mock.patch.object(pause, "probe",
+                               return_value={"matches": 1, "visible": True}):
+            response = self.handlers["resume_verified"](
+                expected_recipe_sha256=self._expected_hash(),
+                locators=self._locators(),
+            )
+        self.assertTrue(response["verified"])
+        wrapper = self.ctx._verified_resume["document"]["services"][0]["steps"][1]
+        self.assertEqual(wrapper["methods"], [{"method": "expect_download"}])
+
+    def test_evidence_update_failure_leaves_snapshot_clear(self):
+        with mock.patch.object(pause, "probe",
+                               return_value={"matches": 1, "visible": True}), \
+                mock.patch.object(self.db, "update_run",
+                                  side_effect=RuntimeError("boom")):
+            with self.assertRaisesRegex(ValueError, "evidence update"):
+                self.handlers["resume_verified"](
+                    expected_recipe_sha256=self._expected_hash(),
+                    locators=self._locators(),
+                )
+        self.assertIsNone(self.ctx._verified_resume)
+
+    def test_unsupported_pause_reason_is_rejected_before_probe(self):
+        self.ctx._pause_reason = "wait_user"
+        with mock.patch.object(pause, "probe") as probe:
+            with self.assertRaisesRegex(ValueError, "pause reason"):
+                self.handlers["resume_verified"](
+                    expected_recipe_sha256=self._expected_hash(),
+                    locators=self._locators(),
+                )
+        probe.assert_not_called()
+
+    def test_socket_verified_resume_completes_pause(self):
+        self.db.set_setting("ntfy_topic", "")
+        outcome = {}
+        with mock.patch.object(pause, "probe",
+                               return_value={"matches": 1, "visible": True}):
+            thread = threading.Thread(target=lambda: outcome.setdefault(
+                "value",
+                pause.pause_loop(
+                    self.ctx, "step_failed", "p", None, "e", 2,
+                    service_name="svc",
+                ),
+            ))
+            thread.start()
+            sock_path = pause.control_sock_path(self.run_id)
+            deadline = time.time() + 10
+            while not sock_path.exists() and time.time() < deadline:
+                time.sleep(0.02)
+            response = ControlClient(sock_path).request(
+                "resume_verified",
+                expected_recipe_sha256=self._expected_hash(),
+                locators=self._locators(),
+            )
+            thread.join(timeout=10)
+        self.assertFalse(thread.is_alive())
+        self.assertTrue(response["verified"])
+        self.assertEqual(outcome["value"], "resume")
+        self.assertIsNotNone(self.ctx._verified_resume)
+        self.assertEqual(self.db.get_run(self.run_id)["pause_reason"],
+                         "step_failed")
+        self.assertEqual(self.db.get_task(self.ctx.task["id"])["status"],
+                         "running")
+
+    def test_ordinary_resume_clears_a_stale_verified_snapshot(self):
+        self.db.set_setting("ntfy_topic", "")
+        self.ctx._verified_resume = {"document": {"stale": True}}
+        outcome = {}
+        thread = threading.Thread(target=lambda: outcome.setdefault(
+            "value",
+            pause.pause_loop(
+                self.ctx, "step_failed", "p", None, "e", 2,
+                service_name="svc",
+            ),
+        ))
+        thread.start()
+        sock_path = pause.control_sock_path(self.run_id)
+        deadline = time.time() + 10
+        while not sock_path.exists() and time.time() < deadline:
+            time.sleep(0.02)
+        ControlClient(sock_path).request("resume")
+        thread.join(timeout=10)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(outcome["value"], "resume")
+        self.assertIsNone(self.ctx._verified_resume)
 
 
 class CaptureActionHandlerTests(unittest.TestCase):

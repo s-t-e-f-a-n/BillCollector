@@ -1409,6 +1409,7 @@ async def test_proposal_review_view_renders_tests_and_writes_evidence_sidecar(
                  "arguments": [{"role": "link"}, {"name": "PDF"}, {"exact": True}]},
                 {"method": "filter", "arguments": [{"has_text": "Rechnung Juli"}]},
                 {"method": "first"},
+                {"method": "click"},
             ],
             "el": {"tag": "a", "role": "link", "name": "PDF",
                    "label": None, "text": "Rechnung Juli"},
@@ -1439,7 +1440,7 @@ async def test_proposal_review_view_renders_tests_and_writes_evidence_sidecar(
         "Test button did not send locator_test",
     )
     loc_calls = [args for a, args in client.calls if a == "locator_test"]
-    assert loc_calls[0] == {"locator": {"methods": cands[1]["methods"]}}
+    assert loc_calls[0] == {"locator": {"methods": cands[1]["methods"][:-1]}}
 
     evidence_path = config.RUN_DIR / str(run) / session.REVIEW_EVIDENCE_FILENAME
     await _wait(

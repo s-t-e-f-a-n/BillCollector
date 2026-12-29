@@ -58,6 +58,7 @@ entry, or a disabled catalog leave the editor untouched (no card).
 import asyncio
 import base64
 import hashlib
+import importlib.util
 import json
 import os
 import socket
@@ -65,20 +66,30 @@ import sys
 import time
 from datetime import datetime, timedelta
 from pathlib import Path
+from unittest import mock
 
 import pytest
 import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "apps"))
 
-from billcollector import catalog, config  # noqa: E402
+from billcollector import catalog, config, login_adapt, login_proposal  # noqa: E402
 from billcollector.control import ControlError  # noqa: E402
 from billcollector.db import Database  # noqa: E402
 from billcollector.orchestrator import Orchestrator  # noqa: E402
 from billcollector.runner import MANUAL_PROPOSAL_FILENAME, MANUAL_TRACE_FILENAME  # noqa: E402
 from billcollector.trainer import train_recipe  # noqa: E402
 from billcollector.ui import auth  # noqa: E402
+from billcollector.ui import login_adaptation as login_adaptation_ui  # noqa: E402
 from billcollector.ui import recipes as ui_recipes  # noqa: E402
+
+_LOGIN_FIXTURE_SPEC = importlib.util.spec_from_file_location(
+    "login_adapt_ui_fixtures", Path(__file__).with_name("test_bc_login_adapt.py"))
+_LOGIN_FIXTURES = importlib.util.module_from_spec(_LOGIN_FIXTURE_SPEC)
+_LOGIN_FIXTURE_SPEC.loader.exec_module(_LOGIN_FIXTURES)
+_login_document = _LOGIN_FIXTURES._document
+_login_text = _LOGIN_FIXTURES._text
+_login_fix = _LOGIN_FIXTURES._valid_fix
 
 GOOD_PASSWORD = "ui-test-pass-1"
 
@@ -336,6 +347,12 @@ def _seed_repair_run(tmp_path, monkeypatch, testdb, service: str,
     if kind == "step_failed":
         context = _step_failed_context(shot, step_number,
                                        locator_probe=locator_probe)
+    elif kind == "login_failed":
+        context = _step_failed_context(shot, step_number,
+                                       locator_probe=locator_probe)
+        context["reason"] = "login_failed"
+        context["prompt"] = "Login not proven. Complete it manually, then resume to verify."
+        context["error"] = "login_not_proven"
     else:
         context = _wait_user_context(shot)
     if live:
@@ -367,6 +384,45 @@ async def _open_repair(user, testdb, service: str, run: int) -> None:
     await _login(user, testdb)
     await user.open(f"/recipes/{service}?run={run}")
     await user.should_see(marker="recipe-editor", retries=10)
+
+
+def _ai_new_text(service: str) -> str:
+    return _recipe(service, REPAIR_RECIPE).replace(
+        'name: "Login"', 'name: "Sign in"')
+
+
+def _ai_result(service: str) -> dict:
+    new_text = _ai_new_text(service)
+    return {
+        "ok": True,
+        "fix_type": "step",
+        "explanation": "Update the failed locator.",
+        "confidence": None,
+        "new_text": new_text,
+        "diff": "--- a/recipe.yaml\n+++ b/recipe.yaml\n-Login\n+Sign in",
+        "error": None,
+        "error_kind": None,
+        "raw_reply": None,
+        "fixed_step": None,
+    }
+
+
+def _configure_ai(monkeypatch, testdb, result):
+    testdb.set_setting("llm_url", "http://llm.local:11434/v1")
+    testdb.set_setting("llm_model", "test-model")
+    testdb.set_setting("llm_timeout_seconds", "5")
+    propose = mock.Mock(return_value=result)
+    monkeypatch.setattr(ui_recipes.doctor, "propose_fix", propose)
+    monkeypatch.setattr(ui_recipes.doctor, "resolve_llm_api_key",
+                        lambda _db, _source: None)
+    return propose
+
+
+def _ai_probe_calls(client):
+    return [args for action, args in client.calls
+            if action == "locator_test"
+            and isinstance(args.get("locator"), dict)
+            and "methods" in args["locator"]]
 
 
 async def test_editor_loads_the_current_yaml(user, testdb, tmp_path,
@@ -615,6 +671,31 @@ async def test_test_button_resolves_the_candidate_on_the_live_page(
         "locatorType": "get_by_role",
         "arguments": {"role": "button", "name": "Sign in",
                       "exact": True}}}) in client.calls
+
+
+async def test_test_button_sends_only_prefix_for_method_chains(
+        user, testdb, tmp_path, monkeypatch):
+    service = "svc-reptm"
+    client = _stub_repair_control(monkeypatch)
+    seed = _seed_repair_run(tmp_path, monkeypatch, testdb, service,
+                            live=True)
+    context = json.loads(testdb.get_run(seed["run"])["pause_context"])
+    prefix = [
+        {"method": "get_by_role",
+         "arguments": [{"role": "button"}, {"name": "Sign in"}]},
+        {"method": "first"},
+    ]
+    context["elements"][0]["locator"] = {
+        "methods": prefix + [{"method": "click"}],
+    }
+    testdb.update_run(seed["run"], pause_context=json.dumps(context))
+    await _open_repair(user, testdb, service, seed["run"])
+    user.find(marker="recipe-test-1").click()
+    await _wait(
+        lambda: ("locator_test", {"locator": {"methods": prefix}})
+        in client.calls,
+        "recipe editor did not truncate the method chain",
+    )
 
 
 async def test_test_button_control_error_renders_an_inline_failure(
@@ -2176,6 +2257,763 @@ async def test_delete_recipe_removes_local_file_and_navigates_to_list(
     await asyncio.sleep(0.05)
     assert not recipe_file.exists()
     assert "/recipes" in nav_targets
+
+
+async def test_ask_ai_diff_probe_and_verified_resume(
+        user, testdb, tmp_path, monkeypatch):
+    service = "svc-ai-ok"
+    seed = _seed_repair_run(tmp_path, monkeypatch, testdb, service, live=True)
+    result = _ai_result(service)
+    propose = _configure_ai(monkeypatch, testdb, result)
+    client = _stub_repair_control(monkeypatch, result={
+        "matches": 1, "visible": True, "verified": True,
+    })
+    nav_targets = []
+    monkeypatch.setattr(ui_recipes.ui.navigate, "to",
+                        lambda target, **_kw: nav_targets.append(target))
+    await _open_repair(user, testdb, service, seed["run"])
+
+    ask = user.find(marker="recipe-ask-ai").elements.pop()
+    assert ask.enabled
+    assert "no screenshot" in user.find(
+        marker="recipe-ai-evidence").elements.pop().text
+    user.find(marker="recipe-ask-ai").click()
+    await _wait(lambda: bool(_ai_probe_calls(client)),
+                "AI locator probe did not run", timeout=5)
+
+    editor = user.find(marker="recipe-editor").elements.pop()
+    assert editor.value == result["new_text"]
+    assert user.find(marker="recipe-ai-diff").elements.pop().value == result["diff"]
+    assert user.find(marker="recipe-ai-review").elements.pop().visible
+    assert "exactly one visible match" in user.find(
+        marker="recipe-ai-probe-1").elements.pop().text
+    save_resume = user.find(marker="recipe-save-resume").elements.pop()
+    assert save_resume.enabled
+
+    user.find(marker="recipe-save-resume").click()
+    await _wait(lambda: nav_targets == [f"/runs/{seed['run']}"],
+                "verified resume did not navigate", timeout=5)
+    assert any(action == "resume_verified"
+               for action, _args in client.calls)
+    assert len(_ai_probe_calls(client)) == 1
+    resume_args = [args for action, args in client.calls
+                   if action == "resume_verified"][-1]
+    assert resume_args["expected_recipe_sha256"] == hashlib.sha256(
+        seed["path"].read_bytes()).hexdigest()
+    assert resume_args["locators"] == [{"methods": [
+        {"method": "get_by_role",
+         "arguments": [{"role": "button"}, {"name": "Sign in"}]},
+    ]}]
+    assert seed["path"].read_text(encoding="utf-8") == result["new_text"]
+    assert nav_targets == [f"/runs/{seed['run']}"]
+    assert propose.call_args.kwargs["timeout"] == 5
+    assert propose.call_args.args[2]["reason"] == "step_failed"
+
+
+async def test_ask_ai_probe_failure_locks_resume_but_allows_save(
+        user, testdb, tmp_path, monkeypatch):
+    service = "svc-ai-probe-fail"
+    seed = _seed_repair_run(tmp_path, monkeypatch, testdb, service, live=True)
+    result = _ai_result(service)
+    _configure_ai(monkeypatch, testdb, result)
+    client = _stub_repair_control(monkeypatch, result={
+        "matches": 2, "visible": True,
+    })
+    await _open_repair(user, testdb, service, seed["run"])
+    user.find(marker="recipe-ask-ai").click()
+    await _wait(lambda: bool(_ai_probe_calls(client)),
+                "AI locator probe did not run", timeout=5)
+
+    assert not user.find(marker="recipe-save-resume").elements.pop().enabled
+    assert "expected exactly one" in user.find(
+        marker="recipe-ai-probe-1").elements.pop().text
+    user.find(marker="recipe-save").click()
+    assert seed["path"].read_text(encoding="utf-8") == result["new_text"]
+    assert not any(action == "resume_verified"
+                   for action, _args in client.calls)
+    assert user.find(marker="recipe-ai-review").elements.pop().visible
+    assert not user.find(marker="recipe-save-resume").elements.pop().enabled
+
+
+async def test_editor_change_invalidates_probe_until_reprobe(
+        user, testdb, tmp_path, monkeypatch):
+    service = "svc-ai-edit"
+    seed = _seed_repair_run(tmp_path, monkeypatch, testdb, service, live=True)
+    result = _ai_result(service)
+    _configure_ai(monkeypatch, testdb, result)
+    client = _stub_repair_control(monkeypatch, result={
+        "matches": 1, "visible": True,
+    })
+    await _open_repair(user, testdb, service, seed["run"])
+    user.find(marker="recipe-ask-ai").click()
+    await _wait(lambda: bool(_ai_probe_calls(client)),
+                "AI locator probe did not run", timeout=5)
+
+    editor = user.find(marker="recipe-editor").elements.pop()
+    editor.value = result["new_text"].replace("Sign in", "Login")
+    save_resume = user.find(marker="recipe-save-resume").elements.pop()
+    await _wait(lambda: not save_resume.enabled,
+                "editor change did not lock resume", timeout=5)
+    assert any("Editor changed" in element.text
+               for element in user.find(marker="recipe-ai-probe-status").elements)
+
+    user.find(marker="recipe-ai-reprobe").click()
+    await _wait(lambda: len(_ai_probe_calls(client)) == 2,
+                "re-probe did not run", timeout=5)
+    assert save_resume.enabled
+    latest = _ai_probe_calls(client)[-1]
+    assert latest["locator"]["methods"][0]["arguments"][1] == {
+        "name": "Login",
+    }
+
+
+async def test_pause_context_change_resets_ai_without_probe(
+        user, testdb, tmp_path, monkeypatch):
+    service = "svc-ai-pause-change"
+    seed = _seed_repair_run(tmp_path, monkeypatch, testdb, service, live=True)
+    result = _ai_result(service)
+    _configure_ai(monkeypatch, testdb, result)
+    client = _stub_repair_control(monkeypatch, result={
+        "matches": 1, "visible": True,
+    })
+    await _open_repair(user, testdb, service, seed["run"])
+    user.find(marker="recipe-ask-ai").click()
+    await _wait(lambda: bool(_ai_probe_calls(client)),
+                "AI locator probe did not run", timeout=5)
+
+    context = json.loads(testdb.get_run(seed["run"])["pause_context"])
+    context["page_text"] = "changed elsewhere"
+    testdb.update_run(seed["run"], pause_context=json.dumps(context))
+    user.find(marker="recipe-ai-reprobe").click()
+    await user.should_not_see(marker="recipe-ai-review", retries=20)
+    assert not user.find(marker="recipe-save-resume").elements.pop().enabled
+    assert len(_ai_probe_calls(client)) == 1
+
+
+async def test_ask_ai_timeout_leaves_recipe_unchanged(
+        user, testdb, tmp_path, monkeypatch):
+    service = "svc-ai-timeout"
+    seed = _seed_repair_run(tmp_path, monkeypatch, testdb, service, live=True)
+    original = seed["path"].read_text(encoding="utf-8")
+    result = _ai_result(service)
+    propose = _configure_ai(monkeypatch, testdb, result)
+    testdb.set_setting("llm_timeout_seconds", "1")
+
+    def slow_propose(*_args, **_kwargs):
+        time.sleep(7)
+        return result
+
+    propose = mock.Mock(side_effect=slow_propose)
+    monkeypatch.setattr(ui_recipes.doctor, "propose_fix", propose)
+    client = _stub_repair_control(monkeypatch, result={})
+    await _open_repair(user, testdb, service, seed["run"])
+    user.find(marker="recipe-ask-ai").click()
+    await _wait(lambda: "timed out" in user.find(
+        marker="recipe-result").elements.pop().text,
+        "timeout was not rendered", timeout=10)
+    assert user.find(marker="recipe-editor").elements.pop().value == original
+    assert seed["path"].read_text(encoding="utf-8") == original
+    assert user.find(marker="recipe-ask-ai").elements.pop().enabled
+    assert _ai_probe_calls(client) == []
+    assert not any(action == "resume_verified"
+                   for action, _args in client.calls)
+    propose.assert_called_once()
+    time.sleep(1.2)
+
+
+async def test_failed_retry_keeps_ai_resume_locked(
+        user, testdb, tmp_path, monkeypatch):
+    service = "svc-ai-retry-fail"
+    seed = _seed_repair_run(tmp_path, monkeypatch, testdb, service, live=True)
+    result = _ai_result(service)
+    propose = _configure_ai(monkeypatch, testdb, result)
+    propose.side_effect = [
+        result,
+        {
+            "ok": False,
+            "fix_type": None,
+            "explanation": "",
+            "error": "endpoint down",
+            "error_kind": "llm",
+        },
+    ]
+    client = _stub_repair_control(monkeypatch, result={
+        "matches": 1, "visible": True,
+    })
+    await _open_repair(user, testdb, service, seed["run"])
+    user.find(marker="recipe-ask-ai").click()
+    await _wait(lambda: len(_ai_probe_calls(client)) == 1,
+                "initial AI probe did not run", timeout=5)
+    assert user.find(marker="recipe-save-resume").elements.pop().enabled
+
+    user.find(marker="recipe-ask-ai").click()
+    await _wait(lambda: "endpoint down" in user.find(
+        marker="recipe-result").elements.pop().text,
+        "retry error was not rendered", timeout=5)
+    assert user.find(marker="recipe-editor").elements.pop().value == \
+        result["new_text"]
+    assert user.find(marker="recipe-ai-review").elements.pop().visible
+    assert not user.find(marker="recipe-save-resume").elements.pop().enabled
+    assert not any(action in {"resume", "resume_verified"}
+                   for action, _args in client.calls)
+
+
+async def test_manual_save_resume_keeps_ordinary_resume_action(
+        user, testdb, tmp_path, monkeypatch):
+    service = "svc-ai-manual"
+    seed = _seed_repair_run(tmp_path, monkeypatch, testdb, service, live=True)
+    client = _stub_repair_control(monkeypatch, result={"verified": True})
+    nav_targets = []
+    monkeypatch.setattr(ui_recipes.ui.navigate, "to",
+                        lambda target, **_kw: nav_targets.append(target))
+    await _open_repair(user, testdb, service, seed["run"])
+
+    save_resume = user.find(marker="recipe-save-resume").elements.pop()
+    assert save_resume.enabled
+    user.find(marker="recipe-save-resume").click()
+    await _wait(lambda: nav_targets == [f"/runs/{seed['run']}"],
+                "ordinary resume did not navigate", timeout=5)
+    assert [action for action, _args in client.calls
+            if action in {"resume", "resume_verified"}] == ["resume"]
+    assert nav_targets == [f"/runs/{seed['run']}"]
+
+
+async def test_verified_resume_rejection_invalidates_probes(
+        user, testdb, tmp_path, monkeypatch):
+    service = "svc-ai-resume-fail"
+    seed = _seed_repair_run(tmp_path, monkeypatch, testdb, service, live=True)
+    result = _ai_result(service)
+    _configure_ai(monkeypatch, testdb, result)
+    client = _stub_repair_control(monkeypatch, result={
+        "matches": 1, "visible": True,
+    })
+    original_send = ui_recipes.send_action
+
+    def reject_verified(sock_path, action, **args):
+        if action == "resume_verified":
+            raise ControlError("hash mismatch")
+        return original_send(sock_path, action, **args)
+
+    monkeypatch.setattr(ui_recipes, "send_action", reject_verified)
+    await _open_repair(user, testdb, service, seed["run"])
+    user.find(marker="recipe-ask-ai").click()
+    await _wait(lambda: bool(_ai_probe_calls(client)),
+                "AI locator probe did not run", timeout=5)
+    user.find(marker="recipe-save-resume").click()
+    await _wait(lambda: user.notify.contains("verified resume failed"),
+                "verified resume error was not rendered", timeout=5)
+
+    assert seed["path"].read_text(encoding="utf-8") == result["new_text"]
+    assert not user.find(marker="recipe-save-resume").elements.pop().enabled
+    assert any("rejected" in element.text
+               for element in user.find(marker="recipe-ai-probe-status").elements)
+
+
+async def test_ask_ai_vision_attaches_screenshot_and_labels_evidence(
+        user, testdb, tmp_path, monkeypatch):
+    service = "svc-ai-vision"
+    seed = _seed_repair_run(tmp_path, monkeypatch, testdb, service, live=True)
+    result = _ai_result(service)
+    propose = _configure_ai(monkeypatch, testdb, result)
+    testdb.set_setting("llm_vision_enabled", "true")
+    validate = mock.Mock(return_value=None)
+    monkeypatch.setattr(ui_recipes.doctor, "validate_vision_endpoint", validate)
+    client = _stub_repair_control(monkeypatch, result={
+        "matches": 1, "visible": True,
+    })
+    await _open_repair(user, testdb, service, seed["run"])
+    user.find(marker="recipe-ask-ai").click()
+    await _wait(lambda: len(_ai_probe_calls(client)) == 1,
+                "vision AI probe did not run", timeout=5)
+
+    expected = "data:image/png;base64," + base64.b64encode(
+        b"pause-shot").decode()
+    assert propose.call_args.kwargs["image_url"] == expected
+    validate.assert_called_once_with("http://llm.local:11434/v1")
+    evidence = user.find(marker="recipe-ai-evidence").elements.pop().text
+    assert "+ screenshot" in evidence
+    assert "local/LAN" in evidence
+
+
+async def test_ask_ai_nonlocal_vision_falls_back_to_text_dom(
+        user, testdb, tmp_path, monkeypatch):
+    service = "svc-ai-vision-cloud"
+    seed = _seed_repair_run(tmp_path, monkeypatch, testdb, service, live=True)
+    result = _ai_result(service)
+    propose = _configure_ai(monkeypatch, testdb, result)
+    testdb.set_setting("llm_vision_enabled", "true")
+    monkeypatch.setattr(
+        ui_recipes.doctor, "validate_vision_endpoint",
+        mock.Mock(side_effect=ValueError("public endpoint")))
+    client = _stub_repair_control(monkeypatch, result={
+        "matches": 1, "visible": True,
+    })
+    await _open_repair(user, testdb, service, seed["run"])
+    user.find(marker="recipe-ask-ai").click()
+    await _wait(lambda: len(_ai_probe_calls(client)) == 1,
+                "text/DOM fallback probe did not run", timeout=5)
+
+    assert propose.call_args.kwargs["image_url"] is None
+    evidence = user.find(marker="recipe-ai-evidence").elements.pop().text
+    assert "screenshot not sent" in evidence
+    assert "text/DOM" in evidence
+    assert user.find(marker="recipe-editor").elements.pop().value == \
+        result["new_text"]
+
+
+async def test_ask_ai_vision_without_screenshot_data_stays_text_only(
+        user, testdb, tmp_path, monkeypatch):
+    service = "svc-ai-vision-no-shot"
+    seed = _seed_repair_run(tmp_path, monkeypatch, testdb, service, live=True)
+    context = json.loads(testdb.get_run(seed["run"])["pause_context"])
+    context["screenshot"] = {"path": context["screenshot"]["path"]}
+    testdb.update_run(seed["run"], pause_context=json.dumps(context))
+    result = _ai_result(service)
+    propose = _configure_ai(monkeypatch, testdb, result)
+    testdb.set_setting("llm_vision_enabled", "true")
+    validate = mock.Mock(return_value=None)
+    monkeypatch.setattr(ui_recipes.doctor, "validate_vision_endpoint", validate)
+    client = _stub_repair_control(monkeypatch, result={
+        "matches": 1, "visible": True,
+    })
+    await _open_repair(user, testdb, service, seed["run"])
+    user.find(marker="recipe-ask-ai").click()
+    await _wait(lambda: len(_ai_probe_calls(client)) == 1,
+                "no-screenshot AI probe did not run", timeout=5)
+
+    assert propose.call_args.kwargs["image_url"] is None
+    validate.assert_not_called()
+    assert "pause has no screenshot data" in user.find(
+        marker="recipe-ai-evidence").elements.pop().text
+
+
+async def test_ask_ai_requires_configuration_and_eligible_pause(
+        user, testdb, tmp_path, monkeypatch):
+    service = "svc-ai-unconfigured"
+    seed = _seed_repair_run(tmp_path, monkeypatch, testdb, service, live=True)
+    await _open_repair(user, testdb, service, seed["run"])
+    ask = user.find(marker="recipe-ask-ai").elements.pop()
+    assert not ask.enabled
+    assert user.find(marker="recipe-ai-evidence").elements.pop().visible
+
+    other = "svc-ai-wait-user"
+    seed = _seed_repair_run(tmp_path, monkeypatch, testdb, other,
+                            kind="wait_user", live=True)
+    await _open_repair(user, testdb, other, seed["run"])
+    await user.should_not_see(marker="recipe-ask-ai")
+
+
+def _seed_login_adaptation(tmp_path, monkeypatch, testdb, service, document=None):
+    seed = _seed_recipe(tmp_path, monkeypatch, testdb, service)
+    legacy = _login_text(document or _login_document(service))
+    seed["path"].write_text(legacy, encoding="utf-8")
+    seed["legacy"] = legacy
+    seed["save_path"] = config.recipe_save_path_for(service)
+    monkeypatch.setattr(config, "RUN_DIR", tmp_path / "runs")
+    return seed
+
+
+def _configure_login_ai(monkeypatch, testdb, seed, service):
+    testdb.set_setting("llm_url", "http://llm.local:11434/v1")
+    testdb.set_setting("llm_model", "test-model")
+    testdb.set_setting("llm_timeout_seconds", "5")
+    analysis = login_adapt.analyze_legacy_login(seed["legacy"], service)
+    proposal = _login_fix(analysis) if analysis["eligible"] else None
+    result = {
+        "ok": True,
+        "status": "proposal" if analysis["eligible"] else "manual",
+        "analysis": analysis,
+        "proposal": proposal,
+        "error": None,
+        "error_kind": None,
+        "raw_reply": None,
+    }
+    propose = mock.Mock(return_value=result)
+    monkeypatch.setattr(
+        login_adaptation_ui.login_adapt, "propose_login_adaptation", propose)
+    monkeypatch.setattr(login_adaptation_ui.doctor, "resolve_llm_api_key",
+                        lambda _db, _source: None)
+    return propose
+
+
+def _write_login_artifact(seed, service, evidence=None):
+    analysis = login_adapt.analyze_legacy_login(seed["legacy"], service)
+    proposal = _login_fix(analysis)
+    assembled = login_proposal.assemble_login_proposal(
+        seed["legacy"], service, analysis, proposal,
+        marker="role:heading:Account", evidence=evidence or {})
+    assert assembled["ok"] is True, assembled["error"]
+    login_proposal.write_login_proposal(
+        seed["save_path"], assembled, evidence=evidence or {},
+        marker_input="role:heading:Account", legacy_text=seed["legacy"])
+    return assembled
+
+
+async def test_login_adaptation_create_review_and_activate(
+        user, testdb, tmp_path, monkeypatch):
+    service = "svc-adapt-ok"
+    seed = _seed_login_adaptation(tmp_path, monkeypatch, testdb, service)
+    propose = _configure_login_ai(monkeypatch, testdb, seed, service)
+    nav_targets = []
+    monkeypatch.setattr(login_adaptation_ui.ui.navigate, "to",
+                        lambda target, **_kw: nav_targets.append(target))
+    await _login(user, testdb)
+    await user.open(f"/login-adapt/{service}")
+    user.find(marker="login-adapt-marker").elements.pop().value = \
+        "role:heading:Account"
+    user.find(marker="login-adapt-create").click()
+    await _wait(lambda: "method: login" in user.find(
+        marker="login-adapt-editor").elements.pop().value,
+        "login proposal was not created", timeout=5)
+
+    assert seed["path"].read_text(encoding="utf-8") == seed["legacy"]
+    paths = login_proposal.proposal_paths(seed["save_path"])
+    assert paths[0].is_file()
+    assert paths[1].is_file()
+    save = user.find(marker="login-adapt-save").elements.pop()
+    assert not save.enabled
+    for marker in ("login-adapt-logged-out", "login-adapt-logged-in",
+                   "login-adapt-semantic"):
+        user.find(marker=marker).elements.pop().value = True
+    await _wait(lambda: save.enabled,
+                "evidence did not activate Save", timeout=5)
+    user.find(marker="login-adapt-save").click()
+    await _wait(lambda: nav_targets == [f"/recipes/{service}"],
+                "activation did not navigate", timeout=5)
+    assert "method: login" in seed["path"].read_text(encoding="utf-8")
+    assert not paths[0].exists()
+    assert not paths[1].exists()
+    assert propose.call_args.kwargs["timeout"] == 5
+
+
+async def test_login_adaptation_requires_fresh_semantic_confirmation(
+        user, testdb, tmp_path, monkeypatch):
+    service = "svc-adapt-fresh"
+    seed = _seed_login_adaptation(tmp_path, monkeypatch, testdb, service)
+    _write_login_artifact(seed, service, evidence={
+        "logged_out_absent": True,
+        "logged_in_unique_visible": True,
+        "semantic_confirmed": True,
+    })
+    await _login(user, testdb)
+    await user.open(f"/login-adapt/{service}")
+    await user.should_see(marker="login-adapt-banner", retries=10)
+    assert user.find(marker="login-adapt-logged-out").elements.pop().value is True
+    assert user.find(marker="login-adapt-logged-in").elements.pop().value is True
+    semantic = user.find(marker="login-adapt-semantic").elements.pop()
+    assert semantic.value is False
+    save = user.find(marker="login-adapt-save").elements.pop()
+    assert not save.enabled
+    semantic.value = True
+    await _wait(lambda: save.enabled,
+                "fresh semantic confirmation did not activate Save", timeout=5)
+
+
+async def test_login_adaptation_editor_and_marker_changes_invalidate(
+        user, testdb, tmp_path, monkeypatch):
+    service = "svc-adapt-invalidate"
+    seed = _seed_login_adaptation(tmp_path, monkeypatch, testdb, service)
+    _configure_login_ai(monkeypatch, testdb, seed, service)
+    await _login(user, testdb)
+    await user.open(f"/login-adapt/{service}")
+    user.find(marker="login-adapt-marker").elements.pop().value = \
+        "role:heading:Account"
+    user.find(marker="login-adapt-create").click()
+    await _wait(lambda: "method: login" in user.find(
+        marker="login-adapt-editor").elements.pop().value,
+        "login proposal was not created", timeout=5)
+
+    editor = user.find(marker="login-adapt-editor").elements.pop()
+    editor.value = editor.value.replace("Account", "Other")
+    await _wait(lambda: "Editor changed" in user.find(
+        marker="login-adapt-banner").elements.pop().text,
+        "editor change did not invalidate proposal", timeout=5)
+    assert not user.find(marker="login-adapt-save").elements.pop().enabled
+    for marker in ("login-adapt-logged-out", "login-adapt-logged-in",
+                   "login-adapt-semantic"):
+        assert user.find(marker=marker).elements.pop().value is False
+    assert seed["path"].read_text(encoding="utf-8") == seed["legacy"]
+
+    user.find(marker="login-adapt-marker").elements.pop().value = \
+        "role:heading:Other"
+    await _wait(lambda: "Marker changed" in user.find(
+        marker="login-adapt-banner").elements.pop().text,
+        "marker change did not invalidate proposal", timeout=5)
+    assert not user.find(marker="login-adapt-save").elements.pop().enabled
+
+
+async def test_login_adaptation_stale_artifact_shows_current_recipe(
+        user, testdb, tmp_path, monkeypatch):
+    service = "svc-adapt-stale"
+    seed = _seed_login_adaptation(tmp_path, monkeypatch, testdb, service)
+    _write_login_artifact(seed, service)
+    changed = seed["legacy"] + "\n# changed\n"
+    seed["path"].write_text(changed, encoding="utf-8")
+    await _login(user, testdb)
+    await user.open(f"/login-adapt/{service}")
+    await _wait(lambda: "stale" in user.find(
+        marker="login-adapt-result").elements.pop().text,
+        "stale artifact was not reported", timeout=5)
+    assert user.find(marker="login-adapt-editor").elements.pop().value == changed
+    assert not user.find(marker="login-adapt-save").elements.pop().enabled
+
+
+async def test_login_adaptation_manual_fallback_does_not_call_llm(
+        user, testdb, tmp_path, monkeypatch):
+    service = "svc-adapt-literal"
+    document = _login_document(service)
+    document["services"][0]["steps"][2]["methods"][-1]["arguments"][0]["value"] = \
+        "literal-secret"
+    seed = _seed_login_adaptation(tmp_path, monkeypatch, testdb, service, document)
+    propose = _configure_login_ai(monkeypatch, testdb, seed, service)
+    await _login(user, testdb)
+    await user.open(f"/login-adapt/{service}")
+    user.find(marker="login-adapt-create").click()
+    await _wait(lambda: "literal credential" in user.find(
+        marker="login-adapt-result").elements.pop().text,
+        "manual fallback was not rendered", timeout=5)
+    propose.assert_not_called()
+    assert seed["path"].read_text(encoding="utf-8") == seed["legacy"]
+    paths = login_proposal.proposal_paths(seed["save_path"])
+    assert not paths[0].exists()
+    assert not paths[1].exists()
+
+
+async def test_login_adaptation_resets_evidence_on_retry(
+        user, testdb, tmp_path, monkeypatch):
+    service = "svc-adapt-retry"
+    seed = _seed_login_adaptation(tmp_path, monkeypatch, testdb, service)
+    propose = _configure_login_ai(monkeypatch, testdb, seed, service)
+    await _login(user, testdb)
+    await user.open(f"/login-adapt/{service}")
+    user.find(marker="login-adapt-marker").elements.pop().value = \
+        "role:heading:Account"
+    user.find(marker="login-adapt-create").click()
+    await _wait(lambda: "method: login" in user.find(
+        marker="login-adapt-editor").elements.pop().value,
+        "initial proposal was not created", timeout=5)
+    for marker in ("login-adapt-logged-out", "login-adapt-logged-in",
+                   "login-adapt-semantic"):
+        user.find(marker=marker).elements.pop().value = True
+    await _wait(lambda: user.find(marker="login-adapt-save").elements.pop().enabled,
+                "initial evidence did not activate Save", timeout=5)
+
+    user.find(marker="login-adapt-create").click()
+    await _wait(lambda: propose.call_count == 2,
+                "retry did not call the model", timeout=5)
+    await _wait(lambda: "Proposal saved outside" in user.find(
+        marker="login-adapt-banner").elements.pop().text,
+        "retry proposal was not created", timeout=5)
+    for marker in ("login-adapt-logged-out", "login-adapt-logged-in",
+                   "login-adapt-semantic"):
+        assert user.find(marker=marker).elements.pop().value is False
+    assert not user.find(marker="login-adapt-save").elements.pop().enabled
+
+
+async def test_login_adaptation_save_detects_external_active_edit(
+        user, testdb, tmp_path, monkeypatch):
+    service = "svc-adapt-external"
+    seed = _seed_login_adaptation(tmp_path, monkeypatch, testdb, service)
+    _configure_login_ai(monkeypatch, testdb, seed, service)
+    nav_targets = []
+    monkeypatch.setattr(login_adaptation_ui.ui.navigate, "to",
+                        lambda target, **_kw: nav_targets.append(target))
+    await _login(user, testdb)
+    await user.open(f"/login-adapt/{service}")
+    user.find(marker="login-adapt-marker").elements.pop().value = \
+        "role:heading:Account"
+    user.find(marker="login-adapt-create").click()
+    await _wait(lambda: "method: login" in user.find(
+        marker="login-adapt-editor").elements.pop().value,
+        "proposal was not created", timeout=5)
+    for marker in ("login-adapt-logged-out", "login-adapt-logged-in",
+                   "login-adapt-semantic"):
+        user.find(marker=marker).elements.pop().value = True
+    await _wait(lambda: user.find(marker="login-adapt-save").elements.pop().enabled,
+                "evidence did not activate Save", timeout=5)
+
+    external = seed["legacy"] + "\n# external edit\n"
+    seed["path"].write_text(external, encoding="utf-8")
+    user.find(marker="login-adapt-save").click()
+    await _wait(lambda: "Active recipe changed" in user.find(
+        marker="login-adapt-result").elements.pop().text,
+        "external edit was not detected", timeout=5)
+    assert seed["path"].read_text(encoding="utf-8") == external
+    assert nav_targets == []
+    paths = login_proposal.proposal_paths(seed["save_path"])
+    assert paths[0].is_file()
+    assert paths[1].is_file()
+
+
+async def test_standard_editor_adapt_login_link(
+        user, testdb, tmp_path, monkeypatch):
+    service = "svc-adapt-link"
+    _seed_login_adaptation(tmp_path, monkeypatch, testdb, service)
+    nav_targets = []
+    monkeypatch.setattr(ui_recipes.ui.navigate, "to",
+                        lambda target, **_kw: nav_targets.append(target))
+    await _login(user, testdb)
+    await user.open(f"/recipes/{service}")
+    link = user.find(marker="recipe-adapt-login").elements.pop()
+    assert link.visible
+    user.find(marker="recipe-adapt-login").click()
+    await _wait(lambda: nav_targets == [f"/login-adapt/{service}"],
+                "Adapt login did not navigate", timeout=5)
+
+
+async def test_retry_login_dialog_confirm_sends_retry_once(
+        user, testdb, tmp_path, monkeypatch):
+    service = "svc-retry-ok"
+    seed = _seed_repair_run(tmp_path, monkeypatch, testdb, service,
+                            kind="login_failed", live=True)
+    testdb.update_task(seed["task"], login_failures=1)
+    client = _stub_repair_control(monkeypatch, result={
+        "verified": True,
+        "submitted": True,
+        "retry_used": True,
+        "recipe_sha256": "abc",
+        "mode": "retry",
+    })
+    nav_targets = []
+    monkeypatch.setattr(ui_recipes.ui.navigate, "to",
+                        lambda target, **_kw: nav_targets.append(target))
+    await _open_repair(user, testdb, service, seed["run"])
+    retry = user.find(marker="recipe-retry-login").elements.pop()
+    assert retry.visible
+    assert retry.enabled
+    user.find(marker="recipe-retry-login").click()
+    await user.should_see(marker="recipe-retry-warning", retries=10)
+    assert "1 / 2" in user.find(marker="recipe-retry-warning").elements.pop().text
+    assert "idempotency" in user.find(marker="recipe-retry-warning").elements.pop().text
+    assert user.find(marker="recipe-retry-diff").elements.pop().visible
+    user.find(marker="recipe-retry-login-confirm").click()
+    await _wait(lambda: nav_targets == [f"/runs/{seed['run']}"],
+                "retry did not navigate", timeout=5)
+    calls = [args for action, args in client.calls if action == "resume_login"]
+    assert len(calls) == 1
+    assert calls[0]["mode"] == "retry"
+    assert calls[0]["expected_recipe_sha256"] == hashlib.sha256(
+        seed["path"].read_bytes()).hexdigest()
+    assert not any(action == "resume" for action, _args in client.calls)
+
+
+async def test_retry_login_existing_session_message(
+        user, testdb, tmp_path, monkeypatch):
+    service = "svc-retry-existing"
+    seed = _seed_repair_run(tmp_path, monkeypatch, testdb, service,
+                            kind="login_failed", live=True)
+    _stub_repair_control(monkeypatch, result={
+        "verified": True,
+        "submitted": False,
+        "retry_used": False,
+        "mode": "retry",
+    })
+    nav_targets = []
+    monkeypatch.setattr(ui_recipes.ui.navigate, "to",
+                        lambda target, **_kw: nav_targets.append(target))
+    await _open_repair(user, testdb, service, seed["run"])
+    user.find(marker="recipe-retry-login").click()
+    await user.should_see(marker="recipe-retry-login-confirm", retries=10)
+    user.find(marker="recipe-retry-login-confirm").click()
+    await _wait(lambda: nav_targets == [f"/runs/{seed['run']}"],
+                "existing-session retry did not navigate", timeout=5)
+    assert user.notify.contains("no retry submit needed")
+
+
+async def test_retry_login_cancel_makes_no_request(
+        user, testdb, tmp_path, monkeypatch):
+    service = "svc-retry-cancel"
+    seed = _seed_repair_run(tmp_path, monkeypatch, testdb, service,
+                            kind="login_failed", live=True)
+    client = _stub_repair_control(monkeypatch, result={})
+    await _open_repair(user, testdb, service, seed["run"])
+    user.find(marker="recipe-retry-login").click()
+    await user.should_see(marker="recipe-retry-cancel", retries=10)
+    user.find(marker="recipe-retry-cancel").click()
+    await _wait(lambda: not user.find(marker="recipe-retry-dialog").elements.pop().value,
+                "dialog did not close", timeout=5)
+    assert not any(action == "resume_login" for action, _args in client.calls)
+
+
+async def test_retry_login_failure_disables_further_retry(
+        user, testdb, tmp_path, monkeypatch):
+    service = "svc-retry-fail"
+    seed = _seed_repair_run(tmp_path, monkeypatch, testdb, service,
+                            kind="login_failed", live=True)
+    client = _stub_repair_control(monkeypatch, result={
+        "verified": False,
+        "retry_used": True,
+        "pause": "login_failed",
+        "error": "not proven",
+        "mode": "retry",
+    })
+    nav_targets = []
+    monkeypatch.setattr(ui_recipes.ui.navigate, "to",
+                        lambda target, **_kw: nav_targets.append(target))
+    await _open_repair(user, testdb, service, seed["run"])
+    user.find(marker="recipe-retry-login").click()
+    await user.should_see(marker="recipe-retry-login-confirm", retries=10)
+    user.find(marker="recipe-retry-login-confirm").click()
+    await _wait(lambda: "not proven" in user.find(
+        marker="recipe-result").elements.pop().text,
+        "retry failure was not rendered", timeout=5)
+    assert not user.find(marker="recipe-retry-login").elements.pop().enabled
+    assert nav_targets == []
+    user.find(marker="recipe-retry-login").click()
+    assert len([action for action, _args in client.calls
+                if action == "resume_login"]) == 1
+
+
+async def test_retry_login_budget_blocked_navigates_to_run(
+        user, testdb, tmp_path, monkeypatch):
+    service = "svc-retry-blocked"
+    seed = _seed_repair_run(tmp_path, monkeypatch, testdb, service,
+                            kind="login_failed", live=True)
+    _stub_repair_control(monkeypatch, result={
+        "matches": 1, "visible": True,
+    })
+    original_send = ui_recipes.send_action
+
+    def blocked(sock_path, action, **args):
+        if action == "resume_login":
+            error = ControlError("Login attempt limit reached; task blocked")
+            error.response = {
+                "outcome": "login_blocked",
+                "retry_used": True,
+                "error": "Login attempt limit reached; task blocked",
+            }
+            raise error
+        return original_send(sock_path, action, **args)
+
+    monkeypatch.setattr(ui_recipes, "send_action", blocked)
+    nav_targets = []
+    monkeypatch.setattr(ui_recipes.ui.navigate, "to",
+                        lambda target, **_kw: nav_targets.append(target))
+    await _open_repair(user, testdb, service, seed["run"])
+    user.find(marker="recipe-retry-login").click()
+    await user.should_see(marker="recipe-retry-login-confirm", retries=10)
+    user.find(marker="recipe-retry-login-confirm").click()
+    await _wait(lambda: nav_targets == [f"/runs/{seed['run']}"],
+                "blocked retry did not navigate", timeout=5)
+
+
+async def test_retry_login_editor_change_requires_new_dialog(
+        user, testdb, tmp_path, monkeypatch):
+    service = "svc-retry-editor"
+    seed = _seed_repair_run(tmp_path, monkeypatch, testdb, service,
+                            kind="login_failed", live=True)
+    original = seed["path"].read_text(encoding="utf-8")
+    client = _stub_repair_control(monkeypatch, result={})
+    await _open_repair(user, testdb, service, seed["run"])
+    user.find(marker="recipe-retry-login").click()
+    await user.should_see(marker="recipe-retry-login-confirm", retries=10)
+    user.find(marker="recipe-editor").elements.pop().value = original + "\n# edit\n"
+    user.find(marker="recipe-retry-login-confirm").click()
+    await _wait(lambda: "Editor changed" in user.find(
+        marker="recipe-result").elements.pop().text,
+        "editor freshness was not enforced", timeout=5)
+    assert not any(action == "resume_login" for action, _args in client.calls)
+    assert seed["path"].read_text(encoding="utf-8") == original
 
 
 if __name__ == "__main__":

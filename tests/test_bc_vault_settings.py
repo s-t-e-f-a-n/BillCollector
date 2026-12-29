@@ -23,6 +23,10 @@ from billcollector import config, runner  # noqa: E402
 from billcollector.db import Database  # noqa: E402
 
 ENV_VARS = ("BW_API_URL", "BW_API_HOST")
+LLM_ENV_VARS = (
+    "BC_LLM_URL", "BC_LLM_MODEL", "BC_LLM_TIMEOUT_SECONDS",
+    "BC_LLM_KEY_SOURCE", "BC_LLM_VISION_ENABLED", "BC_LLM_API_KEY",
+)
 
 
 class VaultSettingsResolutionTests(unittest.TestCase):
@@ -69,6 +73,97 @@ class VaultSettingsResolutionTests(unittest.TestCase):
     def test_both_unset_is_empty(self):
         self.db.set_setting("vault_api_url", "")
         self.assertEqual(config.vault_settings(self.db), ("", ""))
+
+
+class LLMSettingsTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.db = Database(Path(self._tmp.name) / "bc.db")
+        self._saved = {name: os.environ.pop(name, None)
+                       for name in LLM_ENV_VARS}
+
+    def tearDown(self):
+        for name, value in self._saved.items():
+            if value is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = value
+        self.db.close()
+        self._tmp.cleanup()
+
+    def test_defaults_are_off_environment_and_text_only(self):
+        self.assertEqual(config.llm_settings(self.db), {
+            "url": "",
+            "model": "",
+            "timeout": 120,
+            "key_source": "environment",
+            "vision": False,
+        })
+
+    def test_settings_win_and_blank_settings_fall_back_to_env(self):
+        os.environ["BC_LLM_URL"] = "http://env-llm:11434/v1"
+        os.environ["BC_LLM_MODEL"] = "env-model"
+        os.environ["BC_LLM_TIMEOUT_SECONDS"] = "30"
+        os.environ["BC_LLM_KEY_SOURCE"] = "vault"
+        os.environ["BC_LLM_VISION_ENABLED"] = "true"
+        self.db.set_setting("llm_url", "http://set-llm:11434/v1")
+        self.db.set_setting("llm_model", "set-model")
+        self.db.set_setting("llm_timeout_seconds", "45")
+        self.db.set_setting("llm_key_source", "environment")
+        self.db.set_setting("llm_vision_enabled", "false")
+        self.assertEqual(config.llm_settings(self.db), {
+            "url": "http://set-llm:11434/v1",
+            "model": "set-model",
+            "timeout": 45,
+            "key_source": "environment",
+            "vision": False,
+        })
+        self.db.set_setting("llm_url", "  ")
+        self.db.set_setting("llm_model", "")
+        self.db.set_setting("llm_timeout_seconds", "")
+        self.db.set_setting("llm_key_source", "")
+        self.db.set_setting("llm_vision_enabled", "")
+        self.assertEqual(config.llm_settings(self.db)["url"],
+                         "http://env-llm:11434/v1")
+        self.assertEqual(config.llm_settings(self.db)["model"], "env-model")
+        self.assertEqual(config.llm_settings(self.db)["timeout"], 30)
+        self.assertEqual(config.llm_settings(self.db)["key_source"], "vault")
+        self.assertTrue(config.llm_settings(self.db)["vision"])
+
+    def test_url_and_model_must_be_set_together(self):
+        self.db.set_setting("llm_url", "http://127.0.0.1:11434/v1")
+        with self.assertRaisesRegex(ValueError, "set together"):
+            config.llm_settings(self.db)
+        self.db.set_setting("llm_model", "local-model")
+        self.assertEqual(config.llm_settings(self.db)["model"], "local-model")
+
+    def test_url_model_overrides_apply_before_pair_validation(self):
+        self.db.set_setting("llm_url", "http://settings-llm:11434/v1")
+        settings = config.llm_settings(
+            self.db, url="http://flag-llm:11434/v1", model="flag-model")
+        self.assertEqual(settings["url"], "http://flag-llm:11434/v1")
+        self.assertEqual(settings["model"], "flag-model")
+        with self.assertRaisesRegex(ValueError, "set together"):
+            config.llm_settings(self.db)
+
+    def test_invalid_timeout_and_key_source_are_rejected(self):
+        self.db.set_setting("llm_url", "http://127.0.0.1:11434/v1")
+        self.db.set_setting("llm_model", "local-model")
+        for value in ("0", "-1", "abc"):
+            with self.subTest(timeout=value):
+                self.db.set_setting("llm_timeout_seconds", value)
+                with self.assertRaisesRegex(ValueError, "positive integer"):
+                    config.llm_settings(self.db)
+        self.db.set_setting("llm_timeout_seconds", "120")
+        self.db.set_setting("llm_key_source", "other")
+        with self.assertRaisesRegex(ValueError, "environment or vault"):
+            config.llm_settings(self.db)
+
+    def test_setting_bool_normalizes_common_values(self):
+        for value in (True, "1", "true", "YES", "on"):
+            self.assertTrue(config.setting_bool(value))
+        for value in (False, "0", "false", "NO", "off", "", None):
+            self.assertFalse(config.setting_bool(value))
 
 
 class VaultPreflightTests(unittest.TestCase):

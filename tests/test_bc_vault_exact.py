@@ -231,3 +231,89 @@ def test_item_check_never_returns_credential_values():
     assert result == {"state": "ok", "match_count": 1}
     assert "synthetic" not in str(result)
     assert "portal.invalid" not in str(result)
+
+
+def _llm_item(fields=None):
+    return {
+        "id": "llm-id",
+        "name": "BillCollector LLM",
+        "fields": [{"name": "api_key", "value": "synthetic-key"}]
+        if fields is None else fields,
+    }
+
+
+def test_llm_key_resolves_one_exact_item_and_custom_field():
+    item = _llm_item()
+    with mock.patch.object(vault, "bitwarden_api_check_status",
+                           return_value=(True, "unlocked")) as status, \
+            mock.patch.object(vault, "get_json", side_effect=[
+                response({"data": [item]}), response(item),
+            ]) as get:
+        result = vault.fetch_llm_api_key("http://127.0.0.1:8087")
+    assert result == "synthetic-key"
+    status.assert_called_once_with("http://127.0.0.1:8087")
+    assert get.call_args_list == [
+        mock.call("http://127.0.0.1:8087/list/object/items?search=BillCollector%20LLM"),
+        mock.call("http://127.0.0.1:8087/object/item/llm-id"),
+    ]
+
+
+@pytest.mark.parametrize("items", [
+    [],
+    [{"id": "other", "name": "billcollector llm"}],
+    [_llm_item(), _llm_item()],
+])
+def test_llm_key_rejects_missing_case_variant_and_duplicate_items(items):
+    with mock.patch.object(vault, "bitwarden_api_check_status",
+                           return_value=(True, "unlocked")), \
+            mock.patch.object(vault, "get_json",
+                              return_value=response({"data": items})) as get:
+        with pytest.raises(vault.VaultAPIError) as error:
+            vault.fetch_llm_api_key("http://127.0.0.1:8087")
+    assert "Expected one exact vault item match" in str(error.value)
+    assert "synthetic-key" not in str(error.value)
+    assert get.call_count == 1
+
+
+@pytest.mark.parametrize("fields", [
+    [],
+    [{"name": "other", "value": "synthetic-key"}],
+    [{"name": "api_key", "value": ""},
+     {"name": "api_key", "value": "synthetic-key"}],
+    [{"name": "api_key", "value": "  "}],
+])
+def test_llm_key_rejects_missing_duplicate_and_empty_custom_fields(fields):
+    item = _llm_item(fields)
+    with mock.patch.object(vault, "bitwarden_api_check_status",
+                           return_value=(True, "unlocked")), \
+            mock.patch.object(vault, "get_json", side_effect=[
+                response({"data": [item]}), response(item),
+            ]):
+        with pytest.raises(vault.VaultAPIError) as error:
+            vault.fetch_llm_api_key("http://127.0.0.1:8087")
+    assert "Expected one non-empty api_key field" in str(error.value)
+    assert "synthetic-key" not in str(error.value)
+
+
+def test_llm_key_rejects_locked_unreachable_and_changed_identity():
+    with mock.patch.object(vault, "bitwarden_api_check_status",
+                           return_value=(True, "locked")), \
+            mock.patch.object(vault, "get_json") as get:
+        with pytest.raises(vault.VaultAPIError, match="locked"):
+            vault.fetch_llm_api_key("http://127.0.0.1:8087")
+        get.assert_not_called()
+    with mock.patch.object(vault, "bitwarden_api_check_status",
+                           side_effect=vault.VaultAPIError("no route")), \
+            mock.patch.object(vault, "get_json") as get:
+        with pytest.raises(vault.VaultAPIError, match="no route"):
+            vault.fetch_llm_api_key("http://127.0.0.1:8087")
+        get.assert_not_called()
+    item = _llm_item()
+    changed = {**item, "name": "Other item"}
+    with mock.patch.object(vault, "bitwarden_api_check_status",
+                           return_value=(True, "unlocked")), \
+            mock.patch.object(vault, "get_json", side_effect=[
+                response({"data": [item]}), response(changed),
+            ]):
+        with pytest.raises(vault.VaultAPIError, match="Invalid vault item response"):
+            vault.fetch_llm_api_key("http://127.0.0.1:8087")

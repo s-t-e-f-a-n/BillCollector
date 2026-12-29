@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Unit tests for the versioned control-socket protocol (v3).
+"""Unit tests for the versioned control-socket protocol (v5).
 
 Covers the wire contract directly (real ControlServer + ControlClient pair,
 no runner, no browser): the version handshake, reserved-action guard,
@@ -100,11 +100,11 @@ class ProtocolVersionTests(unittest.TestCase):
         self.server.close()
         self.tmp.cleanup()
 
-    def test_protocol_version_is_v4(self):
-        self.assertEqual(PROTOCOL_VERSION, 4)
+    def test_protocol_version_is_v5(self):
+        self.assertEqual(PROTOCOL_VERSION, 5)
 
     def test_old_version_request_is_rejected(self):
-        for old_v in (2, 3):
+        for old_v in (2, 3, 4):
             holder = {}
 
             def send(v=old_v, out=holder):
@@ -272,6 +272,177 @@ class ManualSessionActionTests(ProtocolBase):
         self.assertTrue(resp["resp"]["ok"])
         self.assertEqual(resp["resp"]["v"], PROTOCOL_VERSION)
         self.assertTrue(self.server.review_requested)
+
+    def test_resume_verified_flags_after_handler_success(self):
+        def verified(**args):
+            self.calls.append(("resume_verified", args))
+            return {"verified": True, "recipe_sha256": "abc123"}
+
+        self.server.handlers["resume_verified"] = verified
+        resp = {}
+
+        def client():
+            resp["resp"] = ControlClient(self.sock_path).request(
+                "resume_verified",
+                expected_recipe_sha256="abc123",
+                locators=[{"locatorType": "get_by_role",
+                           "arguments": {"role": "button"}}],
+            )
+
+        t = threading.Thread(target=client)
+        t.start()
+        self._serve(until=lambda: self.server.resume_requested)
+        t.join(timeout=10)
+        self.assertFalse(t.is_alive())
+        self.assertTrue(self.server.resume_requested)
+        self.assertTrue(resp["resp"]["verified"])
+        self.assertEqual(resp["resp"]["recipe_sha256"], "abc123")
+        self.assertEqual(resp["resp"]["v"], 5)
+        self.assertEqual(self.calls[0][0], "resume_verified")
+        self.assertEqual(self.calls[0][1]["expected_recipe_sha256"], "abc123")
+
+    def test_resume_verified_failure_leaves_pause_active(self):
+        def rejected(**_args):
+            raise ValueError("hash mismatch")
+
+        self.server.handlers["resume_verified"] = rejected
+        result = {}
+
+        def client():
+            try:
+                ControlClient(self.sock_path).request(
+                    "resume_verified",
+                    expected_recipe_sha256="abc123",
+                    locators=[{"locatorType": "get_by_role"}],
+                )
+                result["ok"] = True
+            except ControlError as e:
+                result["error"] = str(e)
+
+        t = threading.Thread(target=client)
+        t.start()
+        deadline = time.time() + 10
+        while "error" not in result and time.time() < deadline:
+            self.server.poll(0.05)
+        t.join(timeout=10)
+        self.assertFalse(t.is_alive())
+        self.assertIn("hash mismatch", result["error"])
+        self.assertFalse(self.server.resume_requested)
+
+    def test_resume_login_flags_after_handler_success(self):
+        def verified(**args):
+            self.calls.append(("resume_login", args))
+            return {"verified": True, "recipe_sha256": "abc123", "mode": "verify"}
+
+        self.server.handlers["resume_login"] = verified
+        resp = {}
+
+        def client():
+            resp["resp"] = ControlClient(self.sock_path).request(
+                "resume_login",
+                expected_recipe_sha256="abc123",
+                mode="verify",
+            )
+
+        t = threading.Thread(target=client)
+        t.start()
+        self._serve(until=lambda: self.server.resume_requested)
+        t.join(timeout=10)
+        self.assertFalse(t.is_alive())
+        self.assertTrue(self.server.resume_requested)
+        self.assertTrue(resp["resp"]["verified"])
+        self.assertEqual(resp["resp"]["mode"], "verify")
+        self.assertEqual(resp["resp"]["v"], 5)
+        self.assertEqual(self.calls[0][0], "resume_login")
+        self.assertEqual(self.calls[0][1]["mode"], "verify")
+
+    def test_resume_login_failure_leaves_pause_active(self):
+        def rejected(**_args):
+            raise ValueError("login success is not proven")
+
+        self.server.handlers["resume_login"] = rejected
+        result = {}
+
+        def client():
+            try:
+                ControlClient(self.sock_path).request(
+                    "resume_login",
+                    expected_recipe_sha256="abc123",
+                    mode="verify",
+                )
+                result["ok"] = True
+            except ControlError as e:
+                result["error"] = str(e)
+
+        t = threading.Thread(target=client)
+        t.start()
+        deadline = time.time() + 10
+        while "error" not in result and time.time() < deadline:
+            self.server.poll(0.05)
+        t.join(timeout=10)
+        self.assertFalse(t.is_alive())
+        self.assertIn("not proven", result["error"])
+        self.assertFalse(self.server.resume_requested)
+
+    def test_login_blocked_exception_sets_abort_outcome(self):
+        class Blocked(Exception):
+            outcome = "login_blocked"
+            retry_used = True
+
+        def blocked(**_args):
+            raise Blocked("Login attempt limit reached; task blocked")
+
+        self.server.handlers["resume_login"] = blocked
+        result = {}
+
+        def client():
+            try:
+                ControlClient(self.sock_path).request(
+                    "resume_login",
+                    expected_recipe_sha256="abc123",
+                    mode="retry",
+                )
+                result["ok"] = True
+            except ControlError as e:
+                result["error"] = e
+
+        t = threading.Thread(target=client)
+        t.start()
+        deadline = time.time() + 10
+        while "error" not in result and time.time() < deadline:
+            self.server.poll(0.05)
+        t.join(timeout=10)
+        self.assertFalse(t.is_alive())
+        error = result["error"]
+        self.assertEqual(error.response["outcome"], "login_blocked")
+        self.assertTrue(error.response["retry_used"])
+        self.assertEqual(self.server.abort_outcome, "login_blocked")
+        self.assertFalse(self.server.resume_requested)
+
+    def test_resume_verified_rejects_non_object_handler_payload(self):
+        self.server.handlers["resume_verified"] = lambda **_args: ["not", "a", "dict"]
+        result = {}
+
+        def client():
+            try:
+                ControlClient(self.sock_path).request(
+                    "resume_verified",
+                    expected_recipe_sha256="abc123",
+                    locators=[{"locatorType": "get_by_role"}],
+                )
+                result["ok"] = True
+            except ControlError as e:
+                result["error"] = str(e)
+
+        t = threading.Thread(target=client)
+        t.start()
+        deadline = time.time() + 10
+        while "error" not in result and time.time() < deadline:
+            self.server.poll(0.05)
+        t.join(timeout=10)
+        self.assertFalse(t.is_alive())
+        self.assertIn("non-object payload", result["error"])
+        self.assertFalse(self.server.resume_requested)
 
     def test_handler_exception_is_reported_not_raised(self):
         def boom(**args):

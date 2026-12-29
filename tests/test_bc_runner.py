@@ -4,6 +4,7 @@ pause wiring, the C5.6 terminal results, and the C6.3 per-run display
 lifecycle wiring (no vault, no browser, no network; the display stack is
 stubbed, the allocation/release lockfile registry is real)."""
 
+import copy
 import json
 import os
 import signal
@@ -23,7 +24,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "apps"))
 
 from playwright.sync_api import TimeoutError as PlaywrightTimeoutError  # noqa: E402
 
-from billcollector import config, display, pause, runner  # noqa: E402
+from billcollector import config, display, pause, recipes, runner  # noqa: E402
 from billcollector.control import ControlClient  # noqa: E402
 from billcollector.db import Database  # noqa: E402
 from billcollector.runner import (  # noqa: E402
@@ -1474,6 +1475,138 @@ class TestUserPause(unittest.TestCase):
         self.assertFalse(aborted)
         self.assertIsNone(outcome)
         self.assertEqual(seen_descriptions, ["Old 1", "New 2"])
+
+
+class VerifiedResumeTests(unittest.TestCase):
+    def test_current_step_uses_snapshot_without_disk_reload(self):
+        _ok, _error, document = recipes.validate_recipe(
+            RECIPE_AFTER, check_methods=False)
+        ctx = _FakeCtx()
+        ctx._verified_resume = {
+            "document": document,
+            "recipe_sha256": "snapshot",
+        }
+        calls = []
+
+        def fake_execute(_ctx, step):
+            calls.append(step)
+            if len(calls) == 1:
+                raise StepAbortError("failed", page_state=_FakePageState())
+            return "state"
+
+        with mock.patch.object(runner, "_execute_step", side_effect=fake_execute), \
+                mock.patch.object(runner, "pause_loop", return_value="resume"), \
+                mock.patch.object(runner, "_reload_step",
+                                  side_effect=AssertionError("disk fallback used")):
+            state = _execute_step_with_pause(
+                ctx, StepPauseWiringTests.step, "svc")
+        self.assertEqual(state, "state")
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[1]["methods"][0],
+                         {"method": "locator",
+                          "arguments": [{"selector": "#postfach"}]})
+
+    def test_download_resume_uses_snapshot_without_disk_reload(self):
+        original = {
+            "step": 14,
+            "description": "original",
+            "methods": [{"method": "expect_download"}],
+            "steps": [],
+        }
+        snapshot = copy.deepcopy(original)
+        snapshot["description"] = "snapshot"
+        snapshot["steps"] = [{
+            "step": 15,
+            "methods": [
+                {"method": "locator", "arguments": [{"selector": "#invoice"}]},
+                {"method": "click"},
+            ],
+        }]
+        ctx = _FakeCtx()
+        ctx._verified_resume = {
+            "document": {"services": [{"serviceName": "svc", "steps": [snapshot]}]},
+            "recipe_sha256": "snapshot",
+        }
+        calls = []
+
+        def fake_download(_ctx, step):
+            calls.append(step)
+            if len(calls) == 1:
+                raise StepAbortError("no download")
+
+        with mock.patch.object(runner, "_handle_download", side_effect=fake_download), \
+                mock.patch.object(runner, "pause_loop", return_value="resume"), \
+                mock.patch.object(runner, "_reload_step",
+                                  side_effect=AssertionError("disk fallback used")):
+            _handle_download_with_pause(ctx, original, "svc")
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[1]["description"], "snapshot")
+        self.assertEqual(calls[1]["steps"][0]["methods"][0]["arguments"],
+                         [{"selector": "#invoice"}])
+
+    def test_tail_uses_snapshot_and_clears_it(self):
+        import types
+
+        class _FakePage:
+            def close(self):
+                pass
+
+        class _FakeContext:
+            def close(self):
+                pass
+
+        class _FakePlaywrightCM:
+            def __enter__(self):
+                return object()
+
+            def __exit__(self, *_args):
+                return False
+
+        fresh_steps = [
+            {"step": 1, "description": "New 1", "methods": []},
+            {"step": 2, "description": "New 2", "methods": []},
+        ]
+        ctx = types.SimpleNamespace(
+            bcs=types.SimpleNamespace(usr="alice"),
+            task={"recipe_file": "recipe-pw__svc.yaml", "service": "svc"},
+            page=_FakePage(),
+            context=_FakeContext(),
+            files_downloaded=[],
+            _verified_resume={
+                "document": {"services": [{
+                    "serviceName": "svc",
+                    "steps": fresh_steps,
+                }]},
+                "recipe_sha256": "snapshot",
+            },
+        )
+        recipe = {
+            "services": [{
+                "serviceName": "svc",
+                "steps": [
+                    {"step": 1, "description": "Old 1", "methods": []},
+                    {"step": 2, "description": "Old 2", "methods": []},
+                ],
+            }]
+        }
+        seen = []
+
+        def fake_exec(e_ctx, step, _svc):
+            seen.append(step["description"])
+            if step["step"] == 1:
+                e_ctx._pause_reloaded = True
+            return types.SimpleNamespace(locator_action="{}")
+
+        with mock.patch.object(runner, "sync_playwright", return_value=_FakePlaywrightCM()), \
+                mock.patch.object(runner, "_launch_browser"), \
+                mock.patch.object(runner, "_execute_step_with_pause", side_effect=fake_exec), \
+                mock.patch.object(runner, "_reload_service_steps",
+                                  side_effect=AssertionError("disk fallback used")):
+            _files, aborted, outcome = runner._run_recipe(ctx, recipe)
+        self.assertFalse(aborted)
+        self.assertIsNone(outcome)
+        self.assertEqual(seen, ["Old 1", "New 2"])
+        self.assertIsNone(ctx._verified_resume)
 
 
 if __name__ == "__main__":

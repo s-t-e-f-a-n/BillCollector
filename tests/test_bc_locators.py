@@ -13,8 +13,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "apps"))
 
 from billcollector.interrupt import RunInterrupted  # noqa: E402
 from billcollector.locators import (  # noqa: E402
+    extract_locator_prefix,
     locator_from_candidate,
+    prepare_probe_candidate,
     probe,
+    validate_probe_methods,
 )
 
 
@@ -332,6 +335,154 @@ class ChainCandidateTests(unittest.TestCase):
             {"method": "not_a_method"},
         ]})
         self.assertEqual(result, {"matches": None, "visible": None})
+
+
+class _AllMethods:
+    def __init__(self):
+        self.calls = []
+
+    def __getattr__(self, name):
+        raise AssertionError(f"dynamic attribute dispatch: {name}")
+
+    def _record(self, name, args, kwargs):
+        self.calls.append((name, args, kwargs))
+        return self
+
+    def locator(self, *args, **kwargs):
+        return self._record("locator", args, kwargs)
+
+    def get_by_role(self, *args, **kwargs):
+        return self._record("get_by_role", args, kwargs)
+
+    def get_by_label(self, *args, **kwargs):
+        return self._record("get_by_label", args, kwargs)
+
+    def get_by_text(self, *args, **kwargs):
+        return self._record("get_by_text", args, kwargs)
+
+    def get_by_title(self, *args, **kwargs):
+        return self._record("get_by_title", args, kwargs)
+
+    def get_by_placeholder(self, *args, **kwargs):
+        return self._record("get_by_placeholder", args, kwargs)
+
+    def get_by_test_id(self, *args, **kwargs):
+        return self._record("get_by_test_id", args, kwargs)
+
+    def get_by_id(self, *args, **kwargs):
+        return self._record("get_by_id", args, kwargs)
+
+    @property
+    def first(self):
+        return self._record("first", (), {})
+
+    @property
+    def last(self):
+        return self._record("last", (), {})
+
+    def nth(self, *args, **kwargs):
+        return self._record("nth", args, kwargs)
+
+    def filter(self, *args, **kwargs):
+        return self._record("filter", args, kwargs)
+
+    def get(self, *args, **kwargs):
+        return self._record("get", args, kwargs)
+
+    @property
+    def content_frame(self):
+        return self._record("content_frame", (), {})
+
+    def frame_locator(self, *args, **kwargs):
+        return self._record("frame_locator", args, kwargs)
+
+
+class ProbeContractTests(unittest.TestCase):
+    def test_prefix_stops_before_actions_and_terminal_methods(self):
+        methods = [
+            {"method": "get_by_role", "arguments": [{"role": "link"}]},
+            {"method": "filter", "arguments": [{"has_text": "PDF"}]},
+            {"method": "click"},
+            {"method": "fill", "arguments": [{"value": "secret"}]},
+        ]
+        self.assertEqual(extract_locator_prefix(methods), methods[:2])
+        self.assertEqual(extract_locator_prefix([
+            {"method": "get_by_role"}, {"method": "count"},
+        ]), [{"method": "get_by_role"}])
+        self.assertEqual(extract_locator_prefix([
+            {"method": "get_by_role"}, {"method": "expect_download"},
+        ]), [{"method": "get_by_role"}])
+
+    def test_prefix_rejects_unknown_action_first_and_chain_first(self):
+        for methods in (
+            [{"method": "evaluate"}],
+            [{"method": "click"}],
+            [{"method": "first"}],
+            [{"method": "get_by_role"}, {"method": "evaluate"}],
+            [{"method": "get_by_role"}, {"method": "not_a_method"}],
+            [],
+        ):
+            with self.subTest(methods=methods):
+                with self.assertRaises(ValueError):
+                    extract_locator_prefix(methods)
+
+    def test_prepare_candidate_truncates_methods_and_preserves_legacy(self):
+        methods = [
+            {"method": "get_by_role", "arguments": [{"role": "button"}]},
+            {"method": "first"},
+            {"method": "click"},
+        ]
+        self.assertEqual(prepare_probe_candidate({"methods": methods}),
+                         {"methods": methods[:-1]})
+        legacy = {"locatorType": "get_by_role", "arguments": {"role": "link"}}
+        self.assertEqual(prepare_probe_candidate(legacy), legacy)
+        with self.assertRaises(ValueError):
+            prepare_probe_candidate({"locatorType": "get_by_role", "methods": methods})
+
+    def test_all_allowlisted_methods_resolve_without_dynamic_dispatch(self):
+        methods = [
+            {"method": "locator", "arguments": ["a"]},
+            {"method": "get_by_role", "arguments": [{"role": "link"}]},
+            {"method": "get_by_label", "arguments": [{"text": "Label"}]},
+            {"method": "get_by_text", "arguments": [{"text": "Text"}]},
+            {"method": "get_by_title", "arguments": [{"text": "Title"}]},
+            {"method": "get_by_placeholder", "arguments": [{"text": "Placeholder"}]},
+            {"method": "get_by_test_id", "arguments": [{"test_id": "id"}]},
+            {"method": "get_by_id", "arguments": [{"id": "id"}]},
+            {"method": "first"},
+            {"method": "last"},
+            {"method": "nth", "arguments": [0]},
+            {"method": "filter", "arguments": [{"has_text": "PDF"}]},
+            {"method": "get"},
+            {"method": "content_frame"},
+            {"method": "frame_locator", "arguments": ["iframe"]},
+        ]
+        page = _AllMethods()
+        locator_from_candidate(page, {"methods": methods})
+        self.assertEqual([call[0] for call in page.calls],
+                         [entry["method"] for entry in methods])
+
+    def test_runner_rejects_unsafe_chains_before_any_resolution(self):
+        for name in (
+            "click", "fill", "press", "goto", "close", "count",
+            "is_visible", "inner_text", "login", "expect_download",
+            "download_all", "evaluate", "not_a_method", "_private",
+        ):
+            with self.subTest(name=name):
+                page = _AllMethods()
+                with self.assertRaises(ValueError) as caught:
+                    locator_from_candidate(page, {"methods": [
+                        {"method": "get_by_role", "arguments": [{"role": "link"}]},
+                        {"method": name, "arguments": [{"value": "do-not-leak"}]},
+                    ]})
+                self.assertEqual(page.calls, [])
+                self.assertNotIn("do-not-leak", str(caught.exception))
+
+    def test_validate_probe_methods_rejects_terminal_read_only_methods(self):
+        with self.assertRaises(ValueError):
+            validate_probe_methods([
+                {"method": "get_by_role"}, {"method": "is_visible"},
+            ])
 
 
 if __name__ == "__main__":

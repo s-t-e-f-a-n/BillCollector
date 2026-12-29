@@ -71,6 +71,11 @@ TAB_OF = {
     "recipe_catalog_url": "catalog",
     "recipe_contribute_repo": "catalog",
     "display_start": "system",
+    "llm_url": "system",
+    "llm_model": "system",
+    "llm_timeout_seconds": "system",
+    "llm_key_source": "system",
+    "llm_vision_enabled": "system",
 }
 
 
@@ -538,6 +543,73 @@ async def test_settings_vault_card_sync_button(user, testdb, monkeypatch):
     assert len(sync_calls) == 1
     assert sync_calls[0]["db"].path == os.environ["BC_UI_TEST_DB"]
     assert sync_calls[0]["on_recheck"] is None
+
+
+async def test_llm_settings_defaults_and_round_trip(user, testdb):
+    await _login(user, testdb)
+    await user.open("/settings")
+    assert _field(user, "llm_url").value == ""
+    assert _field(user, "llm_model").value == ""
+    assert _field(user, "llm_timeout_seconds").value == "120"
+    assert _field(user, "llm_key_source").value == "environment"
+    assert _field(user, "llm_vision_enabled").value is False
+
+    _field(user, "llm_url").value = "http://127.0.0.1:11434/v1"
+    _field(user, "llm_model").value = "local-model"
+    _field(user, "llm_timeout_seconds").value = "45"
+    _field(user, "llm_key_source").value = "vault"
+    _field(user, "llm_vision_enabled").value = True
+    user.find(marker="set-save-system").click()
+
+    assert user.notify.contains("Settings saved")
+    assert testdb.get_setting("llm_url") == "http://127.0.0.1:11434/v1"
+    assert testdb.get_setting("llm_model") == "local-model"
+    assert testdb.get_setting("llm_timeout_seconds") == "45"
+    assert testdb.get_setting("llm_key_source") == "vault"
+    assert testdb.get_setting("llm_vision_enabled") == "true"
+    assert testdb.get_setting("llm_api_key") is None
+
+    await user.open("/settings")
+    assert _field(user, "llm_url").value == "http://127.0.0.1:11434/v1"
+    assert _field(user, "llm_model").value == "local-model"
+    assert _field(user, "llm_timeout_seconds").value == "45"
+    assert _field(user, "llm_key_source").value == "vault"
+    assert _field(user, "llm_vision_enabled").value is True
+
+
+async def test_llm_url_model_pair_is_all_or_nothing(user, testdb):
+    await _login(user, testdb)
+    await user.open("/settings")
+    _field(user, "display_start").value = "103"
+    _field(user, "llm_url").value = "http://127.0.0.1:11434/v1"
+    user.find(marker="set-save-system").click()
+
+    assert user.notify.contains("invalid: llm_url, llm_model")
+    assert testdb.get_setting("llm_url") == ""
+    assert testdb.get_setting("llm_model") == ""
+    assert testdb.get_setting("display_start") == "99"
+
+    _field(user, "llm_model").value = "local-model"
+    user.find(marker="set-save-system").click()
+    assert user.notify.contains("Settings saved")
+    assert testdb.get_setting("llm_url") == "http://127.0.0.1:11434/v1"
+    assert testdb.get_setting("llm_model") == "local-model"
+    assert testdb.get_setting("display_start") == "103"
+
+
+def test_llm_select_and_bool_validation():
+    assert ui_settings._validate(
+        "llm_key_source", "select", "environment") == "environment"
+    assert ui_settings._validate(
+        "llm_key_source", "select", "vault") == "vault"
+    assert ui_settings._validate(
+        "llm_key_source", "select", "other") is None
+    assert ui_settings._validate(
+        "llm_vision_enabled", "bool", True) == "true"
+    assert ui_settings._validate(
+        "llm_vision_enabled", "bool", "off") == "false"
+    assert ui_settings._validate(
+        "llm_vision_enabled", "bool", "not-a-bool") is None
 
 
 if __name__ == "__main__":

@@ -279,14 +279,14 @@ definitions:
             minItems: 1
             maxItems: 1
             items:
-              const: "Enter"
+              enum: ["Enter", "{{OTP}}"]
     allOf:
       - if:
           required: [ arguments ]
           properties:
             arguments:
               contains:
-                const: "Enter"
+                enum: ["Enter", "{{OTP}}"]
         then:
           properties:
             method:

@@ -27,6 +27,23 @@ On the first start (while the task list is still empty), the `[Playwright]` sect
 
 The vault API can also be configured from the UI (the onboarding wizard's vault step or the Settings page, fields `vault_api_url` / `vault_api_host`): a non-empty Settings value wins over the environment, so a wrong URL can be fixed from the browser even though `apps/.env` is mounted read-only. An empty value falls back to the environment (legacy env-only deployments are unchanged).
 
+### AI assistance (opt-in)
+
+**Settings → Display & System → AI assistance** configures the on-demand recipe-repair assistant:
+
+| Setting | Default and precedence |
+|---|---|
+| `llm_url` / `llm_model` | Empty (assistant off). `BC_LLM_URL` / `BC_LLM_MODEL` are used when the corresponding Settings value is blank; URL and model must be set together. Explicit CLI flags are applied before that pair validation. |
+| `llm_timeout_seconds` | Positive integer, default `120`; `BC_LLM_TIMEOUT_SECONDS` is the environment fallback. |
+| `llm_key_source` | `environment` (default) or `vault`; `BC_LLM_KEY_SOURCE` is the environment fallback. |
+| `llm_vision_enabled` | `false`; `BC_LLM_VISION_ENABLED` is the environment fallback. |
+
+A non-empty Settings value wins over the environment per key. Environment mode reads `BC_LLM_API_KEY` at use time. Vault mode requires an unlocked vault and exactly one item named **BillCollector LLM** with exactly one non-empty custom field named `api_key`; missing, duplicate, locked, or unreachable states are errors and never fall back to the environment key. API keys are not stored in Settings, SQLite, or logs. Unauthenticated local endpoints need no key.
+
+The default evidence is the current recipe plus pause text/DOM. An external endpoint receives that evidence, so a local/LAN endpoint is recommended for sensitive portals. Vision is a separate opt-in: a pause screenshot is included only when every resolved address belongs to `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `127.0.0.0/8`, `fc00::/7`, or `::1/128`. URL userinfo is rejected, connections use the validated addresses, environment proxies are ignored, and redirects are refused. HTTPS keeps the original SNI hostname and default certificate verification. A non-local endpoint, invalid address, or missing screenshot data falls back to text/DOM only.
+
+AI output is untrusted input, not an autonomous operator. Restricted proposals still require full recipe validation, human diff review, and exactly-one-visible locator probes before AI-assisted Save & Resume. CAPTCHA/anti-bot bypass and autonomous browser actions, saves, resumes, or retries are out of scope. Canned responses and transport tests do not prove model judgment; real-model text/DOM and vision smoke tests remain release gates.
+
 ### Container Semantics
 
 From the compose file (`docker-compose.yml`):

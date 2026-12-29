@@ -6,6 +6,9 @@ contract acceptance are separate gates. It is not approved for deployment.
 The recipe and database interface were agreed in issue #20 (2026-10-22).
 The terminal-fill extension is a local candidate for issue #36. Maintainer
 agreement is pending for that extension.
+AI adaptation/retry ([issue #92](https://github.com/s-t-e-f-a-n/BillCollector/issues/92)) and protocol v5
+([issue #91](https://github.com/s-t-e-f-a-n/BillCollector/issues/91)) were agreed as written on 2026-12-27; tasks 2–13 are complete and release preparation is in progress on
+`dev` (**NO-GO until the intended commits land and the exact `dev` tip passes fresh validation and the approval/NAS gates**). Protocol v5, verified pause resume, single-phase adaptation review, login verify, and Retry once are implemented. Ordinary Resume remains verify-only; the sole exception is one explicitly confirmed Retry once per run under issue #92. All other no-resubmit rules below remain authoritative.
 
 ## Candidate recipe
 
@@ -141,7 +144,7 @@ The implementation follows six steps:
 | Requirement | Evidence in repository |
 |---|---|
 | Session proof bypasses login and resets budget | `test_real_browser_existing_session_skips_and_resets` |
-| One submit per phase, failed resume never replays | `test_real_browser_failure_pause_resume_never_resubmits` |
+| One submit per phase; ordinary resume never replays; one confirmed Retry once per run | `test_real_browser_failure_pause_resume_never_resubmits`, `test_retry_socket_submits_once_and_proves_final_session`, `test_retry_budget_refusal_aborts_run_with_login_blocked` |
 | Password/TOTP success, failures and direct OTP entry | `test_two_phase_browser_login_counts_one_transaction` |
 | Input-triggered password/OTP reserves before dispatch; fresh OTP and one fill | `test_input_triggered_login_submits_once_and_supports_direct_otp` |
 | Existing session skips input-triggered submissions | `test_input_triggered_login_existing_session_skips_all_input` |
@@ -184,6 +187,7 @@ success locator. Preparation fills must not trigger implicit submission. A stale
 or incorrect success locator cannot establish real authentication: recipe authors
 must verify that proof. Arbitrary manual VNC/browser submissions are not counted.
 The candidate phased contract still requires upstream agreement. The UI
+AI adaptation/retry in issue #92 was agreed as written on 2026-12-27. Its only boundary change is one explicitly confirmed Retry once per run; all other no-resubmit rules remain unchanged.
 notification is best-effort, and a stopped older binary does not enforce the new
 block fields. These are explicit contract limits, not claims of provider lockout
 immunity.

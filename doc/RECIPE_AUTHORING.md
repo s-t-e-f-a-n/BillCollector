@@ -363,6 +363,20 @@ The current save path uses the suggested filename in the configured download
 directory. A same-name file can be replaced. Test with isolated files; do not
 claim collision-safe publication or archive delivery from a download result.
 
+### Verified pause resume (protocol v5)
+
+The AI-assisted recipe editor uses the handler-backed `resume_verified` control action with `expected_recipe_sha256` and the current proposal's locator prefixes. On the runner main thread it reads the recipe bytes once, compares the SHA-256, runs full recipe and phased-login validation, checks the pause target, and requires every proposed locator to return exactly one visible match. Only then does it update `Run.recipe_sha256` and release the pause. Hash, validation, target, probe, or evidence-update failures return `ok: false` and leave the pause active.
+
+The validated document is kept as one snapshot for the current step, download wrapper, and all remaining steps. Verified resume never falls back to older in-memory steps or re-reads a different file for the tail; a new pause clears a stale snapshot. Ordinary non-AI Resume keeps its existing disk/fallback behavior. `pause_reason` remains set, so a repaired or resumed run does **not** become clean publication evidence - contribution still requires a separate unpaused automatic success.
+
+The AI repair scope remains bounded: locator replacement for `step_failed` and `download_failed`, graceful locator-plus-click insertion immediately before the failed top-level step for `step_failed` only, and nested locator replacement inside a preserved `expect_download` wrapper for `download_failed`. Download insertion, wrapper changes, arbitrary positions/actions, and full-recipe model output are rejected. Ordinary Save remains available after recipe validation, but AI-derived editor content stays locked until a fresh proposal/probe cycle satisfies the gate.
+
+The login-specific `resume_login` action (protocol v5) accepts `expected_recipe_sha256` and `mode`. In `verify` mode it reloads the sole single-phase login block for the task service, validates identity and hash, and evaluates only the reloaded final success locator through the runner's proof factory. Preparations and submit are never executed, and ordinary Resume keeps its existing behavior. Evidence is updated only after proof; failures leave the pause active.
+
+In `retry` mode, one explicitly confirmed retry is allowed per run. The runner checks effective budget before any preparation, rechecks final proof and recipe hash after preparations and again before dispatch, takes a fresh atomic reservation, and performs at most one submit. Existing-session proof skips reservation and submission. Failures settle at most once and disable further retries for that run; `RunInterrupted` propagates without settlement so orphan recovery can settle conservatively. Budget refusal returns `login_blocked` and aborts the run. The confirmation dialog shows the diff, estimated budget, and the warning that portal idempotency cannot be proven. Ordinary Resume remains verify-only.
+
+Single-phase legacy-login adaptation uses a separate `/login-adapt/<service>` review page and a hash-checked proposal artifact outside the active recipe path. Its activation Save is for the next run only; the page intentionally offers no resume action. Retry once is available only from the `login_failed` failure panel under its explicit confirmation dialog, not from this review page.
+
 ### Opt-in incremental downloads
 
 The daemon supports `incremental: true` in `download_all` options (issue #50).

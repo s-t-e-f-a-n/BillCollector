@@ -17,6 +17,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   a pull-request template, a recipe-request issue template and issue-template
   configuration (PR #93).
 
+- Opt-in AI recipe repair with restricted locator-prefix replacement and graceful-click insertion, minimal-diff review, current-target probes, and an AI-tainted editor gate that cannot bypass verified resume (#91).
+- AI assistance Settings with endpoint/model/timeout, environment-or-vault key sourcing, exact `BillCollector LLM` custom-field lookup, and no API keys stored in SQLite or logs (#91).
+- Single-phase legacy-login adaptation with sanitized analysis, deterministic phased-block assembly, hash-checked proposal artifacts, a dedicated two-state marker review page, and next-run-only activation (#92).
+- Optional multimodal recipe repair with exact local/LAN address validation, pinned HTTP/HTTPS transport, proxy and redirect refusal, and screenshot evidence labels with text/DOM fallback (#91).
+
+### Changed
+
+- Control protocol bumped to v5 with handler-backed `resume_verified`: raw-byte recipe hash validation, full recipe/login checks, exactly-one-visible probes, run-hash evidence update, and one validated snapshot for current-step, download, and tail resume. Ordinary resume behavior is unchanged; matched UI/runner versions are required (#91).
+- Protocol v5 also adds `resume_login` in `verify` mode: sole-single-phase target reload, reloaded-marker proof without preparations or submit, and evidence update (#91).
+- `resume_login` `retry` mode now implements one explicitly confirmed retry per run with early effective-budget checks, proof/hash checkpoints, fresh atomic reservation, at-most-once settlement, per-run lockout, and `login_blocked` budget aborts. Ordinary Resume remains verify-only (#92).
+
 ### Security
 
 - Credential placeholders are restricted to exact `fill` values (OTP also as an exact `press` key on Frame/Locator targets), `goto` defaults to public HTTPS destinations, and credential input fails closed unless the actual target frame origin matches a vault item URI by scheme, effective port and exact host or eTLD+1. Daemon and legacy validation/dispatch share these gates; public HTTP requires explicit opt-in and private-network rejection has no production opt-in (loopback fixtures use test-scoped policy injection).
@@ -24,6 +35,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - The UI adds a one-time first-start setup token, exact Host and Origin/Referer checks, per-client login backoff, POST-only logout, and session-secret rotation on password changes and logout.
 - noVNC upgrades require a valid Origin and UI session. Each run uses a fresh random RFB credential outside the served run tree, and browser permissions plus the X11 clipboard are cleared at run end.
 - Automatic, manual and legacy browsers share default-deny egress through a loopback proxy with DNS pinning, redirect/download revalidation and non-HTTP(S) refusal. Manual sessions launch `about:blank` and attach the barrier before the validated start URL; private-network rejection has no production opt-in.
+- Shared deterministic read-only locator allowlist and explicit dispatch in UI and runner; unsafe method chains are rejected before Playwright resolution (#91).
+- Verified pause resume preserves `pause_reason`, so repaired runs cannot become clean publication evidence (#91).
 
 ## [v0.10.0] - 2026-12-27
 

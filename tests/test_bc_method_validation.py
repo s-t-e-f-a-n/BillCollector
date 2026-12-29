@@ -163,12 +163,17 @@ def test_run_start_rejects_unknown_method_before_resources(tmp_path, monkeypatch
 
 def test_shipped_recipes_and_documented_login_candidate_validate():
     import re
+    import subprocess
     from pathlib import Path
 
     from tests.scenarios import SERVICE_TO_SITE
 
     root = Path(__file__).resolve().parents[1]
-    paths = sorted((root / 'apps/recipes_playwright').glob('recipe-pw__*.yaml'))
+    tracked = subprocess.run(
+        ['git', 'ls-files', '--', 'apps/recipes_playwright/recipe-pw__*.yaml'],
+        cwd=root, check=True, capture_output=True, text=True,
+    ).stdout.splitlines()
+    paths = [root / name for name in tracked]
     # The engine ships only the test* mock-portal recipes (regression +
     # onboarding) - since the Community Recipe Library phase 1 slimming the
     # real-portal recipes live in the official billcollector-recipes

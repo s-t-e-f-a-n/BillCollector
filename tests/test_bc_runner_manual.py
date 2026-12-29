@@ -1587,9 +1587,17 @@ class CaptureSessionTests(unittest.TestCase):
         ok, status, again, resume = self.results
         self.assertEqual(ok, {"v": PROTOCOL_VERSION, "ok": True,
                               "capture": True})
-        self.assertEqual(status, {"v": PROTOCOL_VERSION, "ok": True,
-                                  "downloads": 0, "capture": True,
-                                  "trainable": False, "credentials": False})
+        self.assertEqual(
+            {key: status[key] for key in (
+                "v", "ok", "downloads", "capture", "trainable",
+                "credentials", "graceful_next")},
+            {"v": PROTOCOL_VERSION, "ok": True, "downloads": 0,
+             "capture": True, "trainable": False, "credentials": False,
+             "graceful_next": False})
+        self.assertTrue(status["events"])
+        self.assertEqual(status["events"][0]["type"], "navigation")
+        self.assertIsInstance(status["live_yaml"], str)
+        self.assertTrue(status["live_yaml"])
         self.assertIsInstance(again, ControlError)
         self.assertIn("already started", str(again))
         self.assertIsInstance(resume, dict)
@@ -1636,7 +1644,9 @@ class CaptureSessionTests(unittest.TestCase):
         self.assertNotIn("boom", message)
         self.assertEqual(status, {"v": PROTOCOL_VERSION, "ok": True,
                                   "downloads": 0, "capture": False,
-                                  "trainable": False, "credentials": False})
+                                  "trainable": False, "credentials": False,
+                                  "events": [], "live_yaml": "",
+                                  "graceful_next": False})
         self.assertIsInstance(resume, dict)
         # The half-started playwright instance was stopped, the trace
         # written as uncaptured (an empty phase B record).
@@ -1671,7 +1681,9 @@ class CaptureSessionTests(unittest.TestCase):
         status, resume = self.results
         self.assertEqual(status, {"v": PROTOCOL_VERSION, "ok": True,
                                   "downloads": 1, "capture": False,
-                                  "trainable": False, "credentials": False})
+                                  "trainable": False, "credentials": False,
+                                  "events": [], "live_yaml": "",
+                                  "graceful_next": False})
         self.assertIsInstance(resume, dict)
 
 

@@ -236,6 +236,27 @@ class VaultTransportTests(unittest.TestCase):
                              [self.url.replace("bw.local", "127.0.0.1"), self.url.replace("bw.local", "127.0.0.2")])
             self.assertEqual(session.request.call_args.kwargs["headers"], {"Host": "127.0.0.1:8087"})
 
+    def test_explicit_host_override_is_scoped_and_does_not_mutate_env(self):
+        session = MagicMock()
+        session.__enter__.return_value = session
+        session.request.return_value.status_code = 200
+        with patch.dict(os.environ, {"BW_API_HOST": "env.internal"}), \
+                patch.object(transport.socket, "getaddrinfo", return_value=dns("127.0.0.1")), \
+                patch.object(transport.requests, "Session", return_value=session):
+            transport.vault_http_request("GET", self.url, None, 10,
+                                         host_override="scoped.internal:8087")
+            self.assertEqual(session.request.call_args.kwargs["headers"],
+                             {"Host": "scoped.internal:8087"})
+            self.assertEqual(os.environ["BW_API_HOST"], "env.internal")
+
+    def test_non_string_host_override_is_a_bounded_error(self):
+        with patch.object(transport.socket, "getaddrinfo", return_value=dns("127.0.0.1")), \
+                patch.object(transport.requests, "Session") as session:
+            with self.assertRaises(transport.VaultTransportError):
+                transport.vault_http_request("GET", self.url, None, 10,
+                                             host_override=object())
+            session.assert_not_called()
+
     def test_host_header_injection_is_refused(self):
         with patch.dict(os.environ, {"BW_API_HOST": "localhost\r\nX-Fake: synthetic"}), \
                 patch.object(transport.socket, "getaddrinfo", return_value=dns("127.0.0.1")), \

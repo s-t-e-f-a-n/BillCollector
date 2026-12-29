@@ -5,9 +5,10 @@ import inspect
 
 from nicegui import ui
 
-from .. import catalog, config
+from .. import catalog
+from .. import secrets as secret_store
 from ..db import Database
-from ..vault import fetch_credentials
+from ..secrets import CredentialProviderError, Credentials
 
 
 def vault_login_uris(db: Database, service: str, tasks=None) -> tuple[str, ...]:
@@ -19,22 +20,33 @@ def vault_login_uris(db: Database, service: str, tasks=None) -> tuple[str, ...]:
     task = next((task for task in tasks if task["user"]), None)
     if task is None:
         return ()
-    api_url, _host = config.vault_settings(db)
-    if not api_url:
+    selected = secret_store.provider(db)
+    if not selected.configured():
         return ()
     try:
-        credentials = fetch_credentials(api_url, service, task["user"])
-    except Exception:
-        return ()
-    if not isinstance(credentials, dict):
-        return ()
-    raw_uris = credentials.get("urls")
-    if raw_uris is None:
-        raw_uris = [credentials.get("url")]
+        credentials = selected.fetch_credentials(service, task["user"])
+    except Exception as exc:
+        raise CredentialProviderError(
+            "credential provider login URIs unavailable") from exc
+    if isinstance(credentials, Credentials):
+        raw_uris = credentials.uris
+        if not raw_uris:
+            raise CredentialProviderError(
+                "credential provider returned no login URI metadata")
+    elif isinstance(credentials, dict):
+        raw_uris = credentials.get("urls")
+        if raw_uris is None:
+            raw_uris = [credentials.get("url")]
+    else:
+        raise CredentialProviderError("invalid credential provider response")
     if not isinstance(raw_uris, (list, tuple)):
-        return ()
-    return tuple(str(uri).strip() for uri in raw_uris
+        raise CredentialProviderError("invalid credential provider login URIs")
+    uris = tuple(str(uri).strip() for uri in raw_uris
                  if isinstance(uri, str) and uri.strip())
+    if isinstance(credentials, Credentials) and not uris:
+        raise CredentialProviderError(
+            "credential provider returned no valid login URIs")
+    return uris
 
 
 def prepare_review(db: Database, entry: dict, tasks=None) -> dict:

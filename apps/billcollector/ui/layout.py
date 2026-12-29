@@ -61,6 +61,7 @@ from nicegui import app as nicegui_app
 from nicegui import ui
 
 from .. import __is_release__, __version__, __version_note__
+from .. import secrets as secret_store
 from ..db import Database
 from . import setup_check
 from .setup_check import (
@@ -297,17 +298,13 @@ def build_layout(active: str = "", daemon_running: bool = True,
                 placeholder_shown = False
 
                 def _on_sync_click(_e=None) -> None:
-                    """The panel's **Sync vault** button: kick one
-                    bounded ``bw serve`` resync (skip-if-busy), disable
-                    the button while it runs, and report the bounded
-                    outcome beside it (``Syncing vault…`` /
-                    ``Vault synced HH:MM:SS`` /
-                    ``Vault sync failed: <bounded>``). On success
-                    request_sync requests the setup re-check, whose
-                    completion re-renders the panel through the usual
-                    updater - no extra wiring."""
+                    """Run the selected provider's optional sync action."""
+                    sync_label = secret_store.provider(db).sync_label or "provider"
+                    sync_subject = ("Vault" if sync_label == "Sync vault"
+                                    else sync_label)
                     sync_btn.disable()
-                    sync_status.set_text("Syncing vault…") \
+                    sync_status.set_text(
+                        f"Syncing {sync_subject.lower()}…") \
                         .classes("text-xs text-amber-300")
 
                     def apply_sync(outcome) -> None:
@@ -318,11 +315,11 @@ def build_layout(active: str = "", daemon_running: bool = True,
                                     stamp = datetime.now() \
                                         .strftime("%H:%M:%S")
                                     sync_status.set_text(
-                                        f"Vault synced {stamp}") \
+                                        f"{sync_subject} synced {stamp}") \
                                         .classes("text-xs text-emerald-400")
                                 else:
                                     sync_status.set_text(
-                                        "Vault sync failed: "
+                                        f"{sync_subject} sync failed: "
                                         f"{outcome.get('error')}") \
                                         .classes("text-xs text-rose-400")
                         except Exception:
@@ -358,15 +355,16 @@ def build_layout(active: str = "", daemon_running: bool = True,
                             with ui.card().classes("w-[640px]"):
                                 with ui.row().classes(
                                         "w-full items-center gap-3"):
+                                    sync_label = \
+                                        secret_store.provider(db).sync_label
                                     sync_btn = ui.button(
-                                        "Sync vault", icon="sync") \
+                                        sync_label or "Sync provider", icon="sync") \
                                         .props("flat dense no-caps") \
                                         .mark("setup-sync-btn")
                                     with sync_btn:
                                         ui.tooltip(
-                                            "Force a resync of the "
-                                            "local bw serve cache; a "
-                                            "new setup check follows")
+                                            "Run the provider's sync action; "
+                                            "a new setup check follows")
                                     sync_status = ui.label("").classes(
                                         "text-xs") \
                                         .mark("setup-sync-status")
@@ -379,6 +377,11 @@ def build_layout(active: str = "", daemon_running: bool = True,
 
                         setup_dialog.on_value_change(on_panel_value)
                         sync_btn.on("click", _on_sync_click)
+                    current_sync_label = \
+                        secret_store.provider(db).sync_label
+                    sync_btn.visible = bool(current_sync_label)
+                    if current_sync_label:
+                        sync_btn.set_text(current_sync_label)
                     setup_dialog.open()
                     panel_open = True
 

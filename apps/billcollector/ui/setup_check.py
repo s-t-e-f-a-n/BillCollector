@@ -5,9 +5,9 @@ The "what is wrong" answer for an upgraded install: the wizard
 auto-completes on those, so the readiness check lives in the shared
 header's **System** pill (``layout.build_layout``) and runs
 system-wide (all tasks). The checks mirror the run preflight, bounded
-and soft - one vault status check for all tasks (whose result is
-passed into the O1 ``vault_item_check`` helper: one item search per
-task, match state only, never credential values), the per-task recipe
+and soft - one selected-provider status check for all tasks (whose result
+feeds per-task readiness checks: state only, never credential values),
+the per-task recipe
 presence (the effective path, auto-only: a manual task needs no
 recipe), the login-block state, and the catalog reachability (the same
 bounded index fetch the wizard uses). The state words returned by
@@ -26,20 +26,17 @@ wall-clock timestamp (``checked_at_wall``, the panel's "Checked
 HH:MM:SS" line), the ``dirty`` flag, and the ``in_flight`` flag,
 guarded by ``lock`` (state transitions and cache reads only - never
 held during network I/O, so skip-if-busy and ``local_refresh`` are
-never blocked by a check). A second lock, ``env_lock``, serializes
-the environment swap in :func:`run_setup_check` around the vault
-status check so concurrent checks never interleave their
-``BW_API_URL`` / ``BW_API_HOST`` exports.
+never blocked by a check). Provider adapters serialize any process
+state needed for their operations.
 
 - :func:`local_refresh` recomputes the per-task rows from the current
   DB/fs merged with the cached network state - no network, and
   ``None`` while there is no cache yet.
 - :func:`request_recheck` runs one bounded network pass in a worker
   thread (``deadline = now + CHECK_DEADLINE_SECONDS``).
-- :func:`request_sync` forces a resync of the local ``bw serve`` cache
-  in a worker thread (the "Sync vault" action, bounded by
-  ``SYNC_DEADLINE_SECONDS``) and, on success, requests one setup
-  re-check so the fresh vault state surfaces in the panel.
+- :func:`request_sync` invokes the selected provider's optional sync action
+  in a worker thread (bounded by ``SYNC_DEADLINE_SECONDS``) and, on success,
+  requests one setup re-check.
 
 Network passes happen only for specific reasons (the trigger matrix):
 page load only when the cache is empty, dirty, or older than
@@ -60,16 +57,55 @@ from pathlib import Path
 
 from nicegui import ui
 
-from .. import catalog, config
+from .. import catalog, config as _config, secrets as secret_store
+from .. import vault as _vault
 from ..config import resolve_recipe_path
 from ..db import Database
-from ..vault import (
-    VaultAPIError,
-    bitwarden_api_check_status,
-    sync_vault,
-    vault_item_check,
-)
 from vault_transport import VaultTransportError
+
+_LEGACY_STATUS = _vault.bitwarden_api_check_status
+_LEGACY_ITEM = _vault.vault_item_check
+_LEGACY_SYNC = _vault.sync_vault
+bitwarden_api_check_status = _LEGACY_STATUS
+vault_item_check = _LEGACY_ITEM
+sync_vault = _LEGACY_SYNC
+
+
+def _status_with_legacy(provider, db, deadline):
+    if bitwarden_api_check_status is not _LEGACY_STATUS:
+        api_url, _ = _config.vault_settings(db)
+        if deadline is None:
+            return bitwarden_api_check_status(api_url)
+        return bitwarden_api_check_status(api_url, deadline=deadline)
+    return provider.check_status(deadline=deadline)
+
+
+def _readiness_with_legacy(provider, db, service, user, status, deadline):
+    if vault_item_check is not _LEGACY_ITEM:
+        api_url, _ = _config.vault_settings(db)
+        if deadline is None:
+            return vault_item_check(api_url, service, user, status=status)
+        return vault_item_check(api_url, service, user, status=status,
+                                deadline=deadline)
+    return provider.task_readiness(service, user, status=status,
+                                   deadline=deadline)
+
+
+def _sync_with_legacy(provider, db, deadline):
+    if sync_vault is _LEGACY_SYNC:
+        return provider.sync(deadline=deadline)
+    api_url, api_host = _config.vault_settings(db)
+    saved = {name: os.environ.get(name) for name in ("BW_API_URL", "BW_API_HOST")}
+    os.environ["BW_API_URL"] = api_url
+    os.environ["BW_API_HOST"] = api_host
+    try:
+        return sync_vault(api_url, deadline=deadline)
+    finally:
+        for name, value in saved.items():
+            if value is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = value
 
 # Hybrid update model state (process-wide; see the module docstring).
 # ``result``: the last completed network check (the
@@ -93,10 +129,6 @@ in_flight = False
 # protocol; shared by the System panel and the Settings Vault card).
 sync_in_flight = False
 lock = threading.Lock()
-# Serializes the BW_API_URL/BW_API_HOST swap in run_setup_check (held
-# around the vault status check, unlike ``lock`` it is held during
-# network I/O - the two locks are never nested).
-env_lock = threading.Lock()
 
 
 def _deadline_passed(deadline: float | None) -> bool:
@@ -111,9 +143,8 @@ def run_setup_check(db: Database, service: str = "All",
     """Compute the setup check result (O4).
 
     Runs in a worker thread from the UI (the network calls must not
-    block the event loop). The effective vault (url, host) pair is
-    exported into the process environment for the check only and
-    restored afterwards (the onboarding "Check vault items" pattern).
+    block the event loop). Provider configuration and transport stay
+    inside the selected adapter.
     Every failure degrades into a state word - the check never raises.
     Returns ``{"vault", "catalog", "tasks"}``: the vault state, the
     catalog state, and one row per task in the filtered set (the same
@@ -131,40 +162,23 @@ def run_setup_check(db: Database, service: str = "All",
              if (service == "All" or t["service"] == service)
              and (status == "All" or t["status"] == status)]
 
-    api_url, api_host = config.vault_settings(db)
+    selected_provider = secret_store.provider(db)
     vault_state = "not configured"
     checked_status = None
-    if api_url and _deadline_passed(deadline):
+    if not selected_provider.configured():
+        vault_state = "not configured"
+    elif _deadline_passed(deadline):
         vault_state = "unreachable"
-    elif api_url:
-        saved_env = {name: os.environ.get(name)
-                     for name in ("BW_API_URL", "BW_API_HOST")}
-        # env_lock serializes the environment swap (design D2b): two
-        # concurrent checks must not interleave their exports of the
-        # effective (url, host) pair. It is deliberately not ``lock``
-        # (held here during the network status check) so the
-        # skip-if-busy transition and local_refresh stay responsive.
-        with env_lock:
-            os.environ["BW_API_URL"] = api_url
-            os.environ["BW_API_HOST"] = api_host
-            try:
-                try:
-                    if deadline is None:
-                        ok, state = bitwarden_api_check_status(api_url)
-                    else:
-                        ok, state = bitwarden_api_check_status(
-                            api_url, deadline=deadline)
-                except (VaultTransportError, VaultAPIError):
-                    ok, state = False, None
-            finally:
-                for name, value in saved_env.items():
-                    if value is None:
-                        os.environ.pop(name, None)
-                    else:
-                        os.environ[name] = value
+    else:
+        try:
+            provider_status = _status_with_legacy(selected_provider, db, deadline)
+            ok, state = provider_status
+        except (secret_store.CredentialProviderError, _vault.VaultAPIError,
+                VaultTransportError):
+            ok, state = False, None
         if ok and state == "unlocked":
             vault_state = "unlocked"
-            checked_status = (ok, state)
+            checked_status = provider_status
         elif ok and state == "locked":
             vault_state = "locked"
         else:
@@ -194,13 +208,13 @@ def run_setup_check(db: Database, service: str = "All",
     for t in tasks:
         if (checked_status is not None
                 and not _deadline_passed(deadline)):
-            if deadline is None:
-                check = vault_item_check(api_url, t["service"], t["user"],
-                                         status=checked_status)
-            else:
-                check = vault_item_check(api_url, t["service"], t["user"],
-                                         status=checked_status,
-                                         deadline=deadline)
+            try:
+                check = _readiness_with_legacy(
+                    selected_provider, db, t["service"], t["user"],
+                    checked_status, deadline)
+            except (secret_store.CredentialProviderError, _vault.VaultAPIError,
+                    VaultTransportError):
+                check = {"state": "unreachable", "match_count": None}
             item_state = check["state"]
             match_count = check["match_count"]
         else:
@@ -216,8 +230,12 @@ def run_setup_check(db: Database, service: str = "All",
             "match_count": match_count,
             "recipe": recipe_state,
             "login": login_state,
+            "provider": selected_provider.key,
+            "provider_label": selected_provider.label,
         })
-    return {"vault": vault_state, "catalog": catalog_state, "tasks": rows}
+    return {"vault": vault_state, "provider": selected_provider.key,
+            "provider_label": selected_provider.label,
+            "catalog": catalog_state, "tasks": rows}
 
 
 def _local_row_fields(t: dict) -> tuple[str, str]:
@@ -278,8 +296,13 @@ def local_refresh(db: Database) -> dict | None:
             "match_count": match_count,
             "recipe": recipe_state,
             "login": login_state,
+            "provider": cached.get("provider", "vaultwarden"),
+            "provider_label": cached.get("provider_label", "Vaultwarden"),
         })
-    return {"vault": cached["vault"], "catalog": cached["catalog"],
+    return {"vault": cached["vault"],
+            "provider": cached.get("provider", "vaultwarden"),
+            "provider_label": cached.get("provider_label", "Vaultwarden"),
+            "catalog": cached["catalog"],
             "tasks": rows}
 
 
@@ -334,18 +357,11 @@ def request_recheck(db: Database, updater=None) -> None:
 
 
 def request_sync(db: Database, on_sync=None, on_recheck=None) -> None:
-    """Start one bounded ``bw serve`` resync in a worker thread.
+    """Start one bounded selected-provider sync in a worker thread.
 
-    The "Sync vault" action (System panel / Settings Vault card): one
-    daemon worker per call (``name="vault-sync"``), the event loop is
-    never blocked and the caller never awaits. The worker resolves the
-    effective vault API URL (``config.vault_settings``; an empty result
-    is a bounded no-network error), skips when a sync is already in
-    flight (the ``sync_in_flight`` flag, guarded by ``lock``), and -
-    under ``env_lock``, exporting the effective (url, host) pair around
-    the call (the :func:`run_setup_check` pattern, ``vault_http_request``
-    reads ``BW_API_HOST`` for the Host header) - runs
-    :func:`sync_vault` with ``deadline = now + SYNC_DEADLINE_SECONDS``.
+    The event loop is never blocked. The worker skips when a sync is already
+    in flight and delegates the request to the selected adapter with
+    ``deadline = now + SYNC_DEADLINE_SECONDS``.
     Success calls ``on_sync({"state": "ok", "title"})`` and then
     requests one setup re-check (``on_recheck`` is passed through as
     the re-check's updater - ``None`` keeps the module cache update
@@ -359,11 +375,18 @@ def request_sync(db: Database, on_sync=None, on_recheck=None) -> None:
 
     def _worker() -> None:
         global sync_in_flight
-        api_url, api_host = config.vault_settings(db)
-        if not api_url:
+        selected_provider = secret_store.provider(db)
+        if not selected_provider.configured():
             _call_on_sync(on_sync, {
                 "state": "error",
-                "error": "no vault API URL configured (Settings)"})
+                "error": ("no vault API URL configured (Settings)"
+                          if selected_provider.key == "vaultwarden"
+                          else "credential provider is not configured")})
+            return
+        if not selected_provider.sync_label:
+            _call_on_sync(on_sync, {
+                "state": "error",
+                "error": "selected provider does not support sync"})
             return
         with lock:
             if sync_in_flight:
@@ -374,21 +397,8 @@ def request_sync(db: Database, on_sync=None, on_recheck=None) -> None:
             sync_in_flight = True
         outcome = None
         try:
-            saved_env = {name: os.environ.get(name)
-                         for name in ("BW_API_URL", "BW_API_HOST")}
-            with env_lock:
-                os.environ["BW_API_URL"] = api_url
-                os.environ["BW_API_HOST"] = api_host
-                try:
-                    outcome = sync_vault(
-                        api_url,
-                        deadline=time.monotonic() + SYNC_DEADLINE_SECONDS)
-                finally:
-                    for name, value in saved_env.items():
-                        if value is None:
-                            os.environ.pop(name, None)
-                        else:
-                            os.environ[name] = value
+            outcome = _sync_with_legacy(
+                selected_provider, db, time.monotonic() + SYNC_DEADLINE_SECONDS)
         except Exception as e:
             outcome = {"state": "error",
                        "error": f"sync failed ({type(e).__name__})"}
@@ -399,7 +409,7 @@ def request_sync(db: Database, on_sync=None, on_recheck=None) -> None:
         if outcome.get("state") == "ok":
             request_recheck(db, updater=on_recheck)
 
-    threading.Thread(target=_worker, name="vault-sync",
+    threading.Thread(target=_worker, name="provider-sync",
                      daemon=True).start()
 
 
@@ -437,17 +447,26 @@ def reset_state() -> None:
         sync_in_flight = False
 
 
-def setup_vault_line(vault_state: str) -> tuple[str, str]:
-    """The panel's vault line: (text, css color class)."""
+def setup_provider_line(vault_state: str,
+                        provider_label: str = "Vaultwarden") \
+        -> tuple[str, str]:
+    """The panel's selected credential provider line."""
+    label = "Vault" if provider_label == "Vaultwarden" else provider_label
     if vault_state == "unlocked":
-        return "Vault: reachable and unlocked", "text-emerald-400"
+        return f"{label}: reachable and unlocked", "text-emerald-400"
     if vault_state == "locked":
-        return "Vault: locked — unlock it in Vaultwarden", "text-amber-300"
+        return (f"{label}: locked — unlock it in {provider_label}",
+                "text-amber-300")
     if vault_state == "unreachable":
-        return ("Vault: unreachable — the status check failed",
+        return (f"{label}: unreachable — the status check failed",
                 "text-rose-400")
-    return "Vault: no API URL configured — set it in Settings", \
-        "text-rose-400"
+    if provider_label == "Vaultwarden":
+        return "Vault: no API URL configured — set it in Settings", \
+            "text-rose-400"
+    return f"{label}: not configured — set it in Settings", "text-rose-400"
+
+
+setup_vault_line = setup_provider_line
 
 
 def setup_catalog_line(catalog_state: dict) -> tuple[str, str]:
@@ -461,27 +480,42 @@ def setup_catalog_line(catalog_state: dict) -> tuple[str, str]:
             "text-rose-400")
 
 
-def setup_vault_cell(row: dict) -> tuple[str, str]:
-    """One task's vault-item cell: (text, css color class).
-
-    The same actionable words the wizard's Tasks step uses (O1) - the
-    match state only, never credential values."""
+def setup_provider_cell(row: dict) -> tuple[str, str]:
+    """One task's provider-readiness cell; never show credential values."""
     state = row["vault"]
+    label = row.get("provider_label", "Vaultwarden")
     if state == "ok":
-        return "vault item OK", "text-emerald-400"
+        if label == "Vaultwarden":
+            return "vault item OK", "text-emerald-400"
+        return "credentials ready", "text-emerald-400"
     if state in ("missing", "multiple"):
-        item_name = f"{row['service']} {row['user'] or ''}".strip()
+        if label == "Vaultwarden":
+            item_name = f"{row['service']} {row['user'] or ''}".strip()
+            if state == "missing":
+                return (f"no vault item: create one named exactly "
+                        f"'{item_name}'", "text-amber-300")
+            return (f"{row['match_count']} vault items match '{item_name}': "
+                    "rename so exactly one exists", "text-amber-300")
         if state == "missing":
-            return (f"no vault item: create one named exactly "
-                    f"'{item_name}'", "text-amber-300")
-        return (f"{row['match_count']} vault items match '{item_name}': "
-                "rename so exactly one exists", "text-amber-300")
+            return (f"credentials missing in {label}", "text-amber-300")
+        return (f"{row['match_count']} credential records match in {label}",
+                "text-amber-300")
     if state == "locked":
-        return "vault locked: unlock it in Vaultwarden", "text-amber-300"
+        if label == "Vaultwarden":
+            return "vault locked: unlock it in Vaultwarden", "text-amber-300"
+        return f"{label} is locked", "text-amber-300"
     if state == "unreachable":
-        return ("vault unreachable: check the URL in Settings",
+        if label == "Vaultwarden":
+            return ("vault unreachable: check the URL in Settings",
+                    "text-rose-400")
+        return (f"{label} unreachable: check Settings",
                 "text-rose-400")
-    return "vault not configured (Settings)", "text-rose-400"
+    if label == "Vaultwarden":
+        return "vault not configured (Settings)", "text-rose-400"
+    return f"{label} not configured (Settings)", "text-rose-400"
+
+
+setup_vault_cell = setup_provider_cell
 
 
 def setup_recipe_cell(row: dict) -> tuple[str, str]:

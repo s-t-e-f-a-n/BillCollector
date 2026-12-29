@@ -121,6 +121,7 @@ from ..recipes import (apply_candidate_to_step, is_goto_contract_error,
                         validate_recipe)
 from ..runner import MANUAL_PROPOSAL_FILENAME, MANUAL_TRACE_FILENAME
 from ..trainer import train_recipe, trace_has_login_section
+from ..secrets import CredentialProviderError
 from .auth import require_auth
 from .catalog_review import open_review, vault_login_uris
 from .layout import build_layout
@@ -740,14 +741,17 @@ def send_action(sock_path: str, action: str, **args) -> dict:
     return control_client(sock_path).request(action, **args)
 
 
-def _vault_login_url(db: Database, service: str, tasks: list) -> str:
-    """The vault item's login URI of the service's first task with a
-    user (the manual session's start-page source,
-    ``vault.fetch_credentials`` live), or ``""`` when it cannot be
-    resolved (no such task, no vault API URL, or a vault failure - the
-    repair input degrades to an empty manual entry, never an error)."""
-    uris = vault_login_uris(db, service, tasks)
+def _provider_login_url(db: Database, service: str, tasks: list) -> str:
+    """Return the selected provider's first login URI for manual prefill."""
+    try:
+        uris = vault_login_uris(db, service, tasks)
+    except CredentialProviderError:
+        return ""
     return uris[0] if uris else ""
+
+
+def _vault_login_url(db: Database, service: str, tasks: list) -> str:
+    return _provider_login_url(db, service, tasks)
 
 
 def _render_step(container, entry) -> None:

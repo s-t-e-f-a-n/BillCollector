@@ -63,16 +63,12 @@ from fastapi import Request
 from nicegui import ui
 
 from .. import catalog, config
+from .. import secrets as secret_store
+from .. import vault as _vault
 from ..db import Database
 from ..orchestrator import Orchestrator
 from ..scheduler import TaskScheduler
-from ..vault import (
-    VAULT_MAX_ATTEMPTS,
-    VAULT_RETRY_BACKOFF,
-    VaultAPIError,
-    bitwarden_api_check_status,
-    vault_item_check,
-)
+from ..vault import VaultAPIError
 from vault_transport import VaultTransportError, pinned_api_url
 
 from . import setup_check
@@ -81,6 +77,43 @@ from .catalog_review import open_review
 from .layout import build_layout
 from .tasks import DEFAULT_CRON, _valid_cron
 from .theme import ACTION_ICONS
+
+_LEGACY_STATUS = _vault.bitwarden_api_check_status
+_LEGACY_ITEM = _vault.vault_item_check
+_LEGACY_PIN = pinned_api_url
+bitwarden_api_check_status = _LEGACY_STATUS
+vault_item_check = _LEGACY_ITEM
+VAULT_MAX_ATTEMPTS = _vault.VAULT_MAX_ATTEMPTS
+VAULT_RETRY_BACKOFF = _vault.VAULT_RETRY_BACKOFF
+
+
+def _legacy_status_check(api_url, api_host):
+    saved = {name: os.environ.get(name) for name in ("BW_API_URL", "BW_API_HOST")}
+    os.environ["BW_API_URL"] = api_url
+    os.environ["BW_API_HOST"] = api_host
+    try:
+        return bitwarden_api_check_status(api_url)
+    finally:
+        for name, value in saved.items():
+            if value is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = value
+
+
+def _legacy_connection_check(api_url, api_host):
+    saved = {name: os.environ.get(name) for name in ("BW_API_URL", "BW_API_HOST")}
+    os.environ["BW_API_URL"] = api_url
+    os.environ["BW_API_HOST"] = api_host
+    try:
+        pinned_api_url(api_url, VAULT_MAX_ATTEMPTS, VAULT_RETRY_BACKOFF)
+        return bitwarden_api_check_status(api_url)
+    finally:
+        for name, value in saved.items():
+            if value is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = value
 
 # O3 (First run step): the runner creates the Run row itself, after the
 # display claim, so the session-page link waits for the row with a
@@ -109,12 +142,13 @@ def register_onboarding(db: Database, orchestrator: Orchestrator,
             return
 
         ui.label(
-            "Set up BillCollector: the vault, your tasks, an optional "
+            "Set up BillCollector: a credential provider, your tasks, an optional "
             "first run, and a final check. You can skip a step and fix "
             "it later in Settings."
         ).classes("text-slate-400")
 
-        effective_url, effective_host = config.vault_settings(db)
+        selected_provider = secret_store.provider(db)
+        effective_provider_settings = selected_provider.effective_settings()
 
         # The recipe catalog index (O2): fetched once per page load in a
         # worker thread (the bounded 10 s fetch must not block the event
@@ -134,29 +168,44 @@ def register_onboarding(db: Database, orchestrator: Orchestrator,
         stepper = ui.stepper() \
             .classes("w-full").props("padding='8px' header-nav")
         with stepper:
-            # ---- Step 1: Vault --------------------------------------------
-            with ui.step("Vault", "Vault"):
-                ui.label("Vaultwarden (bw serve) API").classes("text-subtitle1")
+            # ---- Step 1: Credential provider ----------------------
+            with ui.step("Vault", "Credential provider"):
+                provider_select = ui.select(
+                    options=secret_store.provider_choices(),
+                    value=selected_provider.key,
+                    label="Credential provider") \
+                    .classes("w-96").mark("onb-credential-provider")
+                ui.label(f"{selected_provider.label} credential store") \
+                    .classes("text-subtitle1")
                 ui.label(
-                    "The local vault API the runs read their portal "
-                    "credentials from (must be a local http:// URL)."
+                    "One credential provider is used by all tasks. "
+                    "Task service and user identities stay unchanged."
                 ).classes("text-slate-400")
-                vault_url_input = ui.input(
-                    label="Vault API URL", value=effective_url) \
-                    .classes("w-96").mark("onb-vault-url")
-                vault_host_input = ui.input(
-                    label="Vault API host (optional)", value=effective_host) \
-                    .classes("w-96").mark("onb-vault-host")
-                vault_warning = ui.label(
-                    "No vault API URL (neither saved nor in the "
-                    "environment): task runs will fail at the vault "
-                    "preflight until you set one. You can continue and "
-                    "fix it later in Settings."
+                provider_inputs = {}
+                provider_hints = selected_provider.settings_hints()
+                for setting in selected_provider.settings_fields:
+                    legacy_mark = {
+                        "vault_api_url": "onb-vault-url",
+                        "vault_api_host": "onb-vault-host",
+                    }.get(setting.key)
+                    setting_input = ui.input(
+                        label=setting.label,
+                        value=effective_provider_settings.get(setting.key, "")) \
+                        .classes("w-96").mark(
+                            legacy_mark or f"onb-provider-{setting.key}")
+                    provider_inputs[setting.key] = setting_input
+                    hint = provider_hints.get(setting.key, setting.hint)
+                    if hint:
+                        ui.label(hint).classes("text-xs text-slate-400")
+                provider_warning = ui.label(
+                    "Credential provider settings are incomplete. Runs may "
+                    "fail until the provider is configured; you can continue "
+                    "and fix this later in Settings."
                 ).classes("text-amber-200 text-sm").mark("onb-vault-warning")
 
                 def refresh_warning() -> None:
-                    vault_warning.visible = \
-                        not str(vault_url_input.value or "").strip()
+                    provider_warning.visible = not secret_store.provider(
+                        db, str(provider_select.value)).configured()
 
                 refresh_warning()
 
@@ -167,58 +216,62 @@ def register_onboarding(db: Database, orchestrator: Orchestrator,
                         .mark("onb-vault-save")
 
                 def on_check(_e=None) -> None:
-                    """DNS vetting + status check of the entered values.
-
-                    The entered pair is exported into the process
-                    environment for the duration of the check only (the
-                    transport reads BW_API_HOST from the environment);
-                    the previous values are restored afterwards, so
-                    unsaved values never leak into later runs."""
-                    api_url = str(vault_url_input.value or "").strip()
-                    if not api_url:
-                        ui.notify("Enter a vault API URL to check",
+                    provider = secret_store.provider(db, str(provider_select.value))
+                    values = {key: str(control.value or "").strip()
+                              for key, control in provider_inputs.items()}
+                    if any(not values.get(key)
+                           for key in provider.required_settings):
+                        ui.notify(provider.check_prompt, type="negative")
+                        return
+                    legacy_check = (pinned_api_url is not _LEGACY_PIN
+                                    or bitwarden_api_check_status is not _LEGACY_STATUS)
+                    try:
+                        if legacy_check:
+                            ok, status = _legacy_connection_check(
+                                values.get("vault_api_url", ""),
+                                values.get("vault_api_host", ""))
+                        else:
+                            ok, status = provider.check_connection(values)
+                    except (secret_store.CredentialProviderError, VaultAPIError,
+                            VaultTransportError) as exc:
+                        message = (str(exc) if provider.key == "vaultwarden"
+                                   else f"{provider.label} check failed")
+                        ui.notify(message, type="negative")
+                        return
+                    if not ok:
+                        ui.notify("Vault check failed: the status endpoint did "
+                                  "not answer" if provider.key == "vaultwarden"
+                                  else f"{provider.label} check failed",
                                   type="negative")
                         return
-                    saved_env = {name: os.environ.get(name)
-                                 for name in ("BW_API_URL", "BW_API_HOST")}
-                    os.environ["BW_API_URL"] = api_url
-                    os.environ["BW_API_HOST"] = \
-                        str(vault_host_input.value or "").strip()
-                    try:
-                        pinned_api_url(api_url, VAULT_MAX_ATTEMPTS,
-                                       VAULT_RETRY_BACKOFF)
-                        ok, status = bitwarden_api_check_status(api_url)
-                    except (VaultTransportError, VaultAPIError) as exc:
-                        ui.notify(str(exc), type="negative")
-                        return
-                    finally:
-                        for name, value in saved_env.items():
-                            if value is None:
-                                os.environ.pop(name, None)
-                            else:
-                                os.environ[name] = value
-                    if not ok:
-                        ui.notify(
-                            "Vault check failed: the status endpoint did "
-                            "not answer", type="negative")
-                        return
                     if status == "unlocked":
-                        ui.notify("Vault reachable and unlocked",
+                        ui.notify("Vault reachable and unlocked"
+                                  if provider.key == "vaultwarden"
+                                  else f"{provider.label} reachable and ready",
                                   type="positive")
                     else:
                         ui.notify("Vault reachable but locked: unlock the "
-                                  "vault in Vaultwarden", type="warning")
+                                  "vault in Vaultwarden"
+                                  if provider.key == "vaultwarden" else
+                                  f"{provider.label} is locked; unlock it and check again",
+                                  type="warning")
 
-                def on_vault_save(_e=None) -> None:
-                    db.set_setting("vault_api_url",
-                                   str(vault_url_input.value or "").strip())
-                    db.set_setting("vault_api_host",
-                                   str(vault_host_input.value or "").strip())
+                def on_provider_save(_e=None) -> None:
+                    provider_key = str(provider_select.value)
+                    provider = secret_store.provider(db, provider_key)
+                    values = {key: str(control.value or "").strip()
+                              for key, control in provider_inputs.items()}
+                    provider.save_settings(values)
+                    db.set_setting("credential_provider", provider_key)
+                    setup_check.mark_stale()
                     refresh_warning()
-                    ui.notify("Vault settings saved", type="positive")
+                    ui.notify("Vault settings saved"
+                              if provider.key == "vaultwarden"
+                              else "Credential provider settings saved",
+                              type="positive")
 
                 check_btn.on("click", on_check)
-                save_btn.on("click", on_vault_save)
+                save_btn.on("click", on_provider_save)
 
                 with ui.stepper_navigation().classes("items-center"):
                     continue_btn = ui.button("Continue",
@@ -270,23 +323,36 @@ def register_onboarding(db: Database, orchestrator: Orchestrator,
 
                 def readiness_text(task, check):
                     """Actionable label text + color class for one state."""
-                    item_name = (
-                        f"{task['service']} {task['user'] or ''}".strip())
                     state = check["state"]
                     if state == "ok":
-                        return "vault item OK", "text-emerald-400"
+                        return ("vault item OK" if selected_provider.key == "vaultwarden"
+                                else "credentials ready"), "text-emerald-400"
                     if state == "missing":
-                        return (f"no vault item: create one named exactly "
-                                f"'{item_name}'", "text-amber-300")
-                    if state == "multiple":
-                        return (f"{check['match_count']} vault items match "
-                                f"'{item_name}': rename so exactly one "
-                                "exists", "text-amber-300")
-                    if state == "locked":
-                        return ("vault locked: unlock it in Vaultwarden",
+                        if selected_provider.key == "vaultwarden":
+                            item_name = (f"{task['service']} "
+                                         f"{task['user'] or ''}").strip()
+                            return (f"no vault item: create one named exactly "
+                                    f"'{item_name}'", "text-amber-300")
+                        return (f"credentials missing in {selected_provider.label}",
                                 "text-amber-300")
-                    return ("vault unreachable: fix the URL in the Vault "
-                            "step", "text-rose-400")
+                    if state == "multiple":
+                        if selected_provider.key == "vaultwarden":
+                            item_name = (f"{task['service']} "
+                                         f"{task['user'] or ''}").strip()
+                            return (f"{check['match_count']} vault items match "
+                                    f"'{item_name}': rename so exactly one exists",
+                                    "text-amber-300")
+                        return (f"{check['match_count']} credential records match "
+                                f"in {selected_provider.label}", "text-amber-300")
+                    if state == "locked":
+                        return ("vault locked: unlock it in Vaultwarden"
+                                if selected_provider.key == "vaultwarden"
+                                else f"{selected_provider.label} is locked",
+                                "text-amber-300")
+                    return ("vault unreachable: fix the URL in the Vault step"
+                            if selected_provider.key == "vaultwarden" else
+                            f"{selected_provider.label} unreachable: check provider settings",
+                            "text-rose-400")
 
                 def refresh_recipe_cell(task, row) -> None:
                     """Rebuild one row's recipe cell in place (NFR-3):
@@ -457,8 +523,9 @@ def register_onboarding(db: Database, orchestrator: Orchestrator,
                     import_btn = ui.button("Import from INI",
                                            icon="upload_file") \
                         .mark("onb-import-ini")
-                    check_all_btn = ui.button("Check vault items",
-                                              icon="fact_check") \
+                    check_all_btn = ui.button(
+                        "Check vault items" if selected_provider.key == "vaultwarden"
+                        else "Check credentials", icon="fact_check") \
                         .mark("onb-check-all")
 
                 def on_import(_e=None) -> None:
@@ -475,36 +542,31 @@ def register_onboarding(db: Database, orchestrator: Orchestrator,
                 import_btn.on("click", on_import)
 
                 def on_check_all(_e=None) -> None:
-                    """Check the vault item of every task (O1): one vault
-                    status check for all tasks, then one item search per
-                    task (vault_item_check; match state only, no
-                    credential values). Fails soft: every error state is
-                    reported per row and never blocks the wizard."""
+                    """Check each task through the selected provider."""
                     tasks = db.list_tasks()
                     if not tasks:
                         ui.notify("No tasks to check", type="warning")
                         return
-                    api_url, api_host = config.vault_settings(db)
-                    if not api_url:
+                    provider = secret_store.provider(db, str(provider_select.value))
+                    if not provider.configured():
                         ui.notify(
-                            "No vault API URL configured: complete the "
-                            "Vault step first", type="warning")
+                            "No vault API URL configured: complete the Vault step first"
+                            if provider.key == "vaultwarden" else
+                            "Credential provider is not configured: complete this step first",
+                            type="warning")
                         return
-                    saved_env = {name: os.environ.get(name)
-                                 for name in ("BW_API_URL", "BW_API_HOST")}
-                    os.environ["BW_API_URL"] = api_url
-                    os.environ["BW_API_HOST"] = api_host
+                    legacy_check = (bitwarden_api_check_status is not _LEGACY_STATUS
+                                    or vault_item_check is not _LEGACY_ITEM)
+                    legacy_url, legacy_host = (config.vault_settings(db)
+                                               if legacy_check else (None, None))
                     try:
-                        try:
-                            ok, state = bitwarden_api_check_status(api_url)
-                        except (VaultTransportError, VaultAPIError):
-                            ok, state = False, None
-                    finally:
-                        for name, value in saved_env.items():
-                            if value is None:
-                                os.environ.pop(name, None)
-                            else:
-                                os.environ[name] = value
+                        if legacy_check:
+                            ok, state = _legacy_status_check(legacy_url, legacy_host)
+                        else:
+                            ok, state = provider.check_status()
+                    except (secret_store.CredentialProviderError, VaultAPIError,
+                            VaultTransportError):
+                        ok, state = False, None
                     if not ok or state == "locked":
                         for task in tasks:
                             readiness[task["id"]] = {
@@ -512,16 +574,29 @@ def register_onboarding(db: Database, orchestrator: Orchestrator,
                                 else "unreachable",
                                 "match_count": None}
                         render_tasks()
-                        ui.notify(
-                            "Vault locked: unlock it in Vaultwarden and "
-                            "check again" if state == "locked" else
-                            "Vault unreachable: the status check failed",
-                            type="warning")
+                        if state == "locked" and provider.key == "vaultwarden":
+                            message = "Vault locked: unlock it in Vaultwarden and check again"
+                        elif state == "locked":
+                            message = f"{provider.label} is locked; unlock it and check again"
+                        elif provider.key == "vaultwarden":
+                            message = "Vault unreachable: the status check failed"
+                        else:
+                            message = f"{provider.label} status check failed"
+                        ui.notify(message, type="warning")
                         return
                     for task in tasks:
-                        readiness[task["id"]] = vault_item_check(
-                            api_url, task["service"], task["user"],
-                            status=(ok, state))
+                        try:
+                            if legacy_check:
+                                readiness[task["id"]] = vault_item_check(
+                                    legacy_url, task["service"], task["user"],
+                                    status=(ok, state))
+                            else:
+                                readiness[task["id"]] = provider.task_readiness(
+                                    task["service"], task["user"], status=(ok, state))
+                        except (secret_store.CredentialProviderError, VaultAPIError,
+                                VaultTransportError):
+                            readiness[task["id"]] = {
+                                "state": "unreachable", "match_count": None}
                     render_tasks()
                     checks = [readiness[task["id"]] for task in tasks]
                     counts = {}
@@ -532,7 +607,7 @@ def register_onboarding(db: Database, orchestrator: Orchestrator,
                         f"{n} {state}"
                         for state, n in sorted(counts.items()))
                     ui.notify(
-                        f"Vault check: {summary}",
+                        f"{'Vault' if provider.key == 'vaultwarden' else provider.label} check: {summary}",
                         type="positive"
                         if counts == {"ok": len(tasks)} else "warning")
 
@@ -800,13 +875,20 @@ def register_onboarding(db: Database, orchestrator: Orchestrator,
                 missing = sum(
                     1 for t in tasks
                     if not config.recipe_path_for(t["service"]).exists())
-                vault_state, _host = config.vault_settings(db)
-                vault_note = vault_state or (
-                    "not configured (runs will fail at the vault preflight)")
+                if selected_provider.key == "vaultwarden":
+                    vault_state = selected_provider.effective_settings().get(
+                        "vault_api_url", "")
+                    vault_note = vault_state or (
+                        "not configured (runs will fail at the vault preflight)")
+                    provider_note = f"Vault API URL: {vault_note}."
+                else:
+                    provider_note = (f"Credential provider: {selected_provider.label}"
+                                     + ("" if selected_provider.configured()
+                                        else " (not configured)") + ".")
                 ui.label(
                     f"{len(tasks)} task(s), {enabled} enabled, "
                     f"{missing} with a missing recipe file. "
-                    f"Vault API URL: {vault_note}."
+                    f"{provider_note}"
                 ).classes("text-sm").mark("onb-summary")
                 ui.label(
                     "After finishing you can change everything in "

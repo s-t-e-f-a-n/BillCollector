@@ -40,7 +40,11 @@ class VaultAPIError(Exception):
         self.status = status
 
 
-def vault_request(method, url, payload=None, deadline=None):
+def _host_kwargs(host):
+    return {} if host is None else {"host": host}
+
+
+def vault_request(method, url, payload=None, deadline=None, *, host=None):
     """One vault HTTP request with the shared retry policy.
 
     Transient failures (transport errors, timeouts, 5xx) are retried; a 4xx
@@ -55,7 +59,11 @@ def vault_request(method, url, payload=None, deadline=None):
         if deadline is not None and time.monotonic() >= deadline:
             raise VaultAPIError("request aborted: deadline passed")
         try:
-            response = vault_http_request(method, url, payload, VAULT_TIMEOUT)
+            if host is None:
+                response = vault_http_request(method, url, payload, VAULT_TIMEOUT)
+            else:
+                response = vault_http_request(method, url, payload, VAULT_TIMEOUT,
+                                              host_override=host)
         except VaultTransportError as e:
             raise VaultAPIError(str(e)) from None
         except requests.exceptions.RequestException as e:
@@ -86,22 +94,22 @@ def vault_request(method, url, payload=None, deadline=None):
     raise VaultAPIError(f"Request failed after {VAULT_MAX_ATTEMPTS} attempts")
 
 
-def get_json(url, deadline=None):
+def get_json(url, deadline=None, *, host=None):
     """GET ``url`` and return the raw response body. Raises VaultAPIError.
 
     ``deadline`` (monotonic seconds, optional) is passed to
     :func:`vault_request` - the setup-check bound."""
     if deadline is None:
-        return vault_request("GET", url).text
-    return vault_request("GET", url, deadline=deadline).text
+        return vault_request("GET", url, **_host_kwargs(host)).text
+    return vault_request("GET", url, deadline=deadline, **_host_kwargs(host)).text
 
 
 # Get a vault item's TOTP. A 400 from the TOTP endpoint means the item has no
 # TOTP entry: an expected status, not a failure (the item is known to exist,
 # it was fetched directly above). Any other 4xx is a real failure.
-def get_totp(url):
+def get_totp(url, *, host=None):
     try:
-        return vault_request("GET", url).text
+        return vault_request("GET", url, **_host_kwargs(host)).text
     except VaultAPIError as e:
         if e.status == 400:
             logger.warning(f"No TOTP for this vault item, continuing without OTP: {e}")
@@ -110,16 +118,16 @@ def get_totp(url):
 
 
 # Check Bitwarden API status
-def bitwarden_api_check_status(url, deadline=None):
+def bitwarden_api_check_status(url, deadline=None, *, host=None):
     """Return (ok, status) for the vault: ok=False on a failed check,
     status in {"unlocked", "locked"} when the check itself succeeded.
 
     ``deadline`` (monotonic seconds, optional) bounds the status request -
     the setup-check use."""
     if deadline is None:
-        content = get_json(f"{url}/status")
+        content = get_json(f"{url}/status", **_host_kwargs(host))
     else:
-        content = get_json(f"{url}/status", deadline=deadline)
+        content = get_json(f"{url}/status", deadline=deadline, **_host_kwargs(host))
     logger.debug("Vault status request completed")
     if not is_json_property_value(content, "success", True):
         return False, None
@@ -159,7 +167,7 @@ def is_string_valid(string):
         return False
 
 
-def sync_vault(api_url, deadline=None):
+def sync_vault(api_url, deadline=None, *, host=None):
     """Force a resync of the local ``bw serve`` cache.
 
     ``POST {api_url}/sync?force=true`` (the README-documented form)
@@ -177,9 +185,10 @@ def sync_vault(api_url, deadline=None):
     url = f"{api_url}/sync?force=true"
     try:
         if deadline is None:
-            response = vault_request("POST", url, None)
+            response = vault_request("POST", url, None, **_host_kwargs(host))
         else:
-            response = vault_request("POST", url, None, deadline=deadline)
+            response = vault_request("POST", url, None, deadline=deadline,
+                                     **_host_kwargs(host))
     except (VaultAPIError, VaultTransportError) as e:
         status = getattr(e, "status", None)
         if status is not None:
@@ -218,7 +227,7 @@ def get_json_property_value(content, prop):
     return data.get(prop)
 
 
-def _search_exact_items(api_url, item_name, deadline=None):
+def _search_exact_items(api_url, item_name, deadline=None, *, host=None):
     """The vault items whose name equals ``item_name`` exactly.
 
     Shared by :func:`fetch_credentials` (which requires exactly one match)
@@ -234,9 +243,10 @@ def _search_exact_items(api_url, item_name, deadline=None):
         f"{api_url}/list/object/items?search={quote(item_name, safe='')}"
     try:
         if deadline is None:
-            payload = json.loads(get_json(search_url))
+            payload = json.loads(get_json(search_url, **_host_kwargs(host)))
         else:
-            payload = json.loads(get_json(search_url, deadline=deadline))
+            payload = json.loads(get_json(search_url, deadline=deadline,
+                                          **_host_kwargs(host)))
         items = payload["data"]["data"]
         if payload.get("success") is not True or not isinstance(items, list):
             raise ValueError
@@ -246,7 +256,7 @@ def _search_exact_items(api_url, item_name, deadline=None):
             if isinstance(item, dict) and item.get("name") == item_name]
 
 
-def vault_item_check(api_url, service, user, status=None, deadline=None):
+def vault_item_check(api_url, service, user, status=None, deadline=None, *, host=None):
     """Check whether the vault holds one task's portal item (O1).
 
     The readiness counterpart of :func:`fetch_credentials`: it reuses the
@@ -272,10 +282,10 @@ def vault_item_check(api_url, service, user, status=None, deadline=None):
     if status is None:
         try:
             if deadline is None:
-                status = bitwarden_api_check_status(api_url)
+                status = bitwarden_api_check_status(api_url, **_host_kwargs(host))
             else:
                 status = bitwarden_api_check_status(
-                    api_url, deadline=deadline)
+                    api_url, deadline=deadline, **_host_kwargs(host))
         except (VaultAPIError, VaultTransportError):
             return {"state": "unreachable", "match_count": None}
     ok, state = status
@@ -286,9 +296,10 @@ def vault_item_check(api_url, service, user, status=None, deadline=None):
     item_name = f"{service} {user}".strip()
     try:
         if deadline is None:
-            matches = _search_exact_items(api_url, item_name)
+            matches = _search_exact_items(api_url, item_name, **_host_kwargs(host))
         else:
-            matches = _search_exact_items(api_url, item_name, deadline=deadline)
+            matches = _search_exact_items(api_url, item_name, deadline=deadline,
+                                          **_host_kwargs(host))
     except VaultAPIError:
         return {"state": "unreachable", "match_count": None}
     if len(matches) == 1:
@@ -298,7 +309,7 @@ def vault_item_check(api_url, service, user, status=None, deadline=None):
     return {"state": "multiple", "match_count": len(matches)}
 
 
-def fetch_credentials(api_url, service, user):
+def fetch_credentials(api_url, service, user, *, host=None):
     """Resolve the portal credentials of one task from the vault.
 
     The item name is the name-based link ``<service> <user>`` (decision 7).
@@ -309,13 +320,13 @@ def fetch_credentials(api_url, service, user):
     """
     item_name = f"{service} {user}".strip()
     try:
-        matches = _search_exact_items(api_url, item_name)
+        matches = _search_exact_items(api_url, item_name, **_host_kwargs(host))
         if len(matches) != 1:
             raise VaultAPIError("Expected one exact vault item match")
         item_id = matches[0]["id"]
         if not isinstance(item_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", item_id):
             raise ValueError
-        item = get_json(f"{api_url}/object/item/{item_id}")
+        item = get_json(f"{api_url}/object/item/{item_id}", **_host_kwargs(host))
         detail = json.loads(item)
         if (detail.get("success") is not True or detail["data"].get("id") != item_id
                 or detail["data"].get("name") != item_name):
@@ -333,7 +344,7 @@ def fetch_credentials(api_url, service, user):
             urls.append(entry["uri"])
     except (ValueError, TypeError, KeyError, AttributeError):
         raise VaultAPIError("Invalid vault item response") from None
-    totp_item = get_totp(f"{api_url}/object/totp/{item_id}")
+    totp_item = get_totp(f"{api_url}/object/totp/{item_id}", **_host_kwargs(host))
     return {
         "item_id": item_id,
         "user": get_json_property_value(item, "data_login_username"),

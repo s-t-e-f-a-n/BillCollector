@@ -63,9 +63,13 @@ def pinned_api_url(url, attempts=3, backoff=2):
             time.sleep(backoff * attempt)
 
 
-def vault_http_request(method, url, payload, timeout):
+def vault_http_request(method, url, payload, timeout, *, host_override=None):
     targets, original_host = pinned_api_urls(url)
-    host = os.getenv("BW_API_HOST", "").strip() or original_host
+    configured_host = (os.getenv("BW_API_HOST", "") if host_override is None
+                       else host_override)
+    if not isinstance(configured_host, str):
+        raise VaultTransportError("invalid vault Host override")
+    host = configured_host.strip() or original_host
     # Host is an ASCII authority, not a free-form HTTP header value.
     if not host.isascii() or any(ord(character) <= 32 or ord(character) == 127 for character in host):
         raise VaultTransportError("Invalid vault API Host header")

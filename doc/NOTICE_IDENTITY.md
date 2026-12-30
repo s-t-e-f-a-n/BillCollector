@@ -44,7 +44,7 @@ applies. Do not use a query credential as an identity field.
 
 ## Revision rule: pdf-graph-v1
 
-The revision hashes the parsed PDF object graph with pypdf 6.21.2. It retains
+The revision hashes the parsed PDF object graph with pypdf 7.2.0. It retains
 page content, encoded streams, fonts, images, annotations, attachments, forms,
 XMP, document metadata and local destination targets. Original bytes are never
 rewritten. The following generation differences do not create a revision:

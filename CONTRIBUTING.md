@@ -77,8 +77,15 @@ shared interface (see [Shared interfaces](#shared-interfaces) below).
   values use scoped transport rather than process-wide environment mutation.
   Core maintainers own the generic contract; adapter-specific compatibility
   has a named maintainer. The deprecated batch path remains Vaultwarden-only
-  unless a new issue explicitly changes it. The current contract and its
-  H-1 amendment are tracked in
+  unless a new issue explicitly changes it. Public `check_status()` and
+  `check_connection()` results are closed to `(True, "ready")` for a healthy
+  usable provider, `(True, "locked")` for a reachable locked provider, and
+  `(False, None)` for an unconfigured or failed check. Any other result is a
+  contract violation and fails closed as a status-check failure. Vaultwarden's
+  low-level `unlocked` vocabulary is translated only at its adapter and legacy
+  boundaries. Every adapter must pass the shared conformance suite in
+  `tests/test_credential_provider_contract.py`. The current contract and its
+  H-1/H-2 amendments are tracked in
   [issue #88](https://github.com/s-t-e-f-a-n/BillCollector/issues/88).
 
 ### Pull requests

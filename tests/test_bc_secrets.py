@@ -69,7 +69,7 @@ class CredentialProviderTests(unittest.TestCase):
             with mock.patch.object(secret_store.vault, "bitwarden_api_check_status",
                                    return_value=(True, "unlocked")) as status:
                 self.assertEqual(self.provider.check_status(deadline=12.5),
-                                 (True, "unlocked"))
+                                 (True, "ready"))
                 status.assert_called_once_with(
                     "http://127.0.0.1:8080", deadline=12.5,
                     host="vault.internal")
@@ -77,10 +77,10 @@ class CredentialProviderTests(unittest.TestCase):
                 self.assertEqual(os.environ["BW_API_HOST"], "env.internal")
             with mock.patch.object(secret_store.vault, "bitwarden_api_check_status",
                                    return_value=(True, "unlocked")) as status:
-                self.provider.check_connection({
+                self.assertEqual(self.provider.check_connection({
                     "vault_api_url": "http://127.0.0.1:9090",
                     "vault_api_host": "other.internal",
-                })
+                }), (True, "ready"))
                 status.assert_called_once_with(
                     "http://127.0.0.1:9090", host="other.internal")
 

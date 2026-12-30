@@ -176,7 +176,7 @@ def run_setup_check(db: Database, service: str = "All",
         except (secret_store.CredentialProviderError, _vault.VaultAPIError,
                 VaultTransportError):
             ok, state = False, None
-        if ok and state == "unlocked":
+        if ok and (state == "unlocked" or state == "ready"):
             vault_state = "unlocked"
             checked_status = provider_status
         elif ok and state == "locked":
@@ -228,6 +228,8 @@ def run_setup_check(db: Database, service: str = "All",
             "task": f"{t['service']} / {t['user'] or '—'}",
             "vault": item_state,
             "match_count": match_count,
+            "missing": check.get("missing", []) if checked_status is not None else [],
+            "invalid": check.get("invalid", []) if checked_status is not None else [],
             "recipe": recipe_state,
             "login": login_state,
             "provider": selected_provider.key,
@@ -283,9 +285,13 @@ def local_refresh(db: Database) -> dict | None:
         if cached_row is None:
             item_state = cached["vault"]
             match_count = None
+            missing = []
+            invalid = []
         else:
             item_state = cached_row["vault"]
             match_count = cached_row["match_count"]
+            missing = cached_row.get("missing", [])
+            invalid = cached_row.get("invalid", [])
         recipe_state, login_state = _local_row_fields(t)
         rows.append({
             "id": t["id"],
@@ -294,6 +300,8 @@ def local_refresh(db: Database) -> dict | None:
             "task": f"{t['service']} / {t['user'] or '—'}",
             "vault": item_state,
             "match_count": match_count,
+            "missing": missing,
+            "invalid": invalid,
             "recipe": recipe_state,
             "login": login_state,
             "provider": cached.get("provider", "vaultwarden"),
@@ -453,6 +461,8 @@ def setup_provider_line(vault_state: str,
     """The panel's selected credential provider line."""
     label = "Vault" if provider_label == "Vaultwarden" else provider_label
     if vault_state == "unlocked":
+        if provider_label != "Vaultwarden":
+            return f"{label}: reachable and ready", "text-emerald-400"
         return f"{label}: reachable and unlocked", "text-emerald-400"
     if vault_state == "locked":
         return (f"{label}: locked — unlock it in {provider_label}",
@@ -500,6 +510,10 @@ def setup_provider_cell(row: dict) -> tuple[str, str]:
             return (f"credentials missing in {label}", "text-amber-300")
         return (f"{row['match_count']} credential records match in {label}",
                 "text-amber-300")
+    if state == "invalid":
+        fields = ", ".join(row.get("invalid", []))
+        return ("invalid required values" + (f": {fields}" if fields else ""),
+                "text-rose-400")
     if state == "locked":
         if label == "Vaultwarden":
             return "vault locked: unlock it in Vaultwarden", "text-amber-300"
@@ -561,7 +575,7 @@ def system_check_summary(result: dict) -> tuple[str, str]:
             issues += 1
         if row["login"] == "blocked":
             issues += 1
-        if (row["vault"] in ("missing", "multiple")
+        if (row["vault"] in ("missing", "multiple", "invalid")
                 and result["vault"] == "unlocked"):
             issues += 1
     if issues == 0:

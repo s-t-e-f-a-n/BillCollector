@@ -24,8 +24,11 @@
 #
 #   (Use your own uid/gid, or APP_UID/APP_GID from the root .env.)
 #
-#   apps/.env (mounted read-only) still carries the vault config
-#   (BW_API_URL); create it with `cp apps/.env.example apps/.env`.
+#   apps/.env (mounted read-only) carries host-side app configuration,
+#   including BW_API_URL and the optional YILY_READ_TOKEN. The daemon loads
+#   it directly; for this source-build stack, keep the file readable by the
+#   build-time APP_GID and inaccessible to others. The published image instead
+#   uses fixed UID/GID 1000. Create it with `cp apps/.env.example apps/.env`.
 #   Vaultwarden itself stays a prerequisite in its own compose stack; a
 #   vault running on the Docker host is reachable from the container as
 #   http://host.docker.internal:<port> (extra_hosts below).
@@ -83,8 +86,10 @@ services:
       # authenticated by the UI session (no noVNC ports are published).
       - "${BC_UI_PORT:-8766}:8000"
     volumes:
-      # Read-only app config; a missing file makes Docker create a
-      # directory, so `cp apps/.env.example apps/.env` before the first up.
+      # Read-only app config, including optional Yily host-side settings and
+      # PAT. The daemon loads it from this mount; do not put the PAT in the
+      # Compose root .env or map it into Compose environment metadata. A
+      # missing file makes Docker create a directory, so copy the example first.
       - ./apps/.env:/apps/.env:ro
       - ./apps/Downloads:/apps/Downloads
       - ./apps/db:/apps/db

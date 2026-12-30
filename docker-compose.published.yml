@@ -48,8 +48,12 @@ services:
       # authenticated by the UI session (no noVNC ports are published).
       - "${BC_UI_PORT:-8766}:8000"
     volumes:
-      # Read-only app config; a missing file makes Docker create a
-      # directory, so the installer creates it before the first up.
+      # Read-only app config, including optional Yily host-side settings and
+      # PAT. The daemon loads it from this mount; do not put the PAT in the
+      # Compose root .env or map it into Compose environment metadata. The
+      # published image runs as fixed UID/GID 1000; use group 1000 and mode
+      # 0640. A missing file makes Docker create a directory, so the installer
+      # creates it.
       - ./apps/.env:/apps/.env:ro
       - ./apps/Downloads:/apps/Downloads
       - ./apps/db:/apps/db

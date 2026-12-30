@@ -385,11 +385,11 @@ def _credential_preflight(task, db):
     selected = secret_store.provider(db)
     if not selected.configured():
         raise CredentialProviderError("credential provider is not configured")
-    ret, status = selected.check_status()
-    if not ret or status != "unlocked":
-        raise CredentialProviderError(
-            "credential provider is locked" if ret
-            else "credential provider status check failed")
+    ret, status = secret_store.canonical_status(selected.check_status())
+    if not ret:
+        raise CredentialProviderError("credential provider status check failed")
+    if status == "locked":
+        raise CredentialProviderError("credential provider is locked")
     return selected.fetch_credentials(task["service"], task["user"])
 
 

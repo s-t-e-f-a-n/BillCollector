@@ -19,6 +19,33 @@ class CredentialProviderError(VaultTransportError):
     """A bounded failure at the credential-provider boundary."""
 
 
+def canonical_status(result, *, legacy_unlocked=False):
+    """Validate public status, optionally translating legacy Vaultwarden."""
+    if not isinstance(result, tuple) or len(result) != 2:
+        raise CredentialProviderError(
+            "credential provider status check failed: invalid status response")
+    ok, state = result
+    if not isinstance(ok, bool):
+        raise CredentialProviderError(
+            "credential provider status check failed: invalid status response")
+    if legacy_unlocked and ok and state == "unlocked":
+        state = "ready"
+    if ok and state in ("ready", "locked"):
+        return True, state
+    if not ok and state is None:
+        return False, None
+    raise CredentialProviderError(
+        "credential provider status check failed: invalid status response")
+
+
+def vaultwarden_legacy_status(result):
+    """Translate canonical prechecked status to low-level Vaultwarden semantics."""
+    ok, state = canonical_status(result)
+    if not ok:
+        return False, None
+    return True, "unlocked" if state == "ready" else "locked"
+
+
 @dataclass(frozen=True)
 class SettingField:
     key: str
@@ -70,6 +97,15 @@ class Credentials:
 
 @runtime_checkable
 class CredentialProvider(Protocol):
+    """Provider-neutral credential access with a closed public status contract.
+
+    ``check_status()`` and ``check_connection()`` return only ``(True,
+    "ready")``, ``(True, "locked")``, or ``(False, None)``. Invalid or unknown
+    responses raise ``CredentialProviderError`` and fail closed as status-check
+    failures. Prechecked ``status`` passed to ``task_readiness()`` uses the same
+    canonical vocabulary.
+    """
+
     key: str
     label: str
     settings_fields: tuple[SettingField, ...]
@@ -166,12 +202,14 @@ class VaultwardenProvider:
     def _status(api_url: str, api_host: str, deadline=None):
         try:
             if deadline is None:
-                return vault.bitwarden_api_check_status(api_url, host=api_host)
-            return vault.bitwarden_api_check_status(api_url, deadline=deadline,
-                                                    host=api_host)
+                result = vault.bitwarden_api_check_status(api_url, host=api_host)
+            else:
+                result = vault.bitwarden_api_check_status(
+                    api_url, deadline=deadline, host=api_host)
         except (vault.VaultAPIError, VaultTransportError) as exc:
             raise CredentialProviderError(
                 str(exc) or "provider status check failed") from exc
+        return canonical_status(result, legacy_unlocked=True)
 
     def check_status(self, deadline: float | None = None):
         api_url, api_host = config.vault_settings(self.db)
@@ -192,6 +230,8 @@ class VaultwardenProvider:
         api_url, api_host = config.vault_settings(self.db)
         if not api_url:
             return {"state": "unreachable", "match_count": None}
+        if status is not None:
+            status = vaultwarden_legacy_status(status)
         try:
             return vault.vault_item_check(
                 api_url, service, user, status=status, deadline=deadline,

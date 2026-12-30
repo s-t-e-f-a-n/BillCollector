@@ -237,11 +237,14 @@ def register_onboarding(db: Database, orchestrator: Orchestrator,
                                     or bitwarden_api_check_status is not _LEGACY_STATUS)
                     try:
                         if legacy_check:
-                            ok, status = _legacy_connection_check(
+                            result = _legacy_connection_check(
                                 values.get("vault_api_url", ""),
                                 values.get("vault_api_host", ""))
+                            ok, status = secret_store.canonical_status(
+                                result, legacy_unlocked=True)
                         else:
-                            ok, status = provider.check_connection(values)
+                            ok, status = secret_store.canonical_status(
+                                provider.check_connection(values))
                     except (secret_store.CredentialProviderError, VaultAPIError,
                             VaultTransportError) as exc:
                         message = (str(exc) if provider.key == "vaultwarden"
@@ -254,7 +257,7 @@ def register_onboarding(db: Database, orchestrator: Orchestrator,
                                   else f"{provider.label} check failed",
                                   type="negative")
                         return
-                    if status != "locked":
+                    if status == "ready":
                         ui.notify("Vault reachable and unlocked"
                                   if provider.key == "vaultwarden"
                                   else f"{provider.label} reachable and ready",
@@ -596,13 +599,16 @@ def register_onboarding(db: Database, orchestrator: Orchestrator,
                                                if legacy_check else (None, None))
                     try:
                         if legacy_check:
-                            ok, state = _legacy_status_check(legacy_url, legacy_host)
+                            result = _legacy_status_check(legacy_url, legacy_host)
+                            ok, state = secret_store.canonical_status(
+                                result, legacy_unlocked=True)
                         else:
-                            ok, state = provider.check_status()
+                            ok, state = secret_store.canonical_status(
+                                provider.check_status())
                     except (secret_store.CredentialProviderError, VaultAPIError,
                             VaultTransportError):
                         ok, state = False, None
-                    if not ok or state == "locked":
+                    if not ok or state != "ready":
                         for task in tasks:
                             readiness[task["id"]] = {
                                 "state": "locked" if state == "locked"
@@ -624,7 +630,8 @@ def register_onboarding(db: Database, orchestrator: Orchestrator,
                             if legacy_check:
                                 readiness[task["id"]] = vault_item_check(
                                     legacy_url, task["service"], task["user"],
-                                    status=(ok, state))
+                                    status=secret_store.vaultwarden_legacy_status(
+                                        (ok, state)))
                             else:
                                 readiness[task["id"]] = provider.task_readiness(
                                     task["service"], task["user"], status=(ok, state))

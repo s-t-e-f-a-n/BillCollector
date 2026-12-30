@@ -319,10 +319,12 @@ class YilyProvider:
 
     def check_connection(self, values: Mapping[str, str],
                          deadline: float | None = None):
-        return self._connection(
-            str(values.get("yily_api_url") or "").strip(),
-            str(values.get("yily_environment_id") or "").strip(),
-            config.yily_token(), deadline)
+        url = str(values.get("yily_api_url") or "").strip()
+        environment_id = str(values.get("yily_environment_id") or "").strip()
+        token = config.yily_token()
+        if not url or not environment_id or not token:
+            return False, None
+        return self._connection(url, environment_id, token, deadline)
 
     def task_variable_names(self, service: str,
                             user: str) -> Mapping[str, str]:

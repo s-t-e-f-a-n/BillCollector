@@ -75,14 +75,17 @@ def _status_with_legacy(provider, db, deadline):
     if bitwarden_api_check_status is not _LEGACY_STATUS:
         api_url, _ = _config.vault_settings(db)
         if deadline is None:
-            return bitwarden_api_check_status(api_url)
-        return bitwarden_api_check_status(api_url, deadline=deadline)
-    return provider.check_status(deadline=deadline)
+            result = bitwarden_api_check_status(api_url)
+        else:
+            result = bitwarden_api_check_status(api_url, deadline=deadline)
+        return secret_store.canonical_status(result, legacy_unlocked=True)
+    return secret_store.canonical_status(provider.check_status(deadline=deadline))
 
 
 def _readiness_with_legacy(provider, db, service, user, status, deadline):
     if vault_item_check is not _LEGACY_ITEM:
         api_url, _ = _config.vault_settings(db)
+        status = secret_store.vaultwarden_legacy_status(status)
         if deadline is None:
             return vault_item_check(api_url, service, user, status=status)
         return vault_item_check(api_url, service, user, status=status,
@@ -176,9 +179,9 @@ def run_setup_check(db: Database, service: str = "All",
         except (secret_store.CredentialProviderError, _vault.VaultAPIError,
                 VaultTransportError):
             ok, state = False, None
-        if ok and (state == "unlocked" or state == "ready"):
+        if ok and state == "ready":
             vault_state = "unlocked"
-            checked_status = provider_status
+            checked_status = (True, "ready")
         elif ok and state == "locked":
             vault_state = "locked"
         else:

@@ -32,14 +32,14 @@ prerequisite is in [Prerequisites](PREREQUISITES.md)). Never expose
 Both paths share the same host setup: the data folders the container writes
 to and the `apps/.env` configuration.
 
-1. Create the data folders the container user (UID/GID 1000 by default, or your `APP_UID`/`APP_GID`) writes to - **before** the first `up`, because Docker would create a missing bind-mount folder root-owned, and the container could not write into it:
+1. Create the data folders the container user (published image: fixed UID/GID 1000; source build: `APP_UID`/`APP_GID`, default 1000) writes to - **before** the first `up`, because Docker would create a missing bind-mount folder root-owned, and the container could not write into it:
 
    ```bash
    mkdir -p apps/Downloads apps/db apps/data apps/browser/profiles apps/recipes
    sudo chown -R 1000:1000 apps/Downloads apps/db apps/data apps/browser apps/recipes
    ```
 
-   (Use your own uid/gid if you override `APP_UID`/`APP_GID` in the root `.env`.) The folders are the compose bind targets: downloads, the SQLite database, runtime data, per-task browser profiles, and the [user recipe overlay](CONFIGURATION.md#web-service-config) (it may stay empty: it only holds recipes you add or update yourself).
+   (For source builds, use your own uid/gid if you override `APP_UID`/`APP_GID` in the root `.env`; the published path keeps 1000.) The folders are the compose bind targets: downloads, the SQLite database, runtime data, per-task browser profiles, and the [user recipe overlay](CONFIGURATION.md#web-service-config) (it may stay empty: it only holds recipes you add or update yourself).
 
 2. Create the app configuration the container reads read-only at `/apps/.env` (a missing file makes Docker create a *directory* instead, which breaks the mount). The build-from-source path copies the example from the checkout; the published-image path fetches it:
 
@@ -50,9 +50,18 @@ to and the `apps/.env` configuration.
    curl -fsSL -o apps/.env https://raw.githubusercontent.com/s-t-e-f-a-n/BillCollector/main/apps/.env.example
    ```
 
-   and set `BW_API_URL` to the HTTP URL of your local `bw serve` API (e.g., `http://<local-ip>:8087`; it must resolve only to loopback/private addresses, HTTPS is refused). See [Vaultwarden and Bitwarden](CONFIGURATION.md#vaultwarden-and-bitwarden).
+   Restrict the file to its owner and the container group (default GID 1000):
 
-3. Optionally, create a root `.env` with the compose variables - all of them have defaults, the file is optional: `TZ` (daemon calendar dates and cron schedules, default `UTC`), `BC_UI_PORT` (published UI port, default `8766`), `NTFY_HOST` (push server for the ntfy notifications, default `https://ntfy.sh`), `NTFY_BASE_URL` (LAN-absolute deep links, with the bundled ntfy), `NTFY_TOKEN` (optional access token for an authenticated push server), `GITHUB_TOKEN` (optional fine-grained PAT that unlocks the recipe editor's Contribute / Push one-click PR flow), `APP_UID`/`APP_GID` (container user).
+   ```bash
+   sudo chgrp 1000 apps/.env
+   chmod 0640 apps/.env
+   ```
+
+   Published images run as fixed UID/GID 1000; the published installer rejects nondefault `APP_UID`/`APP_GID` values. Source builds may set build-time `APP_UID`/`APP_GID` and must use matching ownership and group permissions. The container reads the group-readable file; only its owner and members of that group can read it. Then set `BW_API_URL` to the HTTP URL of your local `bw serve` API (e.g., `http://<local-ip>:8087`; it must resolve only to loopback/private addresses, HTTPS is refused). See [Vaultwarden and Bitwarden](CONFIGURATION.md#vaultwarden-and-bitwarden).
+
+   When using an image release that includes Yily, add `YILY_READ_TOKEN` to this host-side file with a secure editor. Do not put the PAT in the project-root Compose `.env`; the mounted app config is read directly by the daemon. Set the Yily server URL and environment ID in onboarding or Settings. The installer does not prompt for the PAT.
+
+3. Optionally, create a root `.env` with the compose variables - all of them have defaults, the file is optional: `TZ` (daemon calendar dates and cron schedules, default `UTC`), `BC_UI_PORT` (published UI port, default `8766`), `NTFY_HOST` (push server for the ntfy notifications, default `https://ntfy.sh`), `NTFY_BASE_URL` (LAN-absolute deep links, with the bundled ntfy), `NTFY_TOKEN` (optional access token for an authenticated push server), `GITHUB_TOKEN` (optional fine-grained PAT that unlocks the recipe editor's Contribute / Push one-click PR flow), `APP_UID`/`APP_GID` (source-build container identity; the published image is fixed at 1000).
 
    Set `TZ=Europe/Zurich`, for example, to use local dates and schedules. Compose reads `TZ` from the shell first, then the root `.env`; an unset or empty value uses `UTC`. The image imposes no timezone. Compose passes its resolved value into the container, so `TZ` in `apps/.env` cannot override it. For direct Python execution, an exported `TZ` wins over `apps/.env`. With `docker run`, pass `--env TZ=Europe/Zurich` or mount `apps/.env` read-only at `/apps/.env`. Docker does not automatically forward the host shell's `TZ`. If neither runtime source sets `TZ`, the daemon uses `UTC`. Use an IANA name such as `Europe/Zurich`; an invalid zone stops startup. After changing the Compose setting, recreate the daemon with `docker compose up -d billcollector` and check the task schedules.
 
@@ -67,9 +76,9 @@ mkdir billcollector && cd billcollector
 curl -fsSL https://raw.githubusercontent.com/s-t-e-f-a-n/BillCollector/main/install_published_image.sh | bash
 ```
 
-It checks the host tools (docker with the compose v2 plugin, curl), asks for
-the container user's UID/GID (default `1000`) and the vault API URL
-(`BW_API_URL`), then starts the daemon (`docker compose up -d`) and waits for
+It checks the host tools (docker with the compose v2 plugin, curl), uses the fixed
+container UID/GID `1000` and asks for the vault API URL (`BW_API_URL`), then
+starts the daemon (`docker compose up -d`) and waits for
 `http://127.0.0.1:8766/_alive` (the published UI port is `BC_UI_PORT`,
 default `8766`). The image is pinned in the fetched compose file (override
 `BC_IMAGE` in a root `.env`); the published image tag follows the releases,
@@ -84,7 +93,7 @@ manual steps - what the installer runs - are below.
 ### Manual steps (what the installer runs)
 
 The one-command installer does all of the steps below in one go (host tool
-checks, the container UID/GID prompt, the data folders, `apps/.env` with
+checks, fixed-identity validation, the data folders, `apps/.env` with
 `BW_API_URL`, the seccomp profile and compose file fetch, `up -d`, the
 `/_alive` check) - the one-liner and its semantics are above. The manual
 steps are what it runs, for when you want each step visible. The [host
@@ -150,7 +159,7 @@ steps need.
    curl --fail --silent --show-error http://127.0.0.1:8766/_alive
    ```
 
-   The published image is built with the default container user (UID/GID 1000); give that identity ownership of the folders as in the [host setup](#host-setup-both-paths).
+   The published image is built with the default container user (UID/GID 1000); give that identity ownership of the folders as in the [host setup](#host-setup-both-paths). The published installer rejects nondefault `APP_UID`/`APP_GID` values because the prebuilt image identity cannot be changed at runtime.
 
 ## Prepare a fresh checkout
 
@@ -175,13 +184,21 @@ actual listening port is 8087. `127.0.0.1` inside the daemon container refers
 to that container. Set `BW_API_HOST` only if the API requires a different HTTP
 Host header; see [vault transport](vault_transport.md).
 
+Keep `apps/.env` readable only by its owner and the daemon's primary group:
+`sudo chgrp 1000 apps/.env && chmod 0640 apps/.env` (for this source-build path,
+substitute the build-time `APP_GID` if it differs from 1000). For Yily, add the
+read-only `YILY_READ_TOKEN` to this file with a secure editor; configure the Yily URL and
+environment ID in Settings. Compose mounts the file read-only and the daemon
+loads it directly, so the PAT does not need to be passed through Compose's
+root `.env` or `environment:` mapping.
+
 The default container UID/GID is `1000:1000`. Give that identity write access
 to the five new data directories (the fifth, `apps/recipes`, is the user
 recipe overlay and may stay empty) - the command is in the [host
 setup](#host-setup-both-paths) above.
 
-If you choose another UID/GID, set `APP_UID` and `APP_GID` in the root `.env`
-and use those values for ownership. Keep the application `apps/.env` distinct
+For a source build, if you choose another UID/GID, set `APP_UID` and `APP_GID`
+in the root `.env` and use those values for ownership. Keep the application `apps/.env` distinct
 from the optional root `.env`: the former configures the vault; the latter
 supplies Compose substitutions (the variables are listed in the [host
 setup](#host-setup-both-paths)). Do not copy the remote-deployment placeholders

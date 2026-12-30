@@ -45,6 +45,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Security
 
+- Published-image installation now enforces the prebuilt image's fixed 1000:1000 identity, restricts `apps/.env` to mode `0640` with the container group, refuses symlinked or non-regular config files, and documents host-side Yily read-PAT handling without Compose environment metadata (#88).
 - Credential placeholders are restricted to exact `fill` values (OTP also as an exact `press` key on Frame/Locator targets), `goto` defaults to public HTTPS destinations, and credential input fails closed unless the actual target frame origin matches a vault item URI by scheme, effective port and exact host or eTLD+1. Daemon and legacy validation/dispatch share these gates; public HTTP requires explicit opt-in and private-network rejection has no production opt-in (loopback fixtures use test-scoped policy injection).
 - Catalog updates require an explicit diff review with vault-host warnings and write-time hash revalidation; the default catalog is pinned to a reviewed commit SHA, startup seeding is limited to pinned catalogs, and contribution validation runs only app-owned code in a scrubbed environment. Service/path validation and profile deletion are confined to their configured roots.
 - The UI adds a one-time first-start setup token, exact Host and Origin/Referer checks, per-client login backoff, POST-only logout, and session-secret rotation on password changes and logout.

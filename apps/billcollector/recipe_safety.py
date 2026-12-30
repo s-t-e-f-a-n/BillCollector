@@ -215,8 +215,11 @@ def validate_control_words(recipe):
         arguments = entry.get('arguments')
         if not isinstance(arguments, list):
             continue
-        if name == 'download_filtered_rows':
-            from .filtered_rows import selectors
+        if name in {'download_filtered_rows', 'download_dialog_rows'}:
+            if name == 'download_dialog_rows':
+                from .dialog_rows import selectors
+            else:
+                from .filtered_rows import selectors
 
             for arg in arguments:
                 for selector in selectors(arg):

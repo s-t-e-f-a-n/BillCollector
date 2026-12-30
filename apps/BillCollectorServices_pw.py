@@ -222,6 +222,10 @@ def perform_actions(bcs):
     files_downloaded = []
     aborted = False
 
+    if "download_dialog_rows" in recipe_safety.recipe_method_names(bcs.yml):
+        logger.error("download_dialog_rows is unavailable in the legacy batch runner")
+        return files_downloaded, True
+
     bcs.egress_proxy = egress.EgressProxy()
     try:
         with sync_playwright() as p:
@@ -494,6 +498,9 @@ def process_step(bcs, step, collection_actions=None):
         if not method_name:
             fail_step(failure_record(None, category="other"))
             break # Stop the method chain (graceful failure).
+
+        if method_name == "download_dialog_rows":
+            raise StepAbortError("download_dialog_rows is unavailable in the legacy batch runner", page_state)
 
         # Special handling for "expect_download".
         if method_name == "expect_download":

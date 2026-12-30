@@ -11,6 +11,7 @@
 - **Pause and step in** - a run that fails pauses and asks for your help: solve the CAPTCHA, click the right element, repair the recipe in the editor, and resume.
 - **Recipe catalog + Contribute / Push** - verified maintainer and community recipes with run evidence; publish your own through the quality-gated one-click or copy-paste PR paths.
 - **Credential-provider contract** - Vaultwarden / Bitwarden remains the default adapter, with a provider-neutral interface for future credential providers; login data is fetched at run time and substituted into the browser session in memory.
+- **Optional Yily credential provider** - the daemon can read per-task credentials from Yily with a host-side read-only PAT; Vaultwarden remains the default.
 - **Manual tasks** - for portals that cannot be automated: a user-driven browser session over noVNC, with optional capture that trains a recipe proposal.
 - **Optional ntfy notifications** - opt-in pushes with deep links to the live session; run your own push server in the same stack if you like.
 - **Docker** - a reference Compose service with a pinned seccomp profile, and a one-command installer for the published image.

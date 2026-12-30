@@ -10,7 +10,7 @@ Playwright calls.
 Evidence: the dispatch loop in `apps/billcollector/runner.py`
 (`_process_step`), the reserved-method handlers in `runner.py` and
 `apps/billcollector/login.py`, the bounded collection actions in
-`apps/billcollector/collection.py`, the schema
+`apps/billcollector/collection.py` and `apps/billcollector/dialog_rows.py`, the schema
 `apps/recipes_playwright/recipe-pw-schema.yaml`, and the shipped recipes
 in `apps/recipes_playwright/`.
 
@@ -93,10 +93,10 @@ as `evaluate` re-opened the whole sync API.
 | Actions | `click`, `fill`, `press` (the `press` key is restricted to `Enter`, `Tab` and exact `{{OTP}}`) |
 | Page-level | `goto`, `close` |
 
-Nine method names are **reserved**: the runner intercepts them before
+Ten method names are **reserved**: the runner intercepts them before
 Playwright dispatch and they are never passed to the browser API:
 `login`, `wait_user`, `expect_download`, `click_until_absent`,
-`download_all`, `download_filtered_rows`, `replacement_calendar`, `bourse_direct`,
+`download_all`, `download_filtered_rows`, `download_dialog_rows`, `replacement_calendar`, `bourse_direct`,
 `bind_invoice_keys`. Their exact contracts are in section 3, [Bourse Direct
 adapter](BOURSE_DIRECT_ADAPTER.md) and [Replacement
 calendars](REPLACEMENT_CALENDARS.md). C3 validates calendar options with the
@@ -273,9 +273,8 @@ downloaded file goes through download tracking (sha256, per-task dedup,
 consumer hook). A nested-step failure pauses the run (reason
 `download_failed`) with a resume retry; cancel/timeout abort.
 
-Constraint: bounded collection actions (`click_until_absent`,
-`download_all`) cannot appear nested under `expect_download` or in
-login phases.
+Bounded collection actions require a top-level step. They cannot run
+under `expect_download` or in login phases.
 
 ### `click_until_absent` (bounded collection, PR #19)
 
@@ -325,6 +324,83 @@ basename fields, with no second date token. Qualify that filename
 convention on the portal before use. A missing or mismatched receipt
 stops the action without saving that row or automatically submitting
 again. Earlier keys remain available to an independent repeat.
+
+### `download_dialog_rows` (same-page invoice dialogs)
+
+Use one standalone, non-graceful daemon step. The legacy batch runner
+refuses this action. The action accepts one argument object. All fields
+in the table are required except `allow_repeated_filenames`.
+
+| Key | Value |
+|---|---|
+| `rows` | `{selector: CSS}` for the outer rows |
+| `row_key` | `{attribute: name}` for the key on each row itself |
+| `open` | `{selector: CSS}` for one native control inside each row |
+| `dialog` | `{selector: CSS}` for the active dialog on the same page, such as `dialog[open]` |
+| `items` | `{selector: CSS}` for the invoice controls inside the active dialog |
+| `item_key` | `{cell_selector: CSS}` for one descendant of each invoice control |
+| `close` | `{selector: CSS}` for one separate native control inside the active dialog |
+| `incremental` | `true` |
+| `max_rows`, `max_items` | Integers from 1 to 200. Both limits include known keys. `max_items` is the sum over all rows. |
+| `timeout_ms` | Total action budget in milliseconds, from 1 to 600000 |
+| `event_window_ms` | Milliseconds from 1 to 10000 and less than `timeout_ms` |
+| `allow_repeated_filenames` | Boolean, default `false`. Applies only to this action. |
+
+Use native CSS selectors. The runner applies the control-word gate to
+every selector and uses literal arguments.
+The step has no nested actions, recipe JavaScript, or `notice_identity`.
+
+The engine counts all matches. Rows, the active dialog, key cells, and
+controls need a rendered box with visible CSS visibility. Hidden matches
+fail. Each control must be a native button or input of type `button`
+or `submit`, or a link with an `href`. It must be enabled and outside
+any explicitly inert or ARIA-disabled ancestor. A trial click checks
+that the target is stable and can receive the native click. Preflight
+checks each opener and closer and performs this trial for every invoice
+control, including known ones.
+The active-dialog selector must match zero elements while closed.
+
+Preflight reads the complete ordered outer list. It opens and closes
+each offered dialog once and reads its complete ordered item list. Missing
+or duplicate keys, empty lists, unusable controls, list changes during
+preflight, and exceeded limits fail before the first invoice click.
+The engine then reopens only rows with pending invoices. It checks both
+lists before each invoice click and uses the exact selected control. If
+the dialog closes after a download, the engine reopens it when that row
+has another pending invoice. The reopened item list must match in full.
+If the dialog stays open, the engine closes it after the row.
+
+The row key comes from the named attribute. The item key comes from the
+key cell's text content. The engine trims both components and preserves
+case and Unicode form. Each trimmed component has a limit of 200 characters.
+The stored key is `data-bc-invoice-key=dialog-v1:` followed by compact JSON
+`[outer,inner]` with Unicode preserved. For example,
+`data-bc-invoice-key=dialog-v1:["offer-7","invoice-2"]`. The 512-character
+limit starts after `data-bc-invoice-key=` and includes `dialog-v1:` and
+the compact JSON with its escapes. Existing flat keys keep their encoding.
+
+Monitoring starts before the first inspection and ends after cleanup.
+An invoice click must produce exactly one download over its full event
+window. Open, reopen, close, and the interval after each click have a
+quiet window of `event_window_ms`. Any download event outside a click
+window fails the action. Choose a window that covers the page's expected
+download delay. Size `timeout_ms` for at least two inventory windows per
+offered row, including known rows, one after opening and one after closing.
+Browser actions and waits share the deadline. The engine reuses the
+synchronous persistence path once it accepts a download.
+New pages and main-frame navigation fail the action.
+
+A failure aborts the run without an operator pause and leaves earlier
+records committed. A later run inventories all dialogs again and can
+submit only keys without a committed record. On failure, the engine
+attempts to close its dialog within the remaining time and preserves the
+primary error. A completed all-known inventory needs zero invoice clicks and
+counts as `duplicates_only`.
+
+Downloads use the existing document gate and persistence path. With
+repeated filenames enabled, distinct content uses the normal collision
+suffix. Identical bytes under distinct keys produce duplicate audit
+rows and one publication.
 
 ### `download_all` (bounded collection, PR #19)
 

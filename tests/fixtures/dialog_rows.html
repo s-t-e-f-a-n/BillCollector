@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Synthetic invoice inventory</title>
+  <style>.invoice span { display: inline-block; min-width: 1em; min-height: 1em; }</style>
+</head>
+<body>
+  <section class="offer" data-reference="A"><button class="details">Invoices</button></section>
+  <section class="offer" data-reference="B"><button class="details">Invoices</button></section>
+  <dialog>
+    <div class="choices"></div>
+    <button class="dismiss">Done</button>
+  </dialog>
+<script>
+  const dialog = document.querySelector('dialog');
+  const choices = dialog.querySelector('.choices');
+  const fixture = window.fixture = {
+    offered: {A: ['01', '02'], B: ['01', '02']},
+    opens: [], clicks: [],
+    autoClose: true,
+    onOpen() {},
+    onClose() {},
+    onItem(group, item) { fixture.emit(group, item); },
+    emit(group, item) {
+      const link = document.createElement('a');
+      link.href = '/document?' + new URLSearchParams({group, item});
+      link.download = 'invoice.pdf';
+      document.body.append(link);
+      link.click();
+      link.remove();
+    },
+  };
+  for (const offer of document.querySelectorAll('.offer')) {
+    const group = offer.dataset.reference;
+    offer.querySelector('.details').onclick = () => {
+      fixture.opens.push(group);
+      choices.replaceChildren();
+      for (const item of fixture.offered[group]) {
+        const button = document.createElement('button');
+        const label = document.createElement('span');
+        label.textContent = item;
+        button.className = 'invoice';
+        button.append(label);
+        button.onclick = () => {
+          fixture.clicks.push([group, item]);
+          fixture.onItem(group, item);
+          if (fixture.autoClose) dialog.close();
+        };
+        choices.append(button);
+      }
+      dialog.showModal();
+      fixture.onOpen(group, dialog);
+    };
+  }
+  dialog.querySelector('.dismiss').onclick = () => {
+    fixture.onClose(dialog);
+    dialog.close();
+  };
+</script>
+</body>
+</html>

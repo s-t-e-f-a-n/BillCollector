@@ -110,10 +110,11 @@ MAX_STEP_ATTEMPTS = 3
 
 # Collection actions have bounded side effects. They execute once per recipe
 # step instead of inheriting the generic three-attempt replay loop. An
-# operator-driven resume starts a new, explicit invocation after inspection.
+# operator-driven resume starts a new invocation after inspection, except for
+# dialog invoice collection, which requires a separate run.
 _COLLECTION_METHODS = frozenset({
     "click_until_absent", "download_all", "replacement_calendar", "bourse_direct",
-    "bind_invoice_keys", "download_filtered_rows",
+    "bind_invoice_keys", "download_filtered_rows", "download_dialog_rows",
 })
 
 # Manual pause request (UI Pause button): the SIGUSR1 handler sets this
@@ -2001,6 +2002,7 @@ def transform_step_to_json(step):
             "click", "fill", "expect_download", "goto", "close",
             "content_frame", "first", "click_until_absent", "download_all",
             "replacement_calendar", "bourse_direct", "bind_invoice_keys", "download_filtered_rows",
+            "download_dialog_rows",
         ]:
             transformed_step["actions"] = transformed_step.get("actions", [])
             transformed_step["actions"].append({
@@ -2092,11 +2094,13 @@ def _process_step(bcs, step, collection_actions=None):
                     methods, method_index, method_name
                 )
                 validate_credential_arguments(method_name, arguments)
-                processed_args = arguments if method_name == "download_filtered_rows" else [
-                    process_argument(arg, bcs) for arg in arguments
-                ]
+                if method_name in {"download_filtered_rows", "download_dialog_rows"}:
+                    processed_args = arguments
+                else:
+                    processed_args = [process_argument(arg, bcs) for arg in arguments]
                 if previous_result is bcs.page and method_name not in (
-                        'bourse_direct', 'bind_invoice_keys', 'download_filtered_rows'):
+                        'bourse_direct', 'bind_invoice_keys', 'download_filtered_rows',
+                        'download_dialog_rows'):
                     raise ValueError(
                         f"{method_name} requires a locator prefix"
                     )
@@ -2217,9 +2221,10 @@ def _collection_actions(ctx, step=None):
 
     step_identity = step.get("notice_identity") if step else None
 
-    def save_download(download, *, source_key=None, identity=step_identity):
+    def save_download(download, *, source_key=None, identity=step_identity,
+                      allow_repeated_filenames=False):
         filename = str(download.suggested_filename)
-        if filename in collection_filenames and identity is None:
+        if filename in collection_filenames and identity is None and not allow_repeated_filenames:
             raise collection.CollectionError(
                 "collection produced a duplicate suggested filename"
             )
@@ -2304,11 +2309,30 @@ def _collection_actions(ctx, step=None):
             raise collection.CollectionError('adapter requires native final-session proof')
         return collect(ctx, getattr(ctx, 'bourse_direct_candidate', None), options, save_download)
 
+    def download_dialog_rows(_root, options):
+        from .dialog_rows import collect_dialog_rows
+
+        def save_dialog_download(document, *, source_key):
+            return save_download(
+                document, source_key=source_key, identity=None,
+                allow_repeated_filenames=options.get("allow_repeated_filenames", False),
+            )
+
+        ctx.collection_actions_ran += 1
+        records = collect_dialog_rows(
+            ctx.page, ctx.context, save_dialog_download, options,
+            ctx.db.known_source_keys(ctx.task["id"]),
+        )
+        if not records:
+            ctx.all_items_known = True
+        return records
+
     return {
         "bind_invoice_keys": bind_invoice_keys,
         "bourse_direct": bourse_direct,
         "click_until_absent": paginate,
         "download_all": download,
+        "download_dialog_rows": download_dialog_rows,
         "download_filtered_rows": download_filtered_rows,
         "replacement_calendar": replacement_calendar,
     }
@@ -2622,11 +2646,15 @@ def _execute_step_with_pause(ctx, step, service_name):
     beginning with a fresh attempt budget, after re-reading the recipe
     file, so a repair saved while paused is picked up; cancel and timeout
     abort the run with their terminal outcome. Graceful steps never pause
-    (their failure is recorded and the run continues)."""
+    (their failure is recorded and the run continues). Dialog invoice
+    collection failures abort the run and require a separate run to retry."""
     while True:
         try:
             return _execute_step(ctx, step)
         except StepAbortError as e:
+            # An uncertain invoice click may only be retried in a later run.
+            if "download_dialog_rows" in _collection_methods_in(step):
+                raise
             if e.page_state is not None:
                 step_action_json = e.page_state.locator_action
                 error = e.page_state.error_status

@@ -11,6 +11,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- Declarative `download_dialog_rows` with bounded same-page dialog inventory
+  and incremental composite invoice keys (issue #101).
 - Declarative `download_filtered_rows` with bounded native filter readiness,
   full-date incremental keys and original ZIP member verification (recipes #2).
 - Community profile: `CODE_OF_CONDUCT.md`, `SECURITY.md`, `ACCESSIBILITY.md`,

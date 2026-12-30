@@ -17,7 +17,8 @@ from .collection import CollectionError, DEFAULT_BIND_KEY_ATTRIBUTE
 
 _RESERVED = frozenset({'login', 'wait_user', 'expect_download',
                        'click_until_absent', 'download_all', 'replacement_calendar',
-                       'bourse_direct', 'bind_invoice_keys', 'download_filtered_rows'})
+                       'bourse_direct', 'bind_invoice_keys', 'download_filtered_rows',
+                       'download_dialog_rows'})
 _UNTIL = (('role', 'get_by_role'), ('test_id', 'get_by_test_id'),
           ('placeholder', 'get_by_placeholder'), ('label', 'get_by_label'),
           ('text', 'get_by_text'), ('selector', 'locator'))
@@ -310,6 +311,9 @@ def validate_method_recipe(recipe):
                     validate_options(options)
                 if name == 'download_filtered_rows':
                     from .filtered_rows import validate_options
+                    validate_options(arguments[0] if len(arguments) == 1 else None)
+                if name == 'download_dialog_rows':
+                    from .dialog_rows import validate_options
                     validate_options(arguments[0] if len(arguments) == 1 else None)
                 if name == 'bind_invoice_keys':
                     _validate_bind_invoice_keys(arguments)

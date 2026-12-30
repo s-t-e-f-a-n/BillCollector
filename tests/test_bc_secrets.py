@@ -45,7 +45,7 @@ class CredentialProviderTests(unittest.TestCase):
     def test_registry_and_default(self):
         self.assertEqual(secret_store.provider_key(None), "vaultwarden")
         self.assertEqual(secret_store.provider_choices(),
-                         {"vaultwarden": "Vaultwarden"})
+                         {"vaultwarden": "Vaultwarden", "yily": "Yily"})
         self.assertIsInstance(secret_store.provider(self.db), VaultwardenProvider)
         self.assertEqual(config.DEFAULT_SETTINGS["credential_provider"], "vaultwarden")
         with self.assertRaises(ValueError):

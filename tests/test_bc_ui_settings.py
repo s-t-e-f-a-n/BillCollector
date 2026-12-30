@@ -310,6 +310,33 @@ async def test_vault_fields_round_trip_and_allow_empty(user, testdb):
     assert _field(user, "vault_api_host").value == "vault.local"
 
 
+async def test_yily_settings_are_provider_scoped_and_task_names_are_copyable(
+        user, testdb):
+    """Yily fields and complete names appear without replacing Vaultwarden."""
+    from billcollector.yily import variable_names
+
+    testdb.set_setting("vault_api_url", VAULT_URL)
+    task_id = testdb.create_task("Bank Exact", "User Exact", enabled=True)
+    await _login(user, testdb)
+    await user.open("/settings")
+
+    _field(user, "credential_provider").value = "yily"
+    _field(user, "yily_api_url").value = "https://yily.example"
+    _field(user, "yily_environment_id").value = "ENV0123456789ab"
+    names = variable_names("Bank Exact", "User Exact")
+    for field_name, name in names.items():
+        (control,) = user.find(
+            marker=f"set-yily-name-{task_id}-{field_name}").elements
+        assert control.value == name
+
+    user.find(marker="set-save-vault").click()
+    assert testdb.get_setting("credential_provider") == "yily"
+    assert testdb.get_setting("yily_api_url") == "https://yily.example"
+    assert testdb.get_setting("yily_environment_id") == "ENV0123456789ab"
+    assert testdb.get_setting("vault_api_url") == VAULT_URL
+    assert user.notify.contains("Settings saved")
+
+
 async def test_password_change_rejects_the_old_and_accepts_the_new(
         user, testdb, monkeypatch):
     """The change form (its own action, not the single Save) writes the

@@ -209,6 +209,27 @@ def llm_settings(db, *, url=None, model=None) -> dict:
     }
 
 
+def yily_settings(db) -> tuple[str, str]:
+    """Effective Yily ``(server URL, environment ID)`` settings.
+
+    Explicit Settings values take precedence over host-side environment
+    configuration. The read PAT is deliberately excluded from Settings.
+    """
+    def resolve(key: str, env_name: str) -> str:
+        value = db.get_setting(key)
+        if value is not None and str(value).strip():
+            return str(value).strip()
+        return str(os.environ.get(env_name) or "").strip()
+
+    return (resolve("yily_api_url", "YILY_API_URL"),
+            resolve("yily_environment_id", "YILY_ENVIRONMENT_ID"))
+
+
+def yily_token() -> str:
+    """Return the host-only Yily read PAT without persisting it in Settings."""
+    return str(os.environ.get("YILY_READ_TOKEN") or "")
+
+
 def chromium_args() -> list[str]:
     """Additional Chromium launch arguments, space-separated, from BC_CHROMIUM_ARGS.
 

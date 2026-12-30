@@ -1,9 +1,9 @@
-"""Credential-provider contract and the Vaultwarden adapter.
+"""Credential-provider contract and its credential-store adapters.
 
 Application and UI code depend on :class:`CredentialProvider`, not on a
-provider's HTTP API or naming convention. Vaultwarden is the only registered
-adapter in this change and remains the default. The contract is global to the
-daemon; task identity remains the exact stored ``(service, user)`` pair.
+provider's HTTP API or naming convention. Vaultwarden remains the default;
+Yily is an optional read-only adapter for daemon runs. The contract is global
+to the daemon; task identity remains the exact stored ``(service, user)`` pair.
 """
 
 from __future__ import annotations
@@ -87,6 +87,8 @@ class CredentialProvider(Protocol):
                          deadline: float | None = None): ...
     def task_readiness(self, service: str, user: str, status=None,
                        deadline: float | None = None) -> dict: ...
+    def task_variable_names(self, service: str,
+                            user: str) -> Mapping[str, str]: ...
     def fetch_credentials(self, service: str, user: str) -> Credentials: ...
     def fresh_totp(self, service: str, user: str,
                    credentials: Credentials | None = None) -> str | None: ...
@@ -197,6 +199,10 @@ class VaultwardenProvider:
         except (vault.VaultAPIError, VaultTransportError) as exc:
             raise CredentialProviderError("task readiness check failed") from exc
 
+    def task_variable_names(self, service: str,
+                            user: str) -> Mapping[str, str]:
+        return {}
+
     def fetch_credentials(self, service: str, user: str) -> Credentials:
         api_url, api_host = config.vault_settings(self.db)
         if not api_url:
@@ -235,7 +241,15 @@ class VaultwardenProvider:
         return vault.sync_vault(api_url, deadline=deadline, host=api_host)
 
 
-PROVIDER_TYPES = {VaultwardenProvider.key: VaultwardenProvider}
+# The adapter imports this module's contract types, so load it after the
+# contract and Vaultwarden adapter are fully defined.
+from .yily import YilyProvider  # noqa: E402
+
+
+PROVIDER_TYPES = {
+    VaultwardenProvider.key: VaultwardenProvider,
+    YilyProvider.key: YilyProvider,
+}
 
 
 def provider_key(db) -> str:

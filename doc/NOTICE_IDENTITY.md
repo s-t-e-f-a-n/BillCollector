@@ -44,7 +44,7 @@ applies. Do not use a query credential as an identity field.
 
 ## Revision rule: pdf-graph-v1
 
-The revision hashes the parsed PDF object graph with pypdf 6.21.2. It retains
+The revision hashes the parsed PDF object graph with pypdf 7.2.0. It retains
 page content, encoded streams, fonts, images, annotations, attachments, forms,
 XMP, document metadata and local destination targets. Original bytes are never
 rewritten. The following generation differences do not create a revision:
@@ -62,6 +62,20 @@ creates another revision. Recompression, XMP timestamp changes or a different
 object-sharing layout can conservatively create another revision. This is not
 a claim that all visually equivalent PDFs deduplicate. Changing this rule needs
 a new fingerprint version and fresh acceptance evidence.
+
+### Parser compatibility acceptance (issue #38 / PR #102)
+
+The `pdf-graph-v1` rule remains unchanged when moving from pypdf 6.21.2 or
+6.21.4 to 7.2.0. Fixed synthetic corpora written by each of 6.21.2, 6.21.4,
+and 7.2.0 were read by each of those versions; all nine expected digests
+matched. Metadata-only generations and generated destination aliases
+deduplicated, while target, content, and attachment corrections remained
+distinct. `tests/test_notice_pypdf_compatibility.py` pins those values with
+the installed writer. This covers the tested graph shapes, not every real-world
+PDF or future parser version. A change to retained graph values still requires
+a new fingerprint version and fresh acceptance evidence. The contract decision
+is linked to [issue #38](https://github.com/s-t-e-f-a-n/BillCollector/issues/38)
+and [PR #102](https://github.com/s-t-e-f-a-n/BillCollector/pull/102).
 
 A new source or revision publishes its untouched original through the existing
 consumer path. An unchanged revision points to the first original and does not

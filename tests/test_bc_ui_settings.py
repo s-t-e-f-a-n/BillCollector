@@ -34,7 +34,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "apps"))
 
-from billcollector import catalog  # noqa: E402
+from billcollector import catalog, pacing  # noqa: E402
 from billcollector.db import Database  # noqa: E402
 from billcollector.ui import auth  # noqa: E402
 from billcollector.ui import settings as ui_settings  # noqa: E402
@@ -51,6 +51,8 @@ TEXT_FIELDS = (
     ("pause_deadline_seconds", "2700", "2700"),
     ("manual_session_deadline_seconds", "7200", "7200"),
     ("max_concurrency", "2", "2"),
+    ("bourse_direct_login_interval_seconds", "90", "90"),
+    ("bourse_direct_document_interval_seconds", "5.0001", "5.001"),
     ("display_start", "101", "101"),
     ("download_dir", "/data/downloads", "/data/downloads"),
     ("ui_base_url", "http://10.0.0.5:8000", "http://10.0.0.5:8000"),
@@ -65,6 +67,8 @@ TAB_OF = {
     "pause_deadline_seconds": "general",
     "manual_session_deadline_seconds": "general",
     "max_concurrency": "general",
+    "bourse_direct_login_interval_seconds": "general",
+    "bourse_direct_document_interval_seconds": "general",
     "vault_api_url": "vault",
     "vault_api_host": "vault",
     "download_dir": "vault",
@@ -151,7 +155,7 @@ async def test_tab_save_writes_the_field_and_round_trips(
     assert user.notify.contains("Settings saved")
 
     await user.open("/settings")  # reload: the value comes from the table
-    assert _field(user, key).value == new_value
+    assert _field(user, key).value == stored
 
 
 async def test_invalid_values_write_nothing_and_name_the_keys(user, testdb):
@@ -171,6 +175,48 @@ async def test_invalid_values_write_nothing_and_name_the_keys(user, testdb):
     assert testdb.get_setting("pause_deadline_seconds") == "1800"
     assert testdb.get_setting("max_concurrency") == "1"
     assert testdb.get_setting("ntfy_topic") == ""
+
+
+async def test_pacing_fields_use_environment_fallback(user, testdb, monkeypatch):
+    monkeypatch.setenv(pacing.ENV_KEYS["login"], "90")
+    monkeypatch.setenv(pacing.ENV_KEYS["document"], "7.5")
+    await _login(user, testdb)
+    await user.open("/settings")
+
+    assert _field(user, pacing.SETTING_KEYS["login"]).value == "90"
+    assert _field(user, pacing.SETTING_KEYS["document"]).value == "7.5"
+
+
+async def test_pacing_settings_override_environment(user, testdb, monkeypatch):
+    monkeypatch.setenv(pacing.ENV_KEYS["login"], "90")
+    testdb.set_setting(pacing.SETTING_KEYS["login"], "120")
+    await _login(user, testdb)
+    await user.open("/settings")
+
+    assert _field(user, pacing.SETTING_KEYS["login"]).value == "120"
+
+
+async def test_pacing_floor_rejects_the_whole_general_tab(user, testdb):
+    await _login(user, testdb)
+    await user.open("/settings")
+
+    _field(user, "ntfy_topic").value = "must-not-save"
+    _field(user, pacing.SETTING_KEYS["login"]).value = "59"
+    _field(user, pacing.SETTING_KEYS["document"]).value = "4.9"
+    user.find(marker="set-save-general").click()
+
+    assert user.notify.contains(pacing.SETTING_KEYS["login"])
+    assert user.notify.contains(pacing.SETTING_KEYS["document"])
+    assert testdb.get_setting("ntfy_topic") == ""
+    assert testdb.get_setting(pacing.SETTING_KEYS["login"]) is None
+    assert testdb.get_setting(pacing.SETTING_KEYS["document"]) is None
+
+    _field(user, pacing.SETTING_KEYS["login"]).value = "60"
+    _field(user, pacing.SETTING_KEYS["document"]).value = "5"
+    user.find(marker="set-save-general").click()
+    assert testdb.get_setting(pacing.SETTING_KEYS["login"]) == "60"
+    assert testdb.get_setting(pacing.SETTING_KEYS["document"]) == "5"
+    assert testdb.get_setting("ntfy_topic") == "must-not-save"
 
 
 async def test_valid_save_after_fixing_the_field(user, testdb):

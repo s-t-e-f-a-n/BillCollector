@@ -56,7 +56,7 @@ from datetime import datetime
 from fastapi import Request
 from nicegui import ui
 
-from .. import catalog, config
+from .. import catalog, config, pacing
 from .. import secrets as secret_store
 from ..db import Database
 from .auth import (
@@ -92,6 +92,10 @@ FIELDS = (
      "it (needs attention)."),
     ("max_concurrency", "Max concurrency", "int",
      "Takes effect on the next daemon start."),
+    (pacing.SETTING_KEYS["login"], "Bourse Direct login interval (seconds)",
+     "login_interval", "Minimum 60; shared by every task for this provider."),
+    (pacing.SETTING_KEYS["document"], "Bourse Direct document interval (seconds)",
+     "document_interval", "Minimum 5; shared by every task for this provider."),
     ("display_start", "Display start", "int", ""),
     ("download_dir", "Download directory", "text", ""),
     ("llm_url", "LLM base URL", "optional_text",
@@ -135,7 +139,8 @@ TAB_LABELS = {key: label for key, label, _icon in TABS}
 # directly by the Catalog tab's Save, not listed here).
 TAB_FIELDS = {
     "general": ("ntfy_topic", "ui_base_url", "pause_deadline_seconds",
-                "manual_session_deadline_seconds", "max_concurrency"),
+                "manual_session_deadline_seconds", "max_concurrency",
+                pacing.SETTING_KEYS["login"], pacing.SETTING_KEYS["document"]),
     "vault": ("credential_provider", "vault_api_url", "vault_api_host",
               "download_dir"),
     "catalog": ("recipe_catalog_url", "recipe_contribute_repo"),
@@ -183,6 +188,8 @@ def _validate(key: str, kind: str, value):
         if text in {"", "0", "false", "no", "off"}:
             return "false"
         return None
+    if kind in {"login_interval", "document_interval"}:
+        return pacing.normalize_interval(kind.removesuffix("_interval"), value)
     if kind == "int":
         try:
             number = int(str(value).strip())
@@ -374,6 +381,20 @@ def register_settings(db: Database) -> None:
                                 controls[key] = field_row(
                                     label, k, kind, hint,
                                     restart=key in RESTART_FIELDS)
+                    with ui.card().classes("w-full"):
+                        ui.label("Bourse Direct request pacing").classes("text-subtitle1")
+                        ui.label(
+                            "Shared by all tasks for this provider. The first protected "
+                            "request waits a full interval; changes apply at the next dispatch."
+                        ).classes("text-xs text-slate-400")
+                        with ui.column().classes("w-full gap-4"):
+                            for key, clock_kind in (
+                                    (pacing.SETTING_KEYS["login"], "login"),
+                                    (pacing.SETTING_KEYS["document"], "document")):
+                                k, label, kind, hint = _field_spec(key)
+                                controls[key] = field_row(
+                                    label, k, kind, hint,
+                                    current=pacing.interval_display(db, clock_kind))
                     tab_save_row("general")
 
             # ---- Vault & Delivery ----------------------------------------

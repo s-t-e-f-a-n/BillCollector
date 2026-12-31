@@ -275,6 +275,12 @@ class ManualEgress:
             self._pw.stop()
             raise
 
+    @property
+    def playwright(self):
+        """The session's Playwright instance: the sync API allows only one
+        per thread, so the trace capture attaches through this one."""
+        return self._pw
+
     def pump(self):
         """Process pending CDP events, including the paste-only clear hook."""
         for page in self.context.pages:

@@ -1179,7 +1179,8 @@ class _ManualCapture:
         self._pages = []        # attached pages
         self._pending_pages = []  # new pages queued by the loop thread
         self._last_urls = {}    # id(page) -> last seen URL
-        self._pw = None         # the playwright instance (None until attach)
+        self._pw = None         # the shared playwright (None until attach)
+        self._browser = None    # this capture's own CDP connection
         self._cdp_downloads = None  # the independent CDP download listener
         self._started = False
         self._started_at = None
@@ -1284,8 +1285,12 @@ class _ManualCapture:
                 continue
         return None
 
-    def start(self, port):
+    def start(self, port, playwright):
         """One-shot CDP attach (main thread only).
+
+        ``playwright`` is the instance the session's egress barrier already
+        runs: a second sync instance cannot start in the same thread. The
+        capture opens and closes only its own connection on it.
 
         Raises RuntimeError with a clean message (no values, no internals)
         when the attach is impossible; the control action reports it and
@@ -1293,7 +1298,7 @@ class _ManualCapture:
         """
         if self._pw is not None:
             raise RuntimeError("capture is already started for this session")
-        pw = sync_playwright().start()
+        browser = None
         try:
             # no_defaults: Playwright skips its own
             # Browser.setDownloadBehavior (which would redirect downloads to a
@@ -1302,7 +1307,7 @@ class _ManualCapture:
             # Chrome then honors the profile's download.default_directory (the
             # staging dir) for the file, and the download URL/name is captured
             # by our own CDP session (see _CdpDownloadEvents, started below).
-            browser = pw.chromium.connect_over_cdp(
+            browser = playwright.chromium.connect_over_cdp(
                 f"http://127.0.0.1:{int(port)}", no_defaults=True)
             context = browser.contexts[0]
             context.clear_permissions()
@@ -1313,17 +1318,18 @@ class _ManualCapture:
         except RunInterrupted:
             raise
         except IndexError:
-            self._stop_pw(pw)
+            self._disconnect(browser)
             raise RuntimeError(
                 "no browser context in the session browser") from None
         except Exception:
-            self._stop_pw(pw)
+            self._disconnect(browser)
             raise RuntimeError(
                 "CDP attach to the session browser failed") from None
         with self._lock:
             self._started = True
             self._started_at = now()
-        self._pw = pw
+        self._pw = playwright
+        self._browser = browser
         # The independent CDP session that captures the download URL/name. A
         # failed listener must not break the (already successful) attach: the
         # file still lands in staging and is tracked by the watcher, only the
@@ -1384,10 +1390,10 @@ class _ManualCapture:
         self._cdp_downloads = None
         if listener is not None:
             listener.stop()
-        pw = self._pw
+        browser = self._browser
+        self._browser = None
         self._pw = None
-        if pw is not None:
-            self._stop_pw(pw)
+        self._disconnect(browser)
         self.flush_trace()
 
     def download_url_for(self, filename):
@@ -1406,9 +1412,12 @@ class _ManualCapture:
     # -- internals -----------------------------------------------------
 
     @staticmethod
-    def _stop_pw(pw):
+    def _disconnect(browser):
+        """Close the CDP connection; the session browser keeps running."""
+        if browser is None:
+            return
         try:
-            pw.stop()
+            browser.close()
         except Exception:
             pass
 
@@ -1770,7 +1779,7 @@ def _run_manual_session(task, db, run_id, display_number, debug, api_url,
         hold's handler map. A second call fails with a clean error (the
         capture is never re-attached mid-session); a failed attach leaves
         the session running without capture."""
-        capture.start(cdp_port)
+        capture.start(cdp_port, manual_egress.playwright)
         handlers.update(make_capture_action_handlers(capture))
         return {"capture": True}
 

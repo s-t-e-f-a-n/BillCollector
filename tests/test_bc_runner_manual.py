@@ -1182,13 +1182,13 @@ class _FakeCdpBrowserType:
             raise pw.attach_error
         pw.endpoint = endpoint
         pw.no_defaults = no_defaults
-        return _FakeCdpBrowser(pw.context)
+        return _FakeCdpBrowser(pw)
 
 
 class _FakeCdpPlaywright:
-    """A stand-in for ``sync_playwright()``'s CDP attach path (the
-    live attach is covered by Validation step 2). ``stop_error`` makes
-    ``stop`` raise (3e: the CDP teardown against a dead session
+    """A stand-in for the session's shared Playwright (the live attach is
+    covered by ``test_bc_manual_capture_live.py``). ``stop_error`` makes
+    the disconnect raise (3e: the CDP teardown against a dead session
     browser)."""
 
     def __init__(self, context=None, attach_error=None, stop_error=None):
@@ -1201,19 +1201,17 @@ class _FakeCdpPlaywright:
         self.stop_calls = 0
         self.chromium = _FakeCdpBrowserType(self)
 
-    def start(self):
-        return self
-
-    def stop(self):
-        self.stop_calls += 1
-        if self.stop_error is not None:
-            raise self.stop_error
-        self.stopped = True
-
 
 class _FakeCdpBrowser:
-    def __init__(self, context):
-        self.contexts = [context]
+    def __init__(self, pw):
+        self._pw = pw
+        self.contexts = [pw.context]
+
+    def close(self):
+        self._pw.stop_calls += 1
+        if self._pw.stop_error is not None:
+            raise self._pw.stop_error
+        self._pw.stopped = True
 
 
 class CaptureInstallerTests(unittest.TestCase):
@@ -1398,7 +1396,7 @@ class CapturePlumbingTests(unittest.TestCase):
     def test_one_shot_guard(self):
         self.capture._pw = object()
         with self.assertRaises(RuntimeError) as ctx:
-            self.capture.start(9222)
+            self.capture.start(9222, mock.Mock())
         self.assertIn("already started", str(ctx.exception))
         self.assertTrue(self.capture.active)
 
@@ -1598,8 +1596,8 @@ class CaptureSessionTests(unittest.TestCase):
                                       self.xclip_calls)), \
                 mock.patch.object(display, "start_display_stack",
                                   return_value=[]), \
-                mock.patch.object(runner, "sync_playwright",
-                                  side_effect=lambda: fake_pw), \
+                mock.patch.object(self.manual_type.return_value,
+                                  "playwright", fake_pw), \
                 mock.patch.object(runner, "scan_elements",
                                   return_value=[]):
             return runner.run_task(self.task_id)
@@ -1724,9 +1722,9 @@ class CaptureSessionTests(unittest.TestCase):
                                   "events": [], "live_yaml": "",
                                   "graceful_next": False})
         self.assertIsInstance(resume, dict)
-        # The half-started playwright instance was stopped, the trace
+        # Nothing was connected, so nothing is closed; the trace is
         # written as uncaptured (an empty phase B record).
-        self.assertTrue(fake_pw.stopped)
+        self.assertFalse(fake_pw.stopped)
         payload = json.loads(
             (config.RUN_DIR / "1" / "capture_trace.json")
             .read_text(encoding="utf-8"))
@@ -1915,8 +1913,8 @@ class TrainerHookTests(unittest.TestCase):
                                       self.xclip_calls)), \
                 mock.patch.object(display, "start_display_stack",
                                   return_value=[]), \
-                mock.patch.object(runner, "sync_playwright",
-                                  side_effect=lambda: fake_pw), \
+                mock.patch.object(self.manual_type.return_value,
+                                  "playwright", fake_pw), \
                 mock.patch.object(runner, "scan_elements",
                                   return_value=[]), \
                 mock.patch.object(runner, "_ManualCapture",
@@ -2333,8 +2331,8 @@ class CaptureFreezeAndReviewFlowTests(unittest.TestCase):
 
         orig_start = runner._ManualCapture.start
 
-        def start_with_events(cap_self, port):
-            orig_start(cap_self, port)
+        def start_with_events(cap_self, port, playwright):
+            orig_start(cap_self, port, playwright)
             cap_self.pump()
             cap_self._on_console(click_msg)
             cap_self._record_download("https://portal.example/july.pdf", "july.pdf")
@@ -2373,7 +2371,7 @@ class CaptureFreezeAndReviewFlowTests(unittest.TestCase):
                     mock.patch.object(runner, "_x11_clipboard_readback",
                                       side_effect=_fake_readback(self.xclip_calls)), \
                     mock.patch.object(display, "start_display_stack", return_value=[]), \
-                    mock.patch.object(runner, "sync_playwright", side_effect=lambda: fake_pw), \
+                    mock.patch.object(self.manual_type.return_value, "playwright", fake_pw), \
                     mock.patch.object(runner, "scan_elements", return_value=trace_scan), \
                     mock.patch.object(runner.notify, "notify_manual_ready", side_effect=fake_notify), \
                     mock.patch.object(runner._ManualCapture, "start", start_with_events):

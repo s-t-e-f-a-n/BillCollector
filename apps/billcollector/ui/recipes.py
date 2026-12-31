@@ -634,6 +634,30 @@ def _semantic_warnings(doc) -> list[str]:
             step_no = step.get("step", "?")
             methods = [m.get("method") for m in (step.get("methods") or [])
                        if isinstance(m, dict)]
+            for entry in step.get("methods") or []:
+                if not isinstance(entry, dict) \
+                        or entry.get("method") != "download_documents":
+                    continue
+                options = {}
+                for argument in entry.get("arguments") or []:
+                    if isinstance(argument, dict):
+                        options.update(argument)
+                documents = options.get("documents")
+                intent = options.get("intent")
+                if not isinstance(documents, dict) or not isinstance(intent, dict) \
+                        or intent.get("sort_by", "date") != "date":
+                    continue
+                fields = documents.get("fields")
+                date = fields.get("date") if isinstance(fields, dict) else None
+                has_format = isinstance(date, dict) \
+                    and isinstance(date.get("format"), str) \
+                    and bool(date["format"].strip())
+                if not has_format:
+                    warnings.append(
+                        f"Step {step_no}: rows whose day and month are both ≤ 12 "
+                        "(e.g. `03/04/2027`) fail closed at runtime "
+                        "(`date_parse_failed`); unambiguous numerics are inferred "
+                        "(D2). Set `documents.fields.date.format` for strict behavior")
             if "login" not in methods and not step.get("graceful") \
                     and _step_fills_credentials(step):
                 has_unprotected_login = True

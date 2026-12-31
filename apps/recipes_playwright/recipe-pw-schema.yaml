@@ -146,7 +146,7 @@ definitions:
                 required: [ method ]
                 properties:
                   method:
-                    enum: [ download_filtered_rows, download_dialog_rows ]
+                    enum: [ download_filtered_rows, download_dialog_rows, download_documents ]
         then:
           properties:
             graceful:
@@ -199,7 +199,7 @@ definitions:
                 required: [ method ]
                 properties:
                   method:
-                    enum: [ "click_until_absent", "download_all", "replacement_calendar", "bourse_direct", "bind_invoice_keys", "download_filtered_rows", "download_dialog_rows" ]
+                    enum: [ "click_until_absent", "download_all", "replacement_calendar", "bourse_direct", "bind_invoice_keys", "download_filtered_rows", "download_dialog_rows", "download_documents" ]
 
   method:
     oneOf:
@@ -211,6 +211,7 @@ definitions:
       - $ref: "#/definitions/bindInvoiceKeysMethod"
       - $ref: "#/definitions/downloadFilteredRowsMethod"
       - $ref: "#/definitions/downloadDialogRowsMethod"
+      - $ref: "#/definitions/downloadDocumentsMethod"
   collectionLocatorMethod:
     type: object
     required: [ method ]
@@ -637,6 +638,115 @@ definitions:
               const: true
             allow_repeated_filenames:
               type: boolean
+  downloadDocumentsMethod:
+    type: object
+    required: [method, arguments]
+    additionalProperties: false
+    properties:
+      method:
+        const: download_documents
+      arguments:
+        type: array
+        minItems: 1
+        maxItems: 1
+        items:
+          type: object
+          additionalProperties: false
+          required: [documents, intent]
+          properties:
+            documents:
+              type: object
+              additionalProperties: false
+              required: [container, fields]
+              properties:
+                container:
+                  $ref: '#/definitions/filteredRowsSelector'
+                fields:
+                  type: object
+                  additionalProperties: false
+                  required: [date, link]
+                  properties:
+                    date:
+                      type: object
+                      additionalProperties: false
+                      required: [selector]
+                      properties:
+                        selector:
+                          $ref: '#/definitions/filteredRowsSelector'
+                        format:
+                          type: string
+                          minLength: 1
+                          maxLength: 128
+                          pattern: '.*\S.*'
+                        locale:
+                          type: string
+                          minLength: 2
+                          maxLength: 35
+                          pattern: '^[A-Za-z]{2,3}([-_][A-Za-z0-9]{1,8})*$'
+                    id:
+                      $ref: '#/definitions/filteredRowsSelector'
+                    link:
+                      $ref: '#/definitions/filteredRowsSelector'
+            intent:
+              type: object
+              additionalProperties: false
+              required: [strategy]
+              properties:
+                strategy:
+                  enum: [newest_only, all_unseen, latest_n]
+                sort_by:
+                  const: "date"
+                latest_n:
+                  type: integer
+                  minimum: 1
+                  maximum: 100
+                limit:
+                  type: integer
+                  minimum: 1
+                  maximum: 100
+                max_age_days:
+                  type: integer
+                  minimum: 1
+                  maximum: 36500
+                verify:
+                  type: object
+                  additionalProperties: false
+                  properties:
+                    min_candidates:
+                      type: integer
+                      minimum: 0
+                    require_date_parse:
+                      type: boolean
+            max_items:
+              type: integer
+              minimum: 1
+              maximum: 200
+            timeout_ms:
+              type: integer
+              minimum: 1
+              maximum: 600000
+            event_window_ms:
+              type: integer
+              minimum: 1
+              maximum: 10000
+          allOf:
+            - if:
+                required: [intent]
+                properties:
+                  intent:
+                    required: [strategy]
+                    properties:
+                      strategy:
+                        const: latest_n
+              then:
+                properties:
+                  intent:
+                    required: [latest_n]
+              else:
+                properties:
+                  intent:
+                    not:
+                      required: [latest_n]
   replacementCalendarMethod:
     type: object
     required:

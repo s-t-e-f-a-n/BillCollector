@@ -555,3 +555,77 @@ def test_chain_step_get_by_role_filter_first_validates():
     ok, error, data = validate_recipe(yaml.safe_dump(document(methods)))
     assert ok, error
     assert data is not None
+
+
+def document_options():
+    return {
+        'documents': {
+            'container': 'table.invoices tbody tr',
+            'fields': {
+                'date': {'selector': 'td.date', 'format': '%d/%m/%Y'},
+                'id': 'td.invoice-number',
+                'link': 'a.invoice-download',
+            },
+        },
+        'intent': {'strategy': 'all_unseen', 'sort_by': 'date', 'limit': 5},
+    }
+
+
+def install_documents_validator(monkeypatch, validator):
+    import sys
+    from types import ModuleType
+
+    module = ModuleType('billcollector.documents')
+    module.validate_options = validator
+    monkeypatch.setitem(sys.modules, 'billcollector.documents', module)
+
+
+def test_download_documents_delegates_to_the_pinned_validator(monkeypatch):
+    calls = []
+    install_documents_validator(monkeypatch, calls.append)
+    options = document_options()
+    validate_method_recipe(document([
+        {'method': 'download_documents', 'arguments': [options]},
+    ]))
+    assert calls == [options]
+
+
+def test_download_documents_validation_error_is_located_and_sanitized(monkeypatch):
+    from billcollector.collection import CollectionError
+
+    def reject(_options):
+        raise CollectionError('invalid document options')
+
+    install_documents_validator(monkeypatch, reject)
+    options = document_options()
+    options['documents']['container'] = 'synthetic-secret'
+    with pytest.raises(ValueError) as caught:
+        validate_method_recipe(document([
+            {'method': 'download_documents', 'arguments': [options]},
+        ]))
+    text = str(caught.value)
+    assert 'synthetic' in text and '17' in text
+    assert 'download_documents' in text
+    assert 'invalid document options' in text
+    assert 'synthetic-secret' not in text
+
+
+@pytest.mark.parametrize('arguments', [
+    [],
+    [document_options(), document_options()],
+])
+def test_download_documents_requires_exactly_one_option_object(monkeypatch, arguments):
+    from billcollector.collection import CollectionError
+
+    calls = []
+
+    def reject(options):
+        calls.append(options)
+        raise CollectionError('download_documents requires one argument object')
+
+    install_documents_validator(monkeypatch, reject)
+    with pytest.raises(ValueError, match='download_documents'):
+        validate_method_recipe(document([
+            {'method': 'download_documents', 'arguments': arguments},
+        ]))
+    assert calls == [None]

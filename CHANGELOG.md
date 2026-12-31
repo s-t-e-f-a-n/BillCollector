@@ -11,6 +11,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- Declarative `download_documents` with strict localized date parsing,
+  deterministic parse-sort-dedupe intent strategies, candidate guards, and
+  non-fatal date-order baseline warnings with aspect-specific acceptance
+  (community response Phase 2; baseline issues #24, #50).
 - Persistent Bourse Direct request pacing with independent installation-wide
   login/document clocks, Settings/environment floors, full-interval first wait,
   atomic cross-process reservation slots, deadline-safe native/retry/document

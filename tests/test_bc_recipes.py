@@ -894,5 +894,16 @@ def test_recipe_login_kind_degrades_to_legacy_on_missing_or_broken_files(tmp_pat
     assert recipes.recipe_login_kind(scalar) == "legacy"
 
 
+def test_download_documents_ends_the_locator_chain():
+    download = {'method': 'download_documents', 'arguments': [{}]}
+    step = {'methods': [
+        {'method': 'locator', 'arguments': [{'selector': '.rows'}]},
+        download,
+        {'method': 'click'},
+    ]}
+    assert recipes._locator_prefix_len(step) == 1
+    assert recipes._locator_prefix_len({'methods': [download]}) == 0
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))

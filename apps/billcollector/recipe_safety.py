@@ -199,6 +199,26 @@ def _refuse_control_word(service_name, step_number, name, key, value):
                 f"'{word}' in the locator target")
 
 
+def _document_selectors(options):
+    if not isinstance(options, dict):
+        return
+    documents = options.get('documents')
+    if not isinstance(documents, dict):
+        return
+    container = documents.get('container')
+    if isinstance(container, str):
+        yield container
+    fields = documents.get('fields')
+    if not isinstance(fields, dict):
+        return
+    for name in ('date', 'id', 'link'):
+        target = fields.get(name)
+        if isinstance(target, str):
+            yield target
+        elif isinstance(target, dict) and isinstance(target.get('selector'), str):
+            yield target['selector']
+
+
 def validate_control_words(recipe):
     """The control-word blocklist (R1): the targeting argument values of
     the locator methods must not name a dangerous control. Matching is
@@ -214,6 +234,11 @@ def validate_control_words(recipe):
         name = entry.get('method')
         arguments = entry.get('arguments')
         if not isinstance(arguments, list):
+            continue
+        if name == 'download_documents':
+            for arg in arguments:
+                for selector in _document_selectors(arg):
+                    _refuse_control_word(service_name, step_number, name, 'selector', selector)
             continue
         if name in {'download_filtered_rows', 'download_dialog_rows'}:
             if name == 'download_dialog_rows':

@@ -722,3 +722,48 @@ def test_real_browser_cross_origin_frame_fill_fails_closed(caplog):
         frame_server.server_close()
         page_thread.join()
         frame_thread.join()
+
+
+def _document_safety_options():
+    return {
+        'documents': {
+            'container': 'table.invoices tbody tr',
+            'fields': {
+                'date': {'selector': 'td.date', 'format': '%d/%m/%Y'},
+                'id': 'td.invoice-number',
+                'link': 'a.invoice-download',
+            },
+        },
+        'intent': {'strategy': 'all_unseen', 'sort_by': 'date'},
+    }
+
+
+def _document_safety_recipe(options):
+    return document([{
+        'method': 'download_documents',
+        'arguments': [options],
+    }])
+
+
+def test_download_documents_is_reserved_and_safe_selectors_pass():
+    recipe = _document_safety_recipe(_document_safety_options())
+    recipe_safety.validate_safety_method_surface(recipe)
+    recipe_safety.validate_control_words(recipe)
+
+
+@pytest.mark.parametrize('field', ['container', 'date', 'id', 'link'])
+def test_download_documents_scans_every_selector_for_control_words(field):
+    options = _document_safety_options()
+    documents = options['documents']
+    if field == 'container':
+        documents['container'] = 'tr[data-action="pay"]'
+    elif field == 'date':
+        documents['fields']['date']['selector'] = 'td[data-action="pay"]'
+    else:
+        documents['fields'][field] = 'a[data-action="pay"]'
+    with pytest.raises(ValueError) as caught:
+        recipe_safety.validate_control_words(_document_safety_recipe(options))
+    text = str(caught.value)
+    assert 'download_documents' in text
+    assert "'pay'" in text
+    assert 'data-action' not in text

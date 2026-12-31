@@ -84,6 +84,7 @@ CREATE TABLE IF NOT EXISTS Task (
     last_candidate_count INTEGER,
     last_dom_fingerprint TEXT,
     row_list_digest TEXT,
+    date_order_pattern_json TEXT,
     stale_after_days INTEGER DEFAULT 40,
     created_at TEXT,
     updated_at TEXT,
@@ -221,6 +222,7 @@ class Database:
                 "last_candidate_count": "INTEGER",
                 "last_dom_fingerprint": "TEXT",
                 "row_list_digest": "TEXT",
+                "date_order_pattern_json": "TEXT",
                 "stale_after_days": "INTEGER DEFAULT 40",
             }.items():
                 if name not in cols:
@@ -591,18 +593,23 @@ class Database:
             self.conn.commit()
 
     def _update_baseline_fields(self, task_id, fields, updated_at):
+        date_order_pattern = fields.get("date_order_pattern_json")
+        if isinstance(date_order_pattern, dict):
+            date_order_pattern = json.dumps(date_order_pattern, ensure_ascii=False)
         self.conn.execute(
             """UPDATE Task SET
                last_new_doc_at=COALESCE(?, last_new_doc_at),
                last_candidate_count=COALESCE(?, last_candidate_count),
                last_dom_fingerprint=COALESCE(?, last_dom_fingerprint),
                row_list_digest=COALESCE(?, row_list_digest),
+               date_order_pattern_json=COALESCE(?, date_order_pattern_json),
                updated_at=?
                WHERE id=?""",
             (fields.get("last_new_doc_at"),
              fields.get("last_candidate_count"),
              fields.get("last_dom_fingerprint"),
-             fields.get("row_list_digest"), updated_at, task_id))
+             fields.get("row_list_digest"), date_order_pattern,
+             updated_at, task_id))
 
     def finalize_run_baseline(self, run_id, task_id, *, result, ended_at,
                               collection_outcome, date_from, evidence_document,
@@ -641,10 +648,19 @@ class Database:
             if warning not in warnings:
                 raise ValueError("baseline warning is not active on this run")
             document = json.loads(run["baseline_evidence_json"] or "null")
-            if (not isinstance(document, dict) or document.get("evaluated") is not True
-                    or len(document.get("snapshots") or []) != 1):
-                raise ValueError("baseline acceptance requires one evaluated snapshot")
-            evidence = document["snapshots"][0]
+            if warning == baseline.DATE_ORDER_WARNING:
+                date_order = document.get("date_order") if isinstance(document, dict) else None
+                if not isinstance(date_order, dict) or not date_order:
+                    raise ValueError(
+                        "date_order acceptance requires top-level date_order evidence")
+                evidence = document
+            else:
+                if (not isinstance(document, dict)
+                        or document.get("evaluated") is not True
+                        or len(document.get("snapshots") or []) != 1):
+                    raise ValueError(
+                        "baseline acceptance requires one evaluated snapshot")
+                evidence = document["snapshots"][0]
             accepted_at = now()
             fields = baseline.accepted_fields(warning, evidence, accepted_at)
             self._update_baseline_fields(task_id, fields, accepted_at)

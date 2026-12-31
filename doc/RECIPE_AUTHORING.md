@@ -329,6 +329,7 @@ carries the login across runs.
 |---|---|
 | Expand a growing list | `click_until_absent`: exactly one supported page locator then the action; require visible-row count growth through `progress_selector`, `max_clicks` and `timeout_ms`. A visible disabled button is not completion. |
 | Download a fixed list | `download_all`: exactly one page locator then the action. Supply a stable non-empty unique `key_attribute`, `max_items`, `timeout_ms` and `event_window_ms`. Prove stable ordering and exactly one download per click. |
+| Download a date-sorted document list | `download_documents`: declare the row, date, optional ID and direct-download link selectors plus an `intent` strategy. Use an explicit date `format` whenever the portal's numeric day/month order could be ambiguous. See [Date-intent document collection](#date-intent-document-collection). |
 | Bind invoice keys first | `bind_invoice_keys`: a standalone step whose own `locator` covers every control the following `download_all` clicks; one derived key per control. See [Bounded invoice-key binding](#bounded-invoice-key-binding). |
 | Download one known document | `expect_download` with nested steps that trigger the click. Files pass through download tracking and per-task SHA-256 deduplication. |
 | Handle an empty list | Prove the portal's explicit empty state in a synthetic fixture. A collection with no downloads can still finish as `failure` under current run-result semantics. |
@@ -399,6 +400,64 @@ invalid lists still fail. No new control-protocol or result field is added.
 
 The schema change is additive. Reverting this feature leaves the nullable
 column and existing rows intact; older code can ignore them.
+
+### Date-intent document collection
+
+Use `download_documents` when a portal offers a table of dated documents and
+the recipe should select by parsed date rather than trusting DOM order. The
+full argument contract is in [Recipe method contract](RECIPE_METHODS.md#download_documents-date-intent-bounded-collection).
+A minimal all-unseen recipe looks like this:
+
+```yaml
+- step: 3
+  methods:
+    - method: download_documents
+      arguments:
+        - documents:
+            container: "table.invoices tbody tr"
+            fields:
+              date:
+                selector: "td.date"
+                format: "DD/MM/YYYY"
+              id: "td.invoice-number"
+              link: "a.invoice-download"
+          intent:
+            strategy: "all_unseen"
+            sort_by: "date"
+            limit: 20
+            verify:
+              min_candidates: 1
+              require_date_parse: true
+```
+
+- Choose `newest_only` for one current document, `all_unseen` for every
+  unknown key within the optional age window, or `latest_n` for the newest N
+  rows before dedupe. Every strategy sorts newest first, keeps stable DOM
+  order for equal dates, and respects `limit` (default 20, maximum 100).
+- Supply a stable `fields.id` selector when the portal exposes an invoice or
+  order number. Otherwise identity is a SHA-256 digest of ISO date plus
+  normalized link text. `fields.link` must be a direct download anchor, not a
+  detail-page flow.
+- Set an explicit `format` whenever numeric dates could be ambiguous. Without
+  one, only strict ISO and numerically unambiguous day/month order are
+  accepted; `03/04/2027` fails closed because both interpretations are valid.
+  Localized month names use the declared `locale`; no system locale or
+  date-guessing library is consulted.
+- The complete visible column is parsed before the first download, up to 200
+  rows. With `require_date_parse: true` (the default), any bad row causes a
+  sanitized fatal `date_parse_failed`, even when it is not the newest row.
+  With it false, bad rows are excluded and never guessed.
+- `min_candidates` defaults to 1 so an empty or broken container cannot look
+  like a successful empty collection. Set it to 0 only when zero visible rows
+  is an explicitly proven portal state.
+
+A successfully parsed column also produces a non-fatal
+[date-order baseline observation](BASELINE.md#date-order-pattern). Direction
+flips, anomaly changes, and coverage older than the stored window display
+`date_order_warning`; they do not abort the run. A clean run advances the
+pattern, a warning run leaves it unchanged, and confirmed latest-run acceptance
+advances only that aspect. Existing recipes and other collection methods are
+unchanged.
 
 ### Bounded invoice-key binding
 

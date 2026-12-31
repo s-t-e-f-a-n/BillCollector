@@ -10,7 +10,8 @@ Playwright calls.
 Evidence: the dispatch loop in `apps/billcollector/runner.py`
 (`_process_step`), the reserved-method handlers in `runner.py` and
 `apps/billcollector/login.py`, the bounded collection actions in
-`apps/billcollector/collection.py` and `apps/billcollector/dialog_rows.py`, the schema
+`apps/billcollector/collection.py`, `apps/billcollector/dialog_rows.py`, and
+`apps/billcollector/documents.py`, the schema
 `apps/recipes_playwright/recipe-pw-schema.yaml`, and the shipped recipes
 in `apps/recipes_playwright/`.
 
@@ -93,10 +94,11 @@ as `evaluate` re-opened the whole sync API.
 | Actions | `click`, `fill`, `press` (the `press` key is restricted to `Enter`, `Tab` and exact `{{OTP}}`) |
 | Page-level | `goto`, `close` |
 
-Ten method names are **reserved**: the runner intercepts them before
+Eleven method names are **reserved**: the runner intercepts them before
 Playwright dispatch and they are never passed to the browser API:
 `login`, `wait_user`, `expect_download`, `click_until_absent`,
-`download_all`, `download_filtered_rows`, `download_dialog_rows`, `replacement_calendar`, `bourse_direct`,
+`download_all`, `download_filtered_rows`, `download_dialog_rows`,
+`download_documents`, `replacement_calendar`, `bourse_direct`,
 `bind_invoice_keys`. Their exact contracts are in section 3, [Bourse Direct
 adapter](BOURSE_DIRECT_ADAPTER.md) and [Replacement
 calendars](REPLACEMENT_CALENDARS.md). C3 validates calendar options with the
@@ -296,6 +298,89 @@ disabled control is not completion (Playwright actionability wait);
 fails closed when the click budget or total timeout is exhausted or the
 control matches more than one element. Non-graceful, single attempt,
 cannot be nested.
+
+### `download_documents` (date-intent bounded collection)
+
+Use one standalone, non-graceful, top-level daemon step. The legacy batch
+runner refuses this action. Its `arguments` list contains one object with
+`documents` and `intent` keys:
+
+```yaml
+- step: 3
+  methods:
+    - method: download_documents
+      arguments:
+        - documents:
+            container: "table.invoices tbody tr"
+            fields:
+              date:
+                selector: "td.date"
+                format: "%d/%m/%Y"
+                locale: "de_DE"
+              id: "td.invoice-number"
+              link: "a.invoice-download"
+          intent:
+            strategy: "all_unseen"
+            sort_by: "date"
+            limit: 20
+            max_age_days: 90
+            verify:
+              min_candidates: 1
+              require_date_parse: true
+```
+
+| Key | Value |
+|---|---|
+| `documents.container` | Required non-empty CSS selector for the visible document rows. |
+| `documents.fields.date.selector` | Required non-empty row-relative CSS selector for the date cell. |
+| `documents.fields.date.format` | Optional `strptime` format or the shared `DD/MM/YYYY`, `DD.MM.YYYY`, `YYYY-MM-DD` shorthand. |
+| `documents.fields.date.locale` | Optional locale tag. The built-in set is `en, bg, hr, cs, da, de, et, el, es, fi, fr, ga, hu, it, lv, lt, mt, nl, pl, pt, ro, sk, sl, sv, no, ru, uk, tr, ar, he, hi`; matching uses the case-insensitive language subtag. |
+| `documents.fields.id` | Optional row-relative CSS selector for a stable document identifier. |
+| `documents.fields.link` | Required row-relative CSS selector for a direct download anchor. Detail-page flows and print capture are not supported. |
+| `intent.strategy` | Required: `newest_only`, `all_unseen`, or `latest_n`. |
+| `intent.sort_by` | `date`; this is the only Phase 2 sort key. |
+| `intent.latest_n` | Integer 1..100, required exactly when `strategy` is `latest_n`; forbidden for other strategies. |
+| `intent.limit` | Per-run download cap, default 20, maximum 100. Applies to every strategy. |
+| `intent.max_age_days` | Optional integer 1..36500. `all_unseen` excludes rows older than `today - max_age_days`. |
+| `intent.verify.min_candidates` | Integer >= 0, default 1. Fewer visible rows fail with `candidates_below_minimum`; 0 disables this guard. |
+| `intent.verify.require_date_parse` | Boolean, default `true`. When false, unparseable rows are excluded rather than guessed. |
+| `max_items` | Optional visible-row read bound, default 200, maximum 200. |
+| `timeout_ms` | Optional total action budget, default 30000, maximum 600000. |
+| `event_window_ms` | Optional per-download event window, default 1000, maximum 10000; must be less than `timeout_ms`. |
+
+The read is bounded to 200 visible rows and completes before any download.
+Every visible date cell is parsed. An explicit format uses strict `strptime`
+plus a round-trip check. Except for CJK numeric date formats, the formatted
+value must exactly match the normalized input. CJK formats permit
+leading-zero-less numeric fields, so `2027年4月15日` matches `%Y年%m月%d日`.
+Locale month names are resolved through
+static, case-insensitive, accent-insensitive Unicode-normalized tables;
+NFKC normalization accepts full-width and Arabic-Indic digits. No runtime
+`setlocale`, `dateutil`, or locale-dependent guessing is used.
+
+Without `format`, strict ISO `YYYY-MM-DD` is accepted. Numeric dates with
+`/`, `.`, or `-` separators are accepted only when exactly one day-first or
+month-first interpretation is a valid calendar date. Thus `15/04/2027` and
+`04/15/2027` both mean 15 April 2027, while `03/04/2027` fails closed.
+Two-digit years follow the standard `%y` convention. Set an explicit format
+for portals whose day/month order is ambiguous. With
+`require_date_parse: true`, any bad row—including a non-newest row—fails the
+run with sanitized `date_parse_failed`; raw cell text is never included in
+the error. This is not a locator repair or retry case.
+
+After parsing, rows are sorted newest first with stable DOM order for equal
+dates. The candidate key is normalized ID text when supplied, otherwise a
+SHA-256 digest of the ISO date and normalized link text. Keys use the existing
+task-scoped `source_key` dedupe namespace; downloaded bytes still use the
+existing SHA-256 dedupe path. `newest_only` selects the top entry,
+`all_unseen` selects unknown keys within the optional age window, and
+`latest_n` selects the top N before key dedupe. `limit` caps actual downloads
+in every strategy.
+
+Every successfully parsed full-column observation also feeds the non-fatal
+[date-order baseline](BASELINE.md#date-order-pattern). Order anomalies never
+become hard failures. Existing collection methods and recipes that do not use
+`download_documents` retain their previous behavior.
 
 ### `download_filtered_rows` (native invoice filters)
 

@@ -396,6 +396,53 @@ class TaskModeColumnTests(unittest.TestCase):
             self.db.update_task(tid, mode="manualish")
 
 
+class DateOrderPatternColumnTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_fresh_db_has_a_null_date_order_pattern_and_reopens_idempotently(self):
+        path = self.root / "fresh.db"
+        db = bcd.Database(path=path)
+        task_id = db.create_task("svc", "user")
+        self.assertIsNone(db.get_task(task_id)["date_order_pattern_json"])
+        db.close()
+        reopened = bcd.Database(path=path)
+        try:
+            columns = [row["name"] for row in reopened.conn.execute(
+                "PRAGMA table_info(Task)").fetchall()]
+            self.assertEqual(columns.count("date_order_pattern_json"), 1)
+            self.assertIsNone(reopened.get_task(task_id)["date_order_pattern_json"])
+        finally:
+            reopened.close()
+
+    def test_migration_adds_date_order_pattern_to_a_legacy_task(self):
+        path = self.root / "legacy.db"
+        conn = sqlite3.connect(path)
+        conn.execute(
+            """CREATE TABLE Task (
+                   id INTEGER PRIMARY KEY AUTOINCREMENT,
+                   service TEXT NOT NULL,
+                   user TEXT NOT NULL,
+                   enabled INTEGER NOT NULL DEFAULT 0,
+                   status TEXT NOT NULL DEFAULT 'idle'
+               )""")
+        conn.execute("INSERT INTO Task (service, user) VALUES ('svc', 'user')")
+        conn.commit()
+        conn.close()
+
+        migrated = bcd.Database(path=path)
+        try:
+            row = migrated.get_task(1)
+            self.assertEqual(row["service"], "svc")
+            self.assertIsNone(row["date_order_pattern_json"])
+        finally:
+            migrated.close()
+
+
 class DatabaseTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()

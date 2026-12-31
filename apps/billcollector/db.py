@@ -147,6 +147,12 @@ CREATE TABLE IF NOT EXISTS Settings (
     key TEXT PRIMARY KEY,
     value TEXT
 );
+CREATE TABLE IF NOT EXISTS ProviderRequestClock (
+    provider TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    last_at_ms INTEGER NOT NULL CHECK(last_at_ms >= 0),
+    PRIMARY KEY (provider, kind)
+);
 CREATE TABLE IF NOT EXISTS BaselineEvent (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     task_id INTEGER NOT NULL,
@@ -185,6 +191,8 @@ class Database:
             self.conn.executescript(SCHEMA)
             self._migrate()
             self.conn.commit()
+            from .pacing import seed_legacy_request_clocks
+            seed_legacy_request_clocks(self)
 
     def _migrate(self):
         """Additive column migrations for pre-existing DBs (D3.4).
@@ -820,6 +828,75 @@ class Database:
                     (task_id,)).fetchall()
             return self.conn.execute(
                 "SELECT * FROM Download ORDER BY id").fetchall()
+
+    @staticmethod
+    def _request_clock_identity(provider, kind):
+        if (not isinstance(provider, str) or not 1 <= len(provider) <= 128
+                or not isinstance(kind, str) or not 1 <= len(kind) <= 32):
+            raise ValueError("invalid request clock identity")
+        return provider, kind
+
+    def get_request_clock(self, provider, kind):
+        provider, kind = self._request_clock_identity(provider, kind)
+        with self._lock:
+            row = self.conn.execute(
+                "SELECT last_at_ms FROM ProviderRequestClock "
+                "WHERE provider=? AND kind=?", (provider, kind)).fetchone()
+        return None if row is None else row["last_at_ms"]
+
+    def reserve_request_clock(self, provider, kind, expected_last_at_ms, new_last_at_ms):
+        provider, kind = self._request_clock_identity(provider, kind)
+        if not callable(new_last_at_ms):
+            if (isinstance(new_last_at_ms, bool) or not isinstance(new_last_at_ms, int)
+                    or new_last_at_ms < 0):
+                raise ValueError("new request clock timestamp must be a non-negative integer")
+        if expected_last_at_ms is not None:
+            if (isinstance(expected_last_at_ms, bool)
+                    or not isinstance(expected_last_at_ms, int)
+                    or expected_last_at_ms < 0):
+                raise ValueError("expected request clock timestamp is invalid")
+
+        def timestamp():
+            value = new_last_at_ms() if callable(new_last_at_ms) else new_last_at_ms
+            if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                raise ValueError("new request clock timestamp must be a non-negative integer")
+            if expected_last_at_ms is not None and value < expected_last_at_ms:
+                raise ValueError("request clock cannot move backwards")
+            return value
+
+        with self._lock:
+            if self.conn.in_transaction:
+                raise RuntimeError("request clock reservation requires a clean transaction")
+            try:
+                self.conn.execute("BEGIN IMMEDIATE")
+                row = self.conn.execute(
+                    "SELECT last_at_ms FROM ProviderRequestClock "
+                    "WHERE provider=? AND kind=?", (provider, kind)).fetchone()
+                if expected_last_at_ms is None:
+                    if row is not None:
+                        self.conn.commit()
+                        return False
+                elif row is None or row["last_at_ms"] != expected_last_at_ms:
+                    self.conn.commit()
+                    return False
+                new_value = timestamp()
+                if expected_last_at_ms is None:
+                    self.conn.execute(
+                        "INSERT INTO ProviderRequestClock(provider, kind, last_at_ms) "
+                        "VALUES (?, ?, ?)", (provider, kind, new_value))
+                else:
+                    updated = self.conn.execute(
+                        "UPDATE ProviderRequestClock SET last_at_ms=? "
+                        "WHERE provider=? AND kind=? AND last_at_ms=?",
+                        (new_value, provider, kind, expected_last_at_ms))
+                    if updated.rowcount != 1:
+                        self.conn.commit()
+                        return False
+                self.conn.commit()
+                return True
+            except Exception:
+                self.conn.rollback()
+                raise
 
     # ---- Settings ---------------------------------------------------------
     def get_setting(self, key):

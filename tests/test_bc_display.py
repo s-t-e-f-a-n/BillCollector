@@ -10,6 +10,7 @@ stubbed children otherwise.
 
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
 import time
@@ -336,17 +337,31 @@ class DisplayStackTests(DisplayTestBase):
         self.assertGreater(path.stat().st_size, 0)
         self.assertEqual(path.stat().st_mode & 0o777, 0o600)
 
+    @unittest.skipUnless(
+        shutil.which("x11vnc"), "x11vnc not installed on this host")
+    def test_write_rfb_auth_stores_the_given_password(self):
+        path = display.rfb_auth_file_for(2)
+        display.write_rfb_auth(path, "s3cret-A")
+        expected = path.with_name("expected.rfbauth")
+        subprocess.run(["x11vnc", "-storepasswd", "s3cret-A", str(expected)],
+                       capture_output=True, check=True)
+        self.assertEqual(path.read_bytes(), expected.read_bytes())
+        display.write_rfb_auth(path, "s3cret-B")
+        self.assertNotEqual(path.read_bytes(), expected.read_bytes())
+
     def test_write_rfb_auth_uses_stdin_not_password_argv(self):
         path = config.VNC_AUTH_DIR / "mock.rfbauth"
         with mock.patch.object(
                 display.subprocess, "run",
                 return_value=mock.Mock(returncode=0)) as run, \
+                mock.patch.object(display.Path, "exists", return_value=True), \
                 mock.patch.object(display.os, "chmod"):
             display.write_rfb_auth(path, "secret")
         argv = run.call_args.args[0]
-        self.assertEqual(argv[1:3], ["-storepasswd", "%stdin"])
+        self.assertEqual(argv, ["x11vnc", "-storepasswd", str(path)])
         self.assertNotIn("secret", argv)
-        self.assertEqual(run.call_args.kwargs["input"], "secret\n")
+        self.assertEqual(run.call_args.kwargs["input"],
+                         "secret\nsecret\ny\n")
 
     def test_write_rfb_auth_raises_when_the_binary_is_missing(self):
         path = config.VNC_AUTH_DIR / "auth"

@@ -56,6 +56,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Canonicalized public credential-provider status as `ready`/`locked`, fixing healthy Yily providers being reported as locked before automatic or manual credential fetch. Vaultwarden translates at its adapter and legacy boundaries, prechecked readiness avoids a second status request, and existing UI and deprecated-batch vocabulary remains unchanged (#88).
 - Catalog evidence staleness now uses the daemon's local calendar date, matching `Run.started_at` and removing the local/UTC midnight boundary flake.
 - Baseline tests now assert the existing CLI and manual-status contracts and enumerate Git-tracked shipped recipes, so preserved untracked runtime YAMLs do not break the shipped-recipe inventory.
+- VNC session auth files now store the displayed per-run session password instead of the literal string `%stdin`, which left VNC sessions protected by a public constant rather than the displayed password (#109).
 
 ### Security
 

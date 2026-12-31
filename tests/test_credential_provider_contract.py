@@ -638,6 +638,19 @@ async def test_onboarding_healthy_real_connection_uses_canonical_status(
     assert len(adapter.status_calls) == 1
 
 
+async def test_onboarding_check_says_when_the_yily_token_is_missing(
+        user, ui_db, onboarding, monkeypatch):
+    _configure_ui_provider(ui_db, "yily", monkeypatch)
+    monkeypatch.delenv("YILY_READ_TOKEN")
+    await _ui_login(user, ui_db)
+    await user.open("/onboarding")
+    _select_ui_provider(user, "yily")
+
+    user.find(marker="onb-vault-check").click()
+
+    assert user.notify.contains("YILY_READ_TOKEN is not set")
+
+
 @pytest.mark.parametrize("key", ["vaultwarden", "yily"])
 async def test_onboarding_locked_connection_decision_agrees_with_runner(
         user, ui_db, onboarding, monkeypatch, key):

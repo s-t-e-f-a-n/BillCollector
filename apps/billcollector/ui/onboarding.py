@@ -248,7 +248,7 @@ def register_onboarding(db: Database, orchestrator: Orchestrator,
                     except (secret_store.CredentialProviderError, VaultAPIError,
                             VaultTransportError) as exc:
                         message = (str(exc) if provider.key == "vaultwarden"
-                                   else f"{provider.label} check failed")
+                                   else f"{provider.label} check failed: {exc}")
                         ui.notify(message, type="negative")
                         return
                     if not ok:

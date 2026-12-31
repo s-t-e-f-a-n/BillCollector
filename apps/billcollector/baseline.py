@@ -1,9 +1,11 @@
 import hashlib
 import json
 import unicodedata
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 
-WARNING_ORDER = ("drift_warning", "redesign_warning", "stale")
+DATE_ORDER_WARNING = "date_order_warning"
+WARNING_ORDER = ("drift_warning", "redesign_warning", "stale", DATE_ORDER_WARNING)
+_DATE_ORDER_OUTCOMES = frozenset({"new_documents", "duplicates_only", "proved_empty"})
 _READ_STRUCTURES = """elements => elements.map((element, index) => {
     const parent = element.parentElement;
     const siblings = parent
@@ -28,6 +30,7 @@ ACCEPT_FIELDS = {
     "drift_warning": ("last_candidate_count", "row_list_digest"),
     "redesign_warning": ("last_dom_fingerprint",),
     "stale": ("last_new_doc_at",),
+    DATE_ORDER_WARNING: ("date_order_pattern_json",),
 }
 ACCEPT_EVIDENCE_FIELDS = {
     "drift_warning": {
@@ -35,6 +38,7 @@ ACCEPT_EVIDENCE_FIELDS = {
         "row_list_digest": "row_list_digest",
     },
     "redesign_warning": {"last_dom_fingerprint": "dom_fingerprint"},
+    DATE_ORDER_WARNING: {"date_order_pattern_json": "date_order"},
 }
 
 
@@ -168,6 +172,46 @@ def evaluate_baseline(task, evidence, now):
         if age > timedelta(days=threshold):
             warnings.append("stale")
     return [warning for warning in WARNING_ORDER if warning in warnings]
+
+
+def valid_order_pattern(pattern):
+    if not isinstance(pattern, dict):
+        return False
+    if pattern.get("direction") not in {"asc", "desc", "mixed"}:
+        return False
+    anomalies = pattern.get("anomalies")
+    if not isinstance(anomalies, list) or any(
+            not isinstance(item, str) for item in anomalies):
+        return False
+    window = pattern.get("window")
+    if window is None:
+        return True
+    if not isinstance(window, (list, tuple)) or len(window) != 2 or any(
+            not isinstance(value, str) for value in window):
+        return False
+    try:
+        start = date.fromisoformat(window[0])
+        end = date.fromisoformat(window[1])
+    except (TypeError, ValueError):
+        return False
+    return start <= end
+
+
+def evaluate_date_order(
+        stored_pattern: dict | None, observation: dict | None, outcome: str
+) -> tuple[list[str], dict | None]:
+    if outcome not in _DATE_ORDER_OUTCOMES or not observation:
+        return [], None
+    if not valid_order_pattern(observation):
+        return [], None
+    if stored_pattern is not None and not valid_order_pattern(stored_pattern):
+        stored_pattern = None
+    if stored_pattern is None:
+        return [], observation
+    from .documents import compare_order_pattern
+    if compare_order_pattern(stored_pattern, observation):
+        return [DATE_ORDER_WARNING], None
+    return [], observation
 
 
 def advancement(outcome, evidence, warnings, ended_at):

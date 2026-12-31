@@ -116,6 +116,7 @@ MAX_STEP_ATTEMPTS = 3
 _COLLECTION_METHODS = frozenset({
     "click_until_absent", "download_all", "replacement_calendar", "bourse_direct",
     "bind_invoice_keys", "download_filtered_rows", "download_dialog_rows",
+    "download_documents",
 })
 
 # Manual pause request (UI Pause button): the SIGUSR1 handler sets this
@@ -141,6 +142,10 @@ class StepAbortError(Exception):
     def __init__(self, message, page_state=None):
         super().__init__(message)
         self.page_state = page_state
+
+
+class _FatalCollectionAbort(StepAbortError):
+    pass
 
 
 class PauseOutcomeAbort(Exception):
@@ -221,15 +226,83 @@ def derive_outcome(completed: bool, rows: list, empty_proven: bool,
     return "failed"
 
 
+def _task_field(task, name):
+    if hasattr(task, "get"):
+        return task.get(name)
+    try:
+        return task[name]
+    except (KeyError, IndexError, TypeError):
+        return None
+
+
+def _date_order_reference(task):
+    if task is None:
+        return False, None
+    raw = _task_field(task, "date_order_pattern_json")
+    if raw is None:
+        return True, None
+    if isinstance(raw, dict):
+        return True, raw
+    if not isinstance(raw, str):
+        return False, None
+    try:
+        pattern = json.loads(raw)
+    except (TypeError, ValueError):
+        return False, None
+    if not isinstance(pattern, dict):
+        return False, None
+    return True, pattern
+
+
+def _split_date_order_evidence(entries):
+    snapshots = []
+    observations = []
+    present = False
+    for entry in entries:
+        if not isinstance(entry, dict) or "date_order" not in entry:
+            snapshots.append(entry)
+            continue
+        present = True
+        observations.append(entry["date_order"])
+        snapshot = {key: value for key, value in entry.items() if key != "date_order"}
+        if snapshot:
+            snapshots.append(snapshot)
+    observation = observations[0] if len(observations) == 1 else None
+    if not isinstance(observation, dict):
+        observation = None
+    return snapshots, present, observation
+
+
 def _baseline_finalization(db, task_id, ctx, outcome, ended_at):
-    document = baseline.evidence_document(
-        getattr(ctx, "collection_evidence", []))
+    entries = getattr(ctx, "collection_evidence", []) or []
+    snapshots, date_order_present, observation = _split_date_order_evidence(entries)
+    document = baseline.evidence_document(snapshots)
+    if date_order_present:
+        document["date_order"] = observation
     warnings = []
+    task = None
     if outcome == "duplicates_only" and document["evaluated"]:
+        task = db.get_task(task_id)
         warnings = baseline.evaluate_baseline(
-            db.get_task(task_id), document["snapshots"][0], datetime.now())
+            task, document["snapshots"][0], datetime.now())
+    advanced_pattern = None
+    if date_order_present:
+        if task is None:
+            task = db.get_task(task_id)
+        valid_reference, stored_pattern = _date_order_reference(task)
+        if valid_reference:
+            order_warnings, advanced_pattern = baseline.evaluate_date_order(
+                stored_pattern, observation, outcome)
+            for warning in order_warnings:
+                if warning not in warnings:
+                    warnings.append(warning)
     snapshot = document["snapshots"][0] if document["evaluated"] else None
     task_fields = baseline.advancement(outcome, snapshot, warnings, ended_at)
+    if "date_order_warning" in warnings:
+        task_fields = {}
+    elif advanced_pattern is not None and not warnings:
+        task_fields["date_order_pattern_json"] = json.dumps(
+            advanced_pattern, ensure_ascii=False, separators=(",", ":"))
     return document, warnings, task_fields
 
 
@@ -2016,7 +2089,7 @@ def transform_step_to_json(step):
             "click", "fill", "expect_download", "goto", "close",
             "content_frame", "first", "click_until_absent", "download_all",
             "replacement_calendar", "bourse_direct", "bind_invoice_keys", "download_filtered_rows",
-            "download_dialog_rows",
+            "download_dialog_rows", "download_documents",
         ]:
             transformed_step["actions"] = transformed_step.get("actions", [])
             transformed_step["actions"].append({
@@ -2038,6 +2111,20 @@ def process_argument(arg, bcs):
     credentials = {key[2:-2]: lambda resolver=resolver: resolver(bcs)
                    for key, resolver in VARIABLE_MAP.items()}
     return expand_argument(arg, credentials, getattr(bcs, "date_context", None))
+
+
+def _document_fatal_message(method_name, error):
+    if method_name != "download_documents":
+        return None
+    from .documents import CandidatesBelowMinimum, DateParseError
+
+    if isinstance(error, DateParseError):
+        return (f"date_parse_failed: download_documents fields.date "
+                f"row {error.row_index}")
+    if isinstance(error, CandidatesBelowMinimum):
+        return (f"candidates_below_minimum: download_documents "
+                f"observed {error.observed} minimum {error.minimum}")
+    return None
 
 
 def _process_step(bcs, step, collection_actions=None):
@@ -2076,14 +2163,14 @@ def _process_step(bcs, step, collection_actions=None):
         page_state.set_error({"error": [message]})
         raise StepAbortError(f"Step {step_number} failed: {message}", page_state)
 
-    def fail_step(error_entry):
+    def fail_step(error_entry, abort_class=StepAbortError):
         """Record a step failure; continue when graceful, otherwise abort the run."""
         step_results.setdefault("error", []).append(error_entry)
         page_state.set_error(step_results)
         if graceful:
             logger.warning(f"Step {step_number} failed (graceful, run continues): {error_entry}")
         else:
-            raise StepAbortError(f"Step {step_number} failed: {error_entry}", page_state)
+            raise abort_class(f"Step {step_number} failed: {error_entry}", page_state)
 
     for method_index, method_entry in enumerate(methods):
         method_name = method_entry.get("method")
@@ -2108,13 +2195,14 @@ def _process_step(bcs, step, collection_actions=None):
                     methods, method_index, method_name
                 )
                 validate_credential_arguments(method_name, arguments)
-                if method_name in {"download_filtered_rows", "download_dialog_rows"}:
+                if method_name in {
+                        "download_filtered_rows", "download_dialog_rows", "download_documents"}:
                     processed_args = arguments
                 else:
                     processed_args = [process_argument(arg, bcs) for arg in arguments]
                 if previous_result is bcs.page and method_name not in (
                         'bourse_direct', 'bind_invoice_keys', 'download_filtered_rows',
-                        'download_dialog_rows'):
+                        'download_dialog_rows', 'download_documents'):
                     raise ValueError(
                         f"{method_name} requires a locator prefix"
                     )
@@ -2133,6 +2221,11 @@ def _process_step(bcs, step, collection_actions=None):
             except RunInterrupted:
                 raise
             except Exception as e:
+                fatal_message = _document_fatal_message(method_name, e)
+                if fatal_message is not None:
+                    fail_step(
+                        {"method": method_name, "message": fatal_message},
+                        abort_class=_FatalCollectionAbort)
                 fail_step({"method": method_name, "message": str(e)})
             else:
                 page_state.set_error(step_results)
@@ -2346,6 +2439,33 @@ def _collection_actions(ctx, step=None):
             ctx.all_items_known = True
         return records
 
+    def download_documents(_root, options):
+        from .documents import collect_documents
+
+        def record_document_evidence(evidence):
+            if isinstance(evidence, dict) and "date_order" in evidence:
+                record_evidence(evidence)
+            else:
+                record_evidence({"date_order": evidence})
+
+        ctx.collection_actions_ran += 1
+        prefix = collection.source_key(collection.DEFAULT_BIND_KEY_ATTRIBUTE, "")
+        known = {
+            key[len(prefix):] for key in ctx.db.known_source_keys(ctx.task["id"])
+            if key.startswith(prefix)
+        }
+        evidence_kwargs = (
+            {"evidence_callback": record_document_evidence}
+            if _accepts_keyword(collect_documents, "evidence_callback") else {}
+        )
+        records = collect_documents(
+            ctx.page, ctx.context, save_download, options, known,
+            **evidence_kwargs,
+        )
+        if not records:
+            ctx.all_items_known = True
+        return records
+
     def bourse_direct(_root, options):
         from .bourse_direct_boundary import collect
 
@@ -2382,6 +2502,7 @@ def _collection_actions(ctx, step=None):
         "click_until_absent": paginate,
         "download_all": download,
         "download_dialog_rows": download_dialog_rows,
+        "download_documents": download_documents,
         "download_filtered_rows": download_filtered_rows,
         "replacement_calendar": replacement_calendar,
     }
@@ -2701,6 +2822,8 @@ def _execute_step_with_pause(ctx, step, service_name):
         try:
             return _execute_step(ctx, step)
         except StepAbortError as e:
+            if isinstance(e, _FatalCollectionAbort):
+                raise
             # An uncertain invoice click may only be retried in a later run.
             if "download_dialog_rows" in _collection_methods_in(step):
                 raise

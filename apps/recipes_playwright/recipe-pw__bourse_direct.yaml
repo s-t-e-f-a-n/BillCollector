@@ -21,7 +21,7 @@ services:
           selector: a[href="/fr/deconnexion"]:visible
         max_failures: 1
         session_timeout_ms: 5000
-        timeout_ms: 5000
+        timeout_ms: 70000
     phases:
     - success:
         selector: '.code-input.react-code-input input, #list-system li > a:has(img[title="TOTP"])'

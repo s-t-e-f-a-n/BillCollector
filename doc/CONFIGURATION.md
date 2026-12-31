@@ -154,6 +154,18 @@ The BillCollector configuration for each web service from which you want to retr
        The next run uses the normal window. Legacy batch date handling remains
        unchanged; credential-sink, `goto` and credential-origin policies are
        shared by daemon and legacy validation/dispatch.
+
+       Each task also has **Stale after days**, default 40. Blank means NULL and
+       0 disables only the staleness check; drift and redesign checks continue.
+       Incremental runs compare visible offered inventory, a structural DOM
+       fingerprint, and a normalized top-20 row-label digest with the accepted
+       baseline. Warnings are non-fatal and never advance that baseline by
+       themselves. Only the latest active warning can be accepted, and acceptance
+       advances just its own aspect. Zero or multiple eligible snapshots show a
+       neutral **baseline not evaluated** state rather than choosing one silently.
+       See [Collection baseline and staleness](BASELINE.md) for the exact
+       algorithms, storage, and acceptance state machine (issues #24 and #50).
+
      - `graceful: true` on a step: a failure of that step is recorded (log + DB) and the run continues with the next step; without it, a failure aborts the service's run (after three attempts, in daemon mode the run pauses for your help instead - see [the web UI](WEB_UI.md#pausing-a-stuck-run)).
      - A `wait_user` step: an explicit pause point for operator input (e.g., a CAPTCHA you have to solve by hand). It can carry an optional `prompt` and an optional `until` locator (the pause completes when that element appears, or on resume); the step is consumed, not re-executed.
      - There is a YAML schema named `recipe-pw-schema.yaml` which includes the rules to be followed by the YAML recipes. In daemon mode, validation goes beyond the schema: every method chain is checked against the closed safety surface (method names against the allowlist, argument names and types against the installed Playwright, properties, reserved `wait_user` options, control-word and document gates), credential sinks and `goto` destinations are restricted, and unknown methods and unsupported variables are rejected before vault or browser access, with errors that identify the service and step without argument values - the supported surface is documented in the [recipe method contract](RECIPE_METHODS.md).

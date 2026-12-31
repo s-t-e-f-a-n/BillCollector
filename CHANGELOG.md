@@ -11,6 +11,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- Collection baseline/staleness evidence, non-fatal drift/redesign/stale
+  warnings, and latest-warning aspect acceptance for bounded daemon collectors
+  (issues #24, #50).
 - Declarative `download_dialog_rows` with bounded same-page dialog inventory
   and incremental composite invoice keys (issue #101).
 - Declarative `download_filtered_rows` with bounded native filter readiness,

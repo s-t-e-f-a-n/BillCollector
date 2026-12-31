@@ -11,6 +11,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- Persistent Bourse Direct request pacing with independent installation-wide
+  login/document clocks, Settings/environment floors, full-interval first wait,
+  atomic cross-process reservation slots, deadline-safe native/retry/document
+  dispatch, a pacing-compatible 70-second shipped login-phase budget, and
+  idempotent legacy file cutover (#80).
 - Collection baseline/staleness evidence, non-fatal drift/redesign/stale
   warnings, and latest-warning aspect acceptance for bounded daemon collectors
   (issues #24, #50).

@@ -22,6 +22,8 @@ On the first start (while the task list is still empty), the `[Playwright]` sect
 - `GITHUB_TOKEN` (optional, compose only): a fine-grained GitHub PAT (contents: write + pull requests: write on the recipes repo) that unlocks the recipe editor's one-click Contribute / Push PR flow; unset or empty keeps the button hidden (the copy-paste PR summary stays available)
 - `BC_CHROMIUM_ARGS=--disable-software-rasterizer`: dev-host launch workaround only; leave unset for stock behavior
 - `BC_BROWSER_CHANNEL=chrome`: launch the installed browser binary (e.g. `google-chrome-stable`) instead of the bundled Chromium build; leave unset for stock behavior. The Docker image ships Google Chrome, so the `chrome` channel is available out of the box; on a bare host the channel binary must be installed first. Useful for bot-challenged portals (e.g. freenet's Cloudflare) that flag the bundled Chromium build
+- `BC_BOURSE_DIRECT_LOGIN_INTERVAL_SECONDS` (optional): environment fallback for the shared Bourse Direct login clock; default `60`, minimum `60`, maximum `3600`
+- `BC_BOURSE_DIRECT_DOCUMENT_INTERVAL_SECONDS` (optional): environment fallback for the shared Bourse Direct document clock; default `5`, minimum `5`, maximum `3600`
 - `BC_RECIPE_ALLOW_INSECURE_HTTP=1` (optional, explicit opt-in): permits public `http:` recipe `goto` URLs and browser requests. Private, loopback, link-local and local-hostname destinations are always rejected; there is no production private-network opt-in. Loopback fixtures use test-scoped policy monkeypatching instead. Leave unset for the default public-HTTPS-only policy
 - `VAULT_HOST` is no longer used, see [vault_transport.md](vault_transport.md)
 
@@ -30,6 +32,30 @@ The vault API can also be configured from the UI (the onboarding wizard's vault 
 The daemon has one global credential provider (`credential_provider`, default `vaultwarden`). Onboarding, Settings, setup checks, automatic and manual runs, and recipe review use the selected adapter rather than embedding provider HTTP details in each caller. Future providers implement the same contract; Vaultwarden remains the first adapter and the deprecated batch path remains Vaultwarden-only. Task identity is still the exact stored `(service, user)` pair.
 
 Provider-backed credentials expose `uris` (every login URI) and retain `uri` only as the first-URI compatibility field. A provider may return an empty `uris` tuple at fetch time when its mapping makes URI metadata optional; that does not authorize recipe-driven credential input. Recipe `fill` and OTP `press` fail closed until the actual target frame matches a supplied URI under H-1. An independently validated recipe `goto` start URL does not relax that later check. Synthetic test mappings without provider metadata are outside the provider contract. Vaultwarden API URL/Host values are forwarded through scoped transport, so provider calls do not mutate process-wide `BW_API_URL` or `BW_API_HOST`; older direct/environment callers retain their legacy fallback.
+
+### Bourse Direct request pacing (issue #80)
+
+**Settings → General & Schedule → Bourse Direct request pacing** configures two independent installation-wide clocks. Every task using a prepared Bourse Direct candidate shares them; unrelated recipes never call the pacer.
+
+| Clock | Settings key (wins when non-empty) | Environment fallback | Default and allowed range |
+|---|---|---|---|
+| Login | `bourse_direct_login_interval_seconds` | `BC_BOURSE_DIRECT_LOGIN_INTERVAL_SECONDS` | `60` seconds; `60`–`3600` |
+| Document | `bourse_direct_document_interval_seconds` | `BC_BOURSE_DIRECT_DOCUMENT_INTERVAL_SECONDS` | `5` seconds; `5`–`3600` |
+
+Blank Settings values use the environment, then the default. Values are read at each protected dispatch, so changes apply without a restart. Invalid values identify their keys and reject the whole General tab save without writing any of its fields. Fractional values are rounded up to whole milliseconds.
+
+The protected action's timeout includes its pacing wait. The shipped Bourse Direct YAML therefore allows **70,000 ms per login phase**; a shorter budget can expire before dispatch. Any external-catalog recipe must carry a compatible login budget before real-portal qualification.
+
+A missing clock causes a full-interval first wait. Reservations use short SQLite compare-and-swap transactions; sleeping occurs outside the transaction and every wakeup re-reads the clock. Reservation slots are separated by the configured interval and timestamps never move backwards. Deadline expiry before the reserved slot means zero dispatch. Stored-session proof and verify-only resume bypass pacing; the single explicit login retry shares the same clock.
+
+Native candidate login submits, explicit retry submits, original/PDF reads, statement HTML reads marked `paced=True`, statement account submissions marked `paced=True`, and statement-period submissions use these clocks. Notice HTML, calendar navigation, manual operator submissions, and unrelated recipes remain unpaced. See the [adapter contract](BOURSE_DIRECT_ADAPTER.md#request-pacing-issue-80) for the exact dispatch boundary.
+
+For upgrades from flowcool's fork, stop the old writer before opening the migrated database. When legacy evidence exists, an idempotent seed reads:
+
+- legacy Settings `login_request_interval_seconds` (default `60`, allowed `60`–`3600`) and `document_request_interval_seconds` (default `5`, allowed `0.1`–`3600`), with missing/empty values selecting the defaults;
+- `BC_DATA_DIR/runs/bourse-direct-rate.json` and `bourse-direct-document-rate.json` (default `APP_DIR/data/runs/`), each containing `{"at": <Unix seconds>}` with optional fractional seconds.
+
+The seed rounds timestamps up to milliseconds, keeps the later official/legacy reservation, and preserves the higher legacy, official-floor, or current official interval. It never lowers an existing Settings or environment-derived value and never modifies the legacy files. Reopening the database repeats the seed without changes. Missing or malformed files are ignored conservatively; without a usable reservation, the full first wait applies and higher Settings must be carried forward explicitly. Real-portal pacing qualification remains a separate release gate.
 
 ### Optional Yily provider
 

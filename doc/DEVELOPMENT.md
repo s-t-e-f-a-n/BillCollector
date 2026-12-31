@@ -27,7 +27,11 @@ What happens:
 - `--debug` pauses before every step: `Step N: <description> [press Enter to continue]` on stdin - step through the portal and watch what the engine sees. A closed stdin (EOF) logs once and continues without pausing.
 - Every step is recorded in the SQLite DB (`apps/db/bc.db`) together with the interactive elements that were found on the page - use these records to identify and fix failing steps.
 
-VS Code launch configuration (`.vscode/launch.json` in your local clone - not committed to the repository):
+## Database schema notes
+
+`ProviderRequestClock(provider, kind, last_at_ms)` is an additive, idempotent table for issue #80's shared reservation slots. Its primary key is `(provider, kind)`. Reservation updates use short `BEGIN IMMEDIATE` compare-and-swap transactions and never move a timestamp backwards. Existing databases gain the table through `CREATE TABLE IF NOT EXISTS`; no control-protocol version change is required. When legacy Settings or companion JSON files are present, database initialization also runs the idempotent cutover seed described in [configuration](CONFIGURATION.md#bourse-direct-request-pacing-issue-80).
+
+## VS Code launch configuration (`.vscode/launch.json` in your local clone - not committed to the repository):
 
 ```json
 {

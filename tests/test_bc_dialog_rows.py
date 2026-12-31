@@ -447,3 +447,31 @@ def test_deadline_bounds_the_wait_for_a_fresh_dialog(session, step, options, inv
     assert invoke(page, step, "timed out") == ([], "failed")
     assert page.evaluate("fixture.opens") == ["A"]
     assert page.evaluate("fixture.clicks") == []
+
+
+def test_baseline_evidence_includes_known_items(session, step, invoke, monkeypatch):
+    contexts = []
+    original = runner._RunContext
+
+    def capture(*args):
+        ctx = original(*args)
+        contexts.append(ctx)
+        return ctx
+
+    monkeypatch.setattr(runner, "_RunContext", capture)
+    page = session()
+    _, outcome = invoke(page, step)
+    assert outcome == "new_documents"
+    page = session()
+    assert invoke(page, step) == ([], "duplicates_only")
+    page = session()
+    page.evaluate("fixture.offered.A.push('03')")
+    _, outcome = invoke(page, step)
+    assert outcome == "new_documents"
+
+    snapshots = [ctx.collection_evidence for ctx in contexts]
+    assert len(snapshots) == 3
+    assert all(len(items) == 1 for items in snapshots)
+    assert [items[0]["candidate_count"] for items in snapshots] == [4, 4, 5]
+    assert snapshots[0][0]["row_list_digest"] == snapshots[1][0]["row_list_digest"]
+    assert snapshots[1][0]["row_list_digest"] != snapshots[2][0]["row_list_digest"]

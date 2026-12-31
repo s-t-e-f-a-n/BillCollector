@@ -186,3 +186,23 @@ def test_runner_reuses_persisted_keys_on_a_fresh_context(portal, recipe, tmp_pat
         finally:
             db.close()
     assert len(calls) == 3
+
+
+def test_filtered_evidence_callback_includes_known_items(portal, recipe):
+    session, save, _, _, _ = portal
+    options = options_of(recipe)
+    seen = []
+    page = session()
+    assert collect_filtered_rows(
+        page, page.context, save, options, set(),
+        evidence_callback=seen.append,
+    ) == KEYS
+    known = {key.split("=", 1)[1] for key in KEYS}
+    page = session()
+    assert collect_filtered_rows(
+        page, page.context, save, options, known,
+        evidence_callback=seen.append,
+    ) == []
+    assert len(seen) == 2
+    assert [snapshot["candidate_count"] for snapshot in seen] == [3, 3]
+    assert seen[0]["row_list_digest"] == seen[1]["row_list_digest"]

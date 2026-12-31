@@ -255,6 +255,44 @@ class DownloadAllTests(unittest.TestCase):
         listing = _Listing(page, context, items)
         return page, context, listing
 
+    def test_evidence_callback_uses_inventory(self):
+        page, context, listing = self.setup_listing([
+            {"data-key": "one", "download": "one"},
+            {"data-key": "two", "download": "two"},
+        ])
+        structures = [
+            {
+                "index": index,
+                "visible": True,
+                "structure": {
+                    "tag": "A",
+                    "parent": "DIV",
+                    "sibling": index,
+                    "classes": ["invoice"],
+                    "children": ["SPAN"],
+                },
+            }
+            for index in range(2)
+        ]
+        original = listing.evaluate_all
+
+        def evaluate(script, attribute=None):
+            if attribute is None:
+                return structures
+            return original(script, attribute)
+
+        listing.evaluate_all = evaluate
+        seen = []
+        download_all(
+            page, context, listing, lambda item: item, self.options,
+            evidence_callback=seen.append,
+        )
+        assert len(seen) == 1
+        assert seen[0]["candidate_count"] == 2
+        assert set(seen[0]) == {
+            "candidate_count", "dom_fingerprint", "row_list_digest"
+        }
+
     def test_direct_popup_and_navigation_downloads(self):
         page, context, listing = self.setup_listing([
             {"data-key": "one", "download": "one", "navigate": True},

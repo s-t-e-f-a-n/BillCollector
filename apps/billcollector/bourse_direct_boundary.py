@@ -16,7 +16,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
-from . import config
+from . import config, pacing
 from .collection import CollectionError
 from .interrupt import RunInterrupted
 
@@ -179,7 +179,7 @@ def _data(value):
 class Acquisition:
     """Capabilities for the fixed adapter. No vault, DB or login callback."""
 
-    def __init__(self, ctx, spec, options, save_download):
+    def __init__(self, ctx, spec, options, save_download, pace=None):
         from .calendar import _months
 
         validate_options(options)
@@ -192,6 +192,8 @@ class Acquisition:
         self._statements_enabled = options.get('collect_statements', False)
         self._statement_periods = None
         self._submitted_periods = set()
+        self._pace = pace or (lambda kind, timeout_ms: pacing.wait_for_candidate(
+            ctx, kind, timeout_ms))
         self._origin = self._origin_of(ctx.page.url.split('#', 1)[0])
 
     @staticmethod
@@ -212,6 +214,10 @@ class Acquisition:
             raise CollectionError('adapter total deadline expired')
         return remaining
 
+    def _pace_dispatch(self, kind):
+        self._pace(kind, self.remaining_ms())
+        self.remaining_ms()
+
     def offered(self, count, *, statements=False):
         """Count every offered item, including repeats, before reading a month."""
         self.remaining_ms()
@@ -223,22 +229,27 @@ class Acquisition:
             self._statement_periods = count
         self._offered += count
 
-    def call(self, name, **arguments):
+    def call(self, name, *, paced=False, **arguments):
         """Use one declared C3 chain; dynamic kwargs replace its last arguments."""
         if name not in self._chains:
             raise CollectionError('adapter chain is not declared')
+        if not isinstance(paced, bool):
+            raise CollectionError('adapter pacing flag is invalid')
         chain = copy.deepcopy(self._chains[name])
         if arguments:
             chain[-1]['arguments'] = [arguments]
         _validate_chains({name: chain})
         previous, result = self._page, None
-        for entry in chain:
+        for index, entry in enumerate(chain):
             remaining = self.remaining_ms()
             method = getattr(previous, entry['method'])
             args = entry.get('arguments', [])
             positional = ['Enter'] if args == ['Enter'] else []
             kwargs = {key: value for item in ([] if positional else args)
                       for key, value in item.items()}
+            if paced and index == len(chain) - 1:
+                self._pace_dispatch('document')
+                remaining = self.remaining_ms()
             # A zero timeout means unbounded in Playwright. Replace it here.
             if callable(method) and 'timeout' in inspect.signature(method).parameters:
                 kwargs['timeout'] = min(kwargs.get('timeout') or remaining, remaining)
@@ -247,12 +258,16 @@ class Acquisition:
         self.remaining_ms()
         return _data(result)
 
-    def read(self, url, *, pdf=False):
+    def read(self, url, *, pdf=False, paced=None):
         """Read unchanged bytes through the current authenticated request context."""
+        if paced is not None and not isinstance(paced, bool):
+            raise CollectionError('adapter pacing flag is invalid')
         if self._origin_of(url) != self._origin or len(url) > 16384:
             raise CollectionError('adapter request origin changed')
         if self._reads >= self._maximum * 2:
             raise CollectionError('adapter request limit exceeded')
+        if pdf or paced is True:
+            self._pace_dispatch('document')
         self._reads += 1
         response = self._context.request.get(
             url, max_redirects=0, timeout=min(30_000, self.remaining_ms()))
@@ -340,6 +355,7 @@ class Acquisition:
             # Intercept the Chromium response as well as the request. A route
             # callback only sees the first URL and cannot prevent a redirect.
             session.on('Fetch.requestPaused', continue_submission)
+            self._pace_dispatch('document')
             session.send('Fetch.enable', {'patterns': [{'urlPattern': '*'}]})
             self._submitted_periods.add(period)
             timeout = min(30_000, self.remaining_ms())

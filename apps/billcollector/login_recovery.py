@@ -1,8 +1,9 @@
 import copy
 import hashlib
+import time
 from pathlib import Path
 
-from . import config, login, recipes
+from . import config, login, pacing, recipes
 from .interrupt import RunInterrupted
 from .notify import notify_login_locked
 
@@ -189,6 +190,28 @@ def _retry_login(ctx, expected_recipe_sha256):
     response = _checkpoint(ctx, snapshot, options, proven, None, False, False, False)
     if response is not None:
         return response
+    submit_deadline = None
+    if getattr(ctx, "bourse_direct_candidate", None) is not None:
+        submit_deadline = time.monotonic() + options["timeout_ms"] / 1000
+    if submit_deadline is not None:
+        try:
+            remaining_ms = max(0, (submit_deadline - time.monotonic()) * 1000)
+            pacing.wait_for_candidate(ctx, "login", remaining_ms)
+            if time.monotonic() >= submit_deadline:
+                raise pacing.RequestPacingTimeout(
+                    "Login retry deadline expired before dispatch")
+        except RunInterrupted:
+            raise
+        except pacing.RequestPacingTimeout:
+            return _checkpoint(
+                ctx, snapshot, options, proven,
+                "Login retry deadline expired before dispatch; no attempt reserved",
+                False, False, True)
+        except Exception as error:
+            return _checkpoint(
+                ctx, snapshot, options, proven,
+                f"Login retry pacing failed ({type(error).__name__}); no attempt reserved",
+                False, False, True)
     if not ctx.db.reserve_login_attempt(
             ctx.task["id"], ctx.run_id, options["max_failures"]):
         _blocked(ctx, "Login attempt refused; check the task login block",
@@ -198,6 +221,11 @@ def _retry_login(ctx, expected_recipe_sha256):
         "Recipe changed before dispatch; attempt settled", True, False, False)
     if response is not None:
         return response
+    if submit_deadline is not None and time.monotonic() >= submit_deadline:
+        return _checkpoint(
+            ctx, snapshot, options, proven,
+            "Login retry deadline expired before dispatch; attempt settled",
+            True, False, True)
     try:
         executor(phase["submit"], parent_number)
     except RunInterrupted:

@@ -252,7 +252,7 @@ def _collect_statements(api, kind, notice_account, base):
     account = chosen["value"]
     if not chosen["selected"]:
         api.call("select_statement_account", value=account)
-        api.call("submit_statement_account")
+        api.call("submit_statement_account", paced=True)
         transition_deadline = api.remaining_ms() - 5000
         while True:
             view = api.call("statement_view")
@@ -286,7 +286,7 @@ def _collect_statements(api, kind, notice_account, base):
         day = _statement_target(target, account, month, base)
         if day > today:
             raise ValueError("offered statement date is in the future")
-        original_page = _Document(api.read(target).decode("utf-8", "replace"))
+        original_page = _Document(api.read(target, paced=True).decode("utf-8", "replace"))
         links = [item["href"] for item in original_page.links
                  if item.get("href") and item["text"].strip() == "Format PDF"]
         if len(links) != 1:

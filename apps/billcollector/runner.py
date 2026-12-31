@@ -69,6 +69,7 @@ from websockets.exceptions import ConnectionClosed as WsConnectionClosed
 from websockets.sync.client import connect as ws_connect
 
 from . import baseline, collection, config, display, downloads, egress, notify, recipe_safety
+from . import pacing
 from .capture import _CAPTURE_CONSOLE_PREFIX, _CAPTURE_INSTALLER_JS
 from .db import Database, now
 from .interrupt import RunInterrupted
@@ -2783,8 +2784,9 @@ def _execute_login(ctx, step, service_name=None):
             pass
     # After a submission, any later state may be the portal's next state.
     # Poll all markers within one deadline, with final authentication first.
-    def next_phase(current):
-        deadline = time.monotonic() + options["timeout_ms"] / 1000
+    def next_phase(current, deadline=None):
+        if deadline is None:
+            deadline = time.monotonic() + options["timeout_ms"] / 1000
         while True:
             if locator.is_visible():
                 record_proof()
@@ -2804,6 +2806,15 @@ def _execute_login(ctx, step, service_name=None):
             phase = phases[index]
             for preparation in phase.get("steps", []):
                 _execute_step(ctx, preparation, parent_step=step["step"], single_attempt=True)
+            submit_deadline = None
+            if getattr(ctx, "bourse_direct_candidate", None) is not None:
+                submit_deadline = time.monotonic() + options["timeout_ms"] / 1000
+            if submit_deadline is not None:
+                remaining_ms = max(0, (submit_deadline - time.monotonic()) * 1000)
+                pacing.wait_for_candidate(ctx, "login", remaining_ms)
+                if time.monotonic() >= submit_deadline:
+                    raise pacing.RequestPacingTimeout(
+                        "Login request deadline expired before dispatch")
             if not reserved:
                 if not ctx.db.reserve_login_attempt(ctx.task["id"], ctx.run_id,
                                                     options["max_failures"]):
@@ -2813,17 +2824,23 @@ def _execute_login(ctx, step, service_name=None):
                         notify_login_locked(ctx.db, task)
                     raise StepAbortError("Login attempt refused; check the task login block")
                 reserved = True
+            if submit_deadline is not None and time.monotonic() >= submit_deadline:
+                raise pacing.RequestPacingTimeout(
+                    "Login request deadline expired before dispatch")
             _execute_step(ctx, phase["submit"], parent_step=step["step"], single_attempt=True)
-            index = next_phase(index)
+            index = next_phase(index, submit_deadline)
         return  # next_phase proved the final authenticated session.
     except RunInterrupted:
         raise
+    except pacing.RequestPacingTimeout:
+        if reserved:
+            logger.warning("Login reservation expired before dispatch")
     except Exception as e:
         if not reserved:
             raise  # Preparation failed before any submission was reserved.
         # Never retry an uncertain phase, including a locator or DB error.
         logger.warning("Login submission has no success proof (%s)", type(e).__name__)
-    if settle_attempt(ctx.db, ctx.task["id"], ctx.run_id):
+    if reserved and settle_attempt(ctx.db, ctx.task["id"], ctx.run_id):
         raise StepAbortError("Login attempt limit reached; task blocked")
     while True:
         ctx._pause_service_name = service_name

@@ -213,6 +213,9 @@ def test_manual_egress_installs_route_before_navigation(monkeypatch):
         def goto(self, url, wait_until):
             events.append(("goto", url, wait_until))
 
+        def wait_for_timeout(self, timeout):
+            events.append(("dispatch", timeout))
+
     class Context:
         pages = [Page()]
 
@@ -260,6 +263,7 @@ def test_manual_egress_installs_route_before_navigation(monkeypatch):
     manual.context.callback()
     assert events[-1] == ("paste", None)
     manual.pump()
+    assert events[-1] == ("dispatch", egress.PUMP_MS)
     manual.close()
 
 

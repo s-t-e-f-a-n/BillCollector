@@ -12,6 +12,7 @@ from urllib.parse import urlsplit
 from . import recipe_safety
 
 ALLOW_PRIVATE_EGRESS = False
+PUMP_MS = 500  # event time per tick of a manual session's waiting loop
 _ACTIVE_PROXIES = weakref.WeakSet()
 _ACTIVE_LOCK = threading.Lock()
 
@@ -276,12 +277,17 @@ class ManualEgress:
             raise
 
     def pump(self):
-        """Process pending CDP events, including the paste-only clear hook."""
+        """Process pending CDP events, including the paste-only clear hook.
+
+        Every request of the session waits for the route barrier, whose
+        handler runs only while a Playwright call dispatches events. Reading
+        a cached property such as ``page.url`` does not dispatch any."""
         for page in self.context.pages:
             try:
-                _ = page.url
+                page.wait_for_timeout(PUMP_MS)
+                return
             except Exception:
-                pass
+                continue  # closed meanwhile: use another page
 
     def close(self):
         self._pw.stop()

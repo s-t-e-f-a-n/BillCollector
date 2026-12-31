@@ -174,16 +174,20 @@ def _rfb_auth_path(path):
 
 
 def write_rfb_auth(path, password):
-    """Create a mode-0600 x11vnc auth file without password argv."""
+    """Create a mode-0600 x11vnc auth file without password argv.
+
+    With the file as its only argument, ``-storepasswd`` asks on stdin for
+    the password, its repetition and a confirmation. The two-argument form
+    takes its first argument literally: it has no stdin placeholder."""
     path = _rfb_auth_path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     try:
         proc = subprocess.run(
-            ["x11vnc", "-storepasswd", "%stdin", str(path)],
-            input=f"{password}\n", capture_output=True, text=True, timeout=15)
+            ["x11vnc", "-storepasswd", str(path)],
+            input=f"{password}\n{password}\ny\n", capture_output=True, text=True, timeout=15)
     except (FileNotFoundError, subprocess.TimeoutExpired, OSError) as e:
         raise DisplayError(f"could not create the VNC auth file: {e}") from e
-    if proc.returncode != 0:
+    if proc.returncode != 0 or not path.exists():
         raise DisplayError("x11vnc -storepasswd failed")
     os.chmod(path, 0o600)
     return path

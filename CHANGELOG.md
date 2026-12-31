@@ -11,6 +11,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- Declarative `download_documents` with strict localized date parsing,
+  deterministic parse-sort-dedupe intent strategies, candidate guards, and
+  non-fatal date-order baseline warnings with aspect-specific acceptance
+  (community response Phase 2; baseline issues #24, #50).
 - Collection baseline/staleness evidence, non-fatal drift/redesign/stale
   warnings, and latest-warning aspect acceptance for bounded daemon collectors
   (issues #24, #50).

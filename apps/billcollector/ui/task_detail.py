@@ -38,6 +38,7 @@ from ..db import Database
 from ..orchestrator import Orchestrator
 from ..scheduler import TaskScheduler
 from .auth import require_auth
+from . import baseline as baseline_ui
 from .downloads import BODY as DOWNLOAD_BODY
 from .downloads import COLUMNS as DOWNLOAD_COLUMNS
 from .downloads import build_download_rows
@@ -462,6 +463,31 @@ def register_task_detail(db: Database, orchestrator: Orchestrator,
         ui.label("Run history").classes("text-h6")
         history_box = ui.column().classes("w-full").mark("detail-history")
         history_sig = {"sig": None}
+        ui.label("Baseline events").classes("text-h6")
+        events_box = ui.column().classes("w-full").mark("detail-baseline-events")
+
+        def confirm_baseline_accept(run_id, warning):
+            with ui.dialog() as dialog, ui.card():
+                ui.label(f"Accept {warning} for run {run_id}?").classes("text-h6")
+                ui.label(
+                    "Only this baseline aspect advances. Other fields and warnings are unchanged."
+                ).classes("text-sm text-slate-400")
+                with ui.row().classes("w-full justify-end gap-2"):
+                    ui.button("Cancel", on_click=dialog.close)
+
+                    def accept():
+                        try:
+                            db.accept_baseline_warning(task_id, run_id, warning)
+                        except ValueError as error:
+                            ui.notify(str(error), type="warning")
+                        else:
+                            dialog.close()
+                            ui.notify("Baseline accepted", type="positive")
+                            render_history()
+
+                    ui.button("Accept", on_click=accept).props("color=primary").mark(
+                        f"detail-baseline-accept-confirm-{warning}")
+            dialog.open()
 
         def render_history() -> None:
             """The run history (D4.1b): one expansion per run (newest
@@ -470,12 +496,14 @@ def register_task_detail(db: Database, orchestrator: Orchestrator,
             so the poll keeps the user's expanded state in between."""
             runs = db.list_runs(task_id)
             sig = tuple((r["id"], r["result"], r["ended_at"],
-                         r["collection_outcome"]) for r in runs)
+                         r["collection_outcome"], r["warnings_json"],
+                         r["baseline_evidence_json"]) for r in runs)
             if sig == history_sig["sig"]:
                 return
             history_sig["sig"] = sig
             history_box.clear()
             with history_box:
+                latest_id = runs[0]["id"] if runs else None
                 for run in runs:
                     label = (
                         f"Run {run['id']} · {_fmt_ts(run['started_at'])} → "
@@ -485,7 +513,19 @@ def register_task_detail(db: Database, orchestrator: Orchestrator,
                     )
                     if run["collection_outcome"]:
                         label += f" · {run['collection_outcome']}"
+                    note = baseline_ui.note(run)
+                    if note:
+                        label += f" · {note}"
                     with ui.expansion(label).classes("w-full"):
+                        active_warnings = baseline_ui.warnings(run)
+                        if run["id"] == latest_id and active_warnings:
+                            with ui.row().classes("items-center gap-2 flex-wrap"):
+                                for warning in active_warnings:
+                                    ui.button(
+                                        f"Accept {warning}",
+                                        on_click=lambda _e, r=run["id"], w=warning:
+                                            confirm_baseline_accept(r, w),
+                                    ).mark(f"detail-baseline-accept-{warning}")
                         if run["result"] is None:
                             with ui.row().classes("w-full justify-end"):
                                 with ui.link("View run",
@@ -520,6 +560,11 @@ def register_task_detail(db: Database, orchestrator: Orchestrator,
                         else:
                             ui.label("No step rows recorded.").classes(
                                 "text-slate-400")
+            events_box.clear()
+            for event in db.list_baseline_events(task_id):
+                ui.label(
+                    f"{event['created_at']} · run {event['run_id']} · {event['warning']}"
+                ).classes("text-xs text-slate-400").mark(f"baseline-event-{event['id']}")
 
         render_history()
 

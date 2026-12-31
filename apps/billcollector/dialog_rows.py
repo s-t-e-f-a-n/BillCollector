@@ -7,6 +7,7 @@ import time
 
 from playwright.sync_api import Error as PlaywrightError
 
+from . import baseline
 from . import collection
 from .collection import CollectionError
 from .interrupt import RunInterrupted
@@ -340,9 +341,10 @@ class _DialogCollection:
         self.remaining()
         return save_download(observed[0], source_key=key)
 
-    def collect(self, save_download, known_keys):
+    def collect(self, save_download, known_keys, *, evidence_callback=None):
         rows = self.rows()
         inventory = []
+        snapshots = []
         offered = 0
         for row_index, outer in enumerate(rows):
             self.open(row_index, rows)
@@ -352,11 +354,20 @@ class _DialogCollection:
             for index in range(len(items)):
                 with self.control("items", index, items, limit=limit):
                     pass
+            snapshot = None
+            if evidence_callback is not None:
+                snapshot = baseline.capture(
+                    self.page.locator(self.options["dialog"]["selector"]).locator(
+                        self.options["items"]["selector"]), items)
             self.close(expected_items=items)
             self.rows(rows)
             inventory.append((items, keys))
+            if snapshot is not None:
+                snapshots.append(snapshot)
             offered += len(items)
 
+        if evidence_callback is not None:
+            evidence_callback(baseline.combine(snapshots))
         count = sum(key not in known_keys for _, keys in inventory for key in keys)
         records = []
         for row_index, (items, keys) in enumerate(inventory):
@@ -386,7 +397,8 @@ class _DialogCollection:
             raise CollectionError("dialog browser cleanup failed") from None
 
 
-def collect_dialog_rows(page, context, save_download, options, known_keys):
+def collect_dialog_rows(page, context, save_download, options, known_keys,
+                        *, evidence_callback=None):
     """Inventory all rows before clicking any invoice and persist only completed keys."""
     validate_options(options)
     listeners = ExitStack()
@@ -397,7 +409,8 @@ def collect_dialog_rows(page, context, save_download, options, known_keys):
         action = _DialogCollection(page, options, events)
         page.evaluate("selectors => selectors.forEach(s => document.querySelector(s))",
                       list(selectors(options)))
-        return action.collect(save_download, known_keys)
+        return action.collect(
+            save_download, known_keys, evidence_callback=evidence_callback)
     except PlaywrightError:
         primary = CollectionError("dialog browser control or deadline failed")
         raise primary from None

@@ -45,6 +45,7 @@ at the next boundary after the resume.
 
 import copy
 import fcntl
+import inspect
 import json
 import logging
 import os
@@ -67,7 +68,7 @@ from playwright.sync_api import sync_playwright
 from websockets.exceptions import ConnectionClosed as WsConnectionClosed
 from websockets.sync.client import connect as ws_connect
 
-from . import collection, config, display, downloads, egress, notify, recipe_safety
+from . import baseline, collection, config, display, downloads, egress, notify, recipe_safety
 from .capture import _CAPTURE_CONSOLE_PREFIX, _CAPTURE_INSTALLER_JS
 from .db import Database, now
 from .interrupt import RunInterrupted
@@ -220,6 +221,18 @@ def derive_outcome(completed: bool, rows: list, empty_proven: bool,
     return "failed"
 
 
+def _baseline_finalization(db, task_id, ctx, outcome, ended_at):
+    document = baseline.evidence_document(
+        getattr(ctx, "collection_evidence", []))
+    warnings = []
+    if outcome == "duplicates_only" and document["evaluated"]:
+        warnings = baseline.evaluate_baseline(
+            db.get_task(task_id), document["snapshots"][0], datetime.now())
+    snapshot = document["snapshots"][0] if document["evaluated"] else None
+    task_fields = baseline.advancement(outcome, snapshot, warnings, ended_at)
+    return document, warnings, task_fields
+
+
 def run_result(completed: bool, rows: list, empty_proven: bool,
                pause_outcome=None, *, all_items_known: bool = False) -> str:
     """Terminal Run.result of a finished run (C4, issue #24).
@@ -334,6 +347,7 @@ class _RunContext:
         self.collection_completed_keys = {}
         self.collection_actions_ran = 0
         self.collection_actions_proven = 0
+        self.collection_evidence = []
         self.all_items_known = False
         self.context = None
         self.page = None
@@ -2194,9 +2208,24 @@ def _process_step(bcs, step, collection_actions=None):
     return page_state
 
 
+def _accepts_keyword(action, keyword):
+    target = getattr(action, "side_effect", None) or action
+    try:
+        parameters = inspect.signature(target).parameters.values()
+    except (TypeError, ValueError):
+        return True
+    return any(
+        parameter.name == keyword
+        or parameter.kind == inspect.Parameter.VAR_KEYWORD
+        for parameter in parameters
+    )
+
+
 def _collection_actions(ctx, step=None):
     """Runner adapters for the shared bounded collection actions."""
 
+    if getattr(ctx, "collection_evidence", None) is None:
+        ctx.collection_evidence = []
     collection_filenames = getattr(ctx, "collection_filenames", None)
     if collection_filenames is None:
         collection_filenames = set()
@@ -2241,6 +2270,9 @@ def _collection_actions(ctx, step=None):
         })
         return record
 
+    def record_evidence(snapshot):
+        ctx.collection_evidence.append(snapshot)
+
     def download(locator, options):
         # Empty-proof accounting (C4, issue #24): count the call before the
         # action so a raised (graceful-failed) action counts as ran, never
@@ -2253,6 +2285,10 @@ def _collection_actions(ctx, step=None):
             completed_keys.update(
                 key[len(prefix):] for key in ctx.db.known_source_keys(ctx.task["id"])
                 if key.startswith(prefix))
+        evidence_kwargs = (
+            {"evidence_callback": record_evidence}
+            if _accepts_keyword(collection.download_all, "evidence_callback") else {}
+        )
         records = collection.download_all(
             ctx.page,
             ctx.context,
@@ -2261,6 +2297,7 @@ def _collection_actions(ctx, step=None):
             options,
             completed_keys=completed_keys,
             keyed_save=True,
+            **evidence_kwargs,
         )
         if (not records and isinstance(options, dict)
                 and options.get("allow_empty") is True):
@@ -2297,7 +2334,14 @@ def _collection_actions(ctx, step=None):
             key[len(prefix):] for key in ctx.db.known_source_keys(ctx.task["id"])
             if key.startswith(prefix)
         }
-        records = collect_filtered_rows(ctx.page, ctx.context, save_download, options, known)
+        evidence_kwargs = (
+            {"evidence_callback": record_evidence}
+            if _accepts_keyword(collect_filtered_rows, "evidence_callback") else {}
+        )
+        records = collect_filtered_rows(
+            ctx.page, ctx.context, save_download, options, known,
+            **evidence_kwargs,
+        )
         if not records:
             ctx.all_items_known = True
         return records
@@ -2319,9 +2363,14 @@ def _collection_actions(ctx, step=None):
             )
 
         ctx.collection_actions_ran += 1
+        evidence_kwargs = (
+            {"evidence_callback": record_evidence}
+            if _accepts_keyword(collect_dialog_rows, "evidence_callback") else {}
+        )
         records = collect_dialog_rows(
             ctx.page, ctx.context, save_dialog_download, options,
             ctx.db.known_source_keys(ctx.task["id"]),
+            **evidence_kwargs,
         )
         if not records:
             ctx.all_items_known = True
@@ -3193,11 +3242,18 @@ def _run_task(task_id: int, debug: bool = False, *, date_from=None,
                     # The run row always ends with a terminal result, even
                     # when the vault preflight or an unexpected error stopped
                     # the run before the step loop ran.
-                    db.update_run(run_id, result=result, ended_at=now(),
-                                  collection_outcome=derive_outcome(
-                                      completed, rows, empty_proven,
-                                      all_items_known=all_items_known),
-                                  date_from=dates.date_from.isoformat())
+                    ended_at = now()
+                    outcome = derive_outcome(
+                        completed, rows, empty_proven,
+                        all_items_known=all_items_known)
+                    document, warnings, task_fields = _baseline_finalization(
+                        db, task_id, ctx, outcome, ended_at)
+                    db.finalize_run_baseline(
+                        run_id, task_id, result=result, ended_at=ended_at,
+                        collection_outcome=outcome,
+                        date_from=dates.date_from.isoformat(),
+                        evidence_document=document, warnings=warnings,
+                        task_fields=task_fields)
                     settle_attempt(db, task_id, run_id)
                     # A finished run releases the task: a resumed run ends
                     # "running", a cancel or deadline timeout ends

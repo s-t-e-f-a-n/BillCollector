@@ -156,6 +156,12 @@ def open_task_dialog(db: Database, scheduler: TaskScheduler, refresh,
             value=task["date_window_days"] if task is not None else 90,
             min=1, step=1,
         ).mark("task-date-window")
+        stale_input = ui.number(
+            "Stale after days (blank = NULL, 0 = disabled)",
+            value=(task["stale_after_days"]
+                   if task is not None else 40),
+            min=0, step=1,
+        ).mark("task-stale-after-days")
 
         with ui.row().classes("w-full justify-end items-center gap-2"):
             ui.button("Cancel", on_click=close_drawer).props("flat")
@@ -173,6 +179,19 @@ def open_task_dialog(db: Database, scheduler: TaskScheduler, refresh,
                 ui.notify("Date window must be a positive integer", type="negative")
                 return
             window = int(window)
+            raw_stale = stale_input.value
+            if raw_stale is None or raw_stale == "":
+                stale_after_days = None
+            elif (isinstance(raw_stale, bool)
+                    or not isinstance(raw_stale, (int, float))
+                    or not math.isfinite(raw_stale) or raw_stale < 0
+                    or raw_stale != int(raw_stale)):
+                ui.notify(
+                    "Stale after days must be blank or a non-negative integer",
+                    type="negative")
+                return
+            else:
+                stale_after_days = int(raw_stale)
             if cron is not None and not _valid_cron(cron):
                 ui.notify(f"Invalid cron expression: {cron!r}", type="negative")
                 return
@@ -193,7 +212,8 @@ def open_task_dialog(db: Database, scheduler: TaskScheduler, refresh,
                     service, user,
                     enabled=enabled, cron=cron, date_window_days=window,
                     profile_dir=str(config.profile_dir_for(service, user)),
-                    mode=mode, start_url=start_url)
+                    mode=mode, start_url=start_url,
+                    stale_after_days=stale_after_days)
                 scheduler.sync_task(new_id)
                 ui.notify(f"Task {service} / {user or '—'} created")
                 # Manual tasks run without a recipe (the session is the
@@ -205,7 +225,8 @@ def open_task_dialog(db: Database, scheduler: TaskScheduler, refresh,
             else:
                 db.update_task(task_id, cron=cron, enabled=int(enabled),
                                date_window_days=window, mode=mode,
-                               start_url=start_url)
+                               start_url=start_url,
+                               stale_after_days=stale_after_days)
                 scheduler.sync_task(task_id)
                 ui.notify(f"Task {task['service']} / {task['user'] or '—'} "
                           "updated")

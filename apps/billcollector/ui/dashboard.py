@@ -85,6 +85,7 @@ from ..recipes import recipe_login_kind
 from ..scheduler import TaskScheduler, job_id_for
 
 from .auth import require_auth
+from . import baseline as baseline_ui
 from .format import table_column
 from .layout import build_layout
 from .logpane import LogPane
@@ -166,9 +167,16 @@ ROW_BODY = """
       :class="[props.row.selected ? 'bg-sky-500/15 ring-1 ring-inset ring-sky-400/50' : (props.row.status === 'waiting' ? 'bg-amber-500/10' : ''), 'cursor-pointer']"
       @click="$event.currentTarget.dispatchEvent(new CustomEvent('rowclick', {detail: {id: props.row.id}, bubbles: true}))">
   <q-td v-for="col in props.cols" :key="col.name" :props="{ ...props, col: col }">
-      <q-badge v-if="col.name === 'status'"
-               :color="props.row.status_color"
-               outline>{{ props.row.status_label }}</q-badge>
+      <span v-if="col.name === 'status'" class="flex flex-col items-start gap-1">
+        <q-badge :color="props.row.status_color" outline>{{ props.row.status_label }}</q-badge>
+        <q-badge v-if="props.row.baseline_note" color="grey" outline>{{ props.row.baseline_note }}</q-badge>
+        <q-btn v-for="warning in props.row.baseline_warnings" :key="warning"
+               dense flat size="sm" color="primary" :label="`Accept ${warning}`"
+               :data-testid="`baseline-accept-${warning}`"
+               @click.stop="$event.currentTarget.dispatchEvent(new CustomEvent('rowaction', {detail: {action: 'baseline_accept', id: props.row.id, run_id: props.row.baseline_run_id, warning, task: props.row.task}, bubbles: true}))">
+          <q-tooltip>Accept only this baseline aspect</q-tooltip>
+        </q-btn>
+      </span>
       <q-badge v-else-if="col.name === 'login'"
                :color="props.row.login === 'blocked' ? 'red' : (props.row.login === 'pending' ? 'orange' : (props.row.login === 'protected' ? 'blue' : 'grey'))"
                outline>{{ props.row.login }}</q-badge>
@@ -483,6 +491,17 @@ def build_rows(db: Database, scheduler: TaskScheduler,
         else:
             status_label, status_color = _status_health(
                 latest["result"] if latest else None)
+        baseline_warnings = []
+        baseline_note = ""
+        baseline_run_id = None
+        if task_status == "idle" and latest is not None:
+            baseline_warnings = baseline_ui.warnings(latest)
+            baseline_note = baseline_ui.note(latest)
+            baseline_label, baseline_color = baseline_ui.status(latest)
+            if baseline_label is not None:
+                status_label, status_color = baseline_label, baseline_color
+            if baseline_warnings:
+                baseline_run_id = latest["id"]
         last_run, last_run_sub = _last_run_cell(latest)
         session, session_sub = _session_cell(task, latest)
         rows.append({
@@ -493,6 +512,9 @@ def build_rows(db: Database, scheduler: TaskScheduler,
             "status": task_status,
             "status_label": status_label,
             "status_color": status_color,
+            "baseline_warnings": baseline_warnings,
+            "baseline_note": baseline_note,
+            "baseline_run_id": baseline_run_id,
             "manual": manual,
             "omitted": bool(task["omitted"]),
             "login_blocked": bool(task["login_locked"] or task["login_pending_run_id"] is not None),
@@ -1277,6 +1299,29 @@ def register_dashboard(db: Database, orchestrator: Orchestrator,
                              service=new_task_service,
                              on_saved=system_pill.request_recheck)
 
+        def confirm_baseline_accept(task_id, run_id, warning, task_label):
+            with ui.dialog() as dialog, ui.card():
+                ui.label(f"Accept {warning} for {task_label}?").classes("text-h6")
+                ui.label(
+                    "Only this baseline aspect advances. Other fields and warnings are unchanged."
+                ).classes("text-sm text-slate-400")
+                with ui.row().classes("w-full justify-end gap-2"):
+                    ui.button("Cancel", on_click=dialog.close)
+
+                    def accept():
+                        try:
+                            db.accept_baseline_warning(task_id, run_id, warning)
+                        except ValueError as error:
+                            ui.notify(str(error), type="warning")
+                        else:
+                            dialog.close()
+                            ui.notify("Baseline accepted", type="positive")
+                            refresh()
+
+                    ui.button("Accept", on_click=accept).props("color=primary").mark(
+                        f"baseline-accept-confirm-{warning}")
+            dialog.open()
+
         async def on_row_action(e) -> None:
             """Row action buttons (D3.2/D3.3): Run/Pause/Resume / Stop /
             Edit / View run, routed from the body-slot icon buttons
@@ -1294,6 +1339,11 @@ def register_dashboard(db: Database, orchestrator: Orchestrator,
             newest run id (live first, else the last finished one - the
             run id, not the task id)."""
             detail = e.args if isinstance(e.args, dict) else {}
+            if detail.get("action") == "baseline_accept":
+                confirm_baseline_accept(
+                    detail.get("id"), detail.get("run_id"),
+                    detail.get("warning"), detail.get("task", detail.get("id")))
+                return
             if detail.get("action") == "view-run":
                 # The navigation leaves the page, so do not refresh. The
                 # None guard covers the edge where the run row was just

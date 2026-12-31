@@ -13,6 +13,7 @@ import time
 from contextlib import nullcontext
 from dataclasses import dataclass
 
+from . import baseline
 from .archives import pdf_download
 from .interrupt import RunInterrupted
 
@@ -484,7 +485,7 @@ def source_key(key_attribute, key):
 
 def download_all(page, context, locator, save_download, options,
                  *, completed_keys=None, before_download=None, deadline=None,
-                 keyed_save=False):
+                 keyed_save=False, evidence_callback=None):
     """Download every item from one stable, explicitly keyed locator.
 
     The initial ordered key set is the contract for the whole action.  The
@@ -535,6 +536,8 @@ def download_all(page, context, locator, save_download, options,
 
     keys = _snapshot(locator, key_attribute)
     _validate_snapshot(keys, max_items, allow_empty=allow_empty)
+    if evidence_callback is not None:
+        evidence_callback(baseline.public_evidence(baseline.capture(locator, keys)))
     if not keys:
         return []
     if completed_keys is None:

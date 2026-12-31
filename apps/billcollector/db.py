@@ -15,6 +15,7 @@ import sqlite3
 import threading
 from datetime import datetime
 
+from . import baseline
 from . import config
 from .variables import validate_window
 
@@ -49,6 +50,14 @@ def _normalize_start_url(value):
     return url or None
 
 
+def _normalize_stale_after_days(value):
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ValueError("stale_after_days must be NULL or a non-negative integer")
+    return value
+
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS Task (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -71,6 +80,11 @@ CREATE TABLE IF NOT EXISTS Task (
     mode TEXT NOT NULL DEFAULT 'auto',
     start_url TEXT,
     omitted INTEGER NOT NULL DEFAULT 0,
+    last_new_doc_at TEXT,
+    last_candidate_count INTEGER,
+    last_dom_fingerprint TEXT,
+    row_list_digest TEXT,
+    stale_after_days INTEGER DEFAULT 40,
     created_at TEXT,
     updated_at TEXT,
     UNIQUE (service, user)
@@ -93,7 +107,9 @@ CREATE TABLE IF NOT EXISTS Run (
     notes TEXT,
     collection_outcome TEXT,
     date_from TEXT,
-    recipe_sha256 TEXT
+    recipe_sha256 TEXT,
+    baseline_evidence_json TEXT,
+    warnings_json TEXT NOT NULL DEFAULT '[]'
 );
 CREATE TABLE IF NOT EXISTS RunVncSecret (
     run_id INTEGER PRIMARY KEY,
@@ -131,6 +147,17 @@ CREATE TABLE IF NOT EXISTS Settings (
     key TEXT PRIMARY KEY,
     value TEXT
 );
+CREATE TABLE IF NOT EXISTS BaselineEvent (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    task_id INTEGER NOT NULL,
+    run_id INTEGER NOT NULL,
+    warning TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    FOREIGN KEY (task_id) REFERENCES Task(id) ON DELETE CASCADE,
+    FOREIGN KEY (run_id) REFERENCES Run(id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_baseline_event_task_run
+    ON BaselineEvent(task_id, run_id);
 """
 
 
@@ -182,6 +209,11 @@ class Database:
                 "mode": "TEXT NOT NULL DEFAULT 'auto'",
                 "start_url": "TEXT",
                 "omitted": "INTEGER NOT NULL DEFAULT 0",
+                "last_new_doc_at": "TEXT",
+                "last_candidate_count": "INTEGER",
+                "last_dom_fingerprint": "TEXT",
+                "row_list_digest": "TEXT",
+                "stale_after_days": "INTEGER DEFAULT 40",
             }.items():
                 if name not in cols:
                     self.conn.execute(
@@ -217,6 +249,8 @@ class Database:
                 "collection_outcome": "TEXT",
                 "date_from": "TEXT",
                 "recipe_sha256": "TEXT",
+                "baseline_evidence_json": "TEXT",
+                "warnings_json": "TEXT NOT NULL DEFAULT '[]'",
             }.items():
                 if name not in run_cols:
                     self.conn.execute(
@@ -228,18 +262,20 @@ class Database:
     # ---- Task -------------------------------------------------------------
     def create_task(self, service, user, recipe_file=None, enabled=False,
                     cron=None, profile_dir=None, date_window_days=90,
-                    mode="auto", start_url=None):
+                    mode="auto", start_url=None, stale_after_days=40):
         validate_window(date_window_days)
         task_mode = _normalize_mode(mode)
         start = _normalize_start_url(start_url)
+        stale_after_days = _normalize_stale_after_days(stale_after_days)
         with self._lock:
             cur = self.conn.execute(
                 """INSERT INTO Task (service, user, recipe_file, enabled, cron, status,
                                       profile_dir, date_window_days, mode, start_url,
-                                      created_at, updated_at)
-                    VALUES (?, ?, ?, ?, ?, 'idle', ?, ?, ?, ?, ?, ?)""",
+                                      stale_after_days, created_at, updated_at)
+                    VALUES (?, ?, ?, ?, ?, 'idle', ?, ?, ?, ?, ?, ?, ?)""",
                 (service, user, recipe_file, int(bool(enabled)), cron,
-                 profile_dir, date_window_days, task_mode, start, now(), now()),
+                 profile_dir, date_window_days, task_mode, start, stale_after_days,
+                 now(), now()),
             )
             lastrowid = cur.lastrowid
             self.conn.commit()
@@ -269,6 +305,9 @@ class Database:
             fields["mode"] = _normalize_mode(fields["mode"])
         if "start_url" in fields:
             fields["start_url"] = _normalize_start_url(fields["start_url"])
+        if "stale_after_days" in fields:
+            fields["stale_after_days"] = _normalize_stale_after_days(
+                fields["stale_after_days"])
         fields["updated_at"] = now()
         cols = ", ".join(f"{k}=?" for k in fields)
         vals = list(fields.values()) + [task_id]
@@ -542,6 +581,85 @@ class Database:
                     "DELETE FROM RunVncSecret WHERE run_id=?", (run_id,))
             self.conn.execute(f"UPDATE Run SET {cols} WHERE id=?", vals)
             self.conn.commit()
+
+    def _update_baseline_fields(self, task_id, fields, updated_at):
+        self.conn.execute(
+            """UPDATE Task SET
+               last_new_doc_at=COALESCE(?, last_new_doc_at),
+               last_candidate_count=COALESCE(?, last_candidate_count),
+               last_dom_fingerprint=COALESCE(?, last_dom_fingerprint),
+               row_list_digest=COALESCE(?, row_list_digest),
+               updated_at=?
+               WHERE id=?""",
+            (fields.get("last_new_doc_at"),
+             fields.get("last_candidate_count"),
+             fields.get("last_dom_fingerprint"),
+             fields.get("row_list_digest"), updated_at, task_id))
+
+    def finalize_run_baseline(self, run_id, task_id, *, result, ended_at,
+                              collection_outcome, date_from, evidence_document,
+                              warnings, task_fields):
+        with self._lock, self.conn:
+            if result is not None:
+                self.conn.execute(
+                    "DELETE FROM RunVncSecret WHERE run_id=?", (run_id,))
+            self.conn.execute(
+                """UPDATE Run SET result=?, ended_at=?, collection_outcome=?,
+                   date_from=?, baseline_evidence_json=?, warnings_json=?
+                   WHERE id=?""",
+                (result, ended_at, collection_outcome, date_from,
+                 json.dumps(evidence_document, ensure_ascii=False),
+                 json.dumps(warnings), run_id))
+            if task_fields:
+                self._update_baseline_fields(task_id, task_fields, ended_at)
+
+    def accept_baseline_warning(self, task_id, run_id, warning):
+        if warning not in baseline.ACCEPT_FIELDS:
+            raise ValueError(f"unknown baseline warning: {warning}")
+        with self._lock, self.conn:
+            task = self.conn.execute(
+                "SELECT id FROM Task WHERE id=?", (task_id,)).fetchone()
+            run = self.conn.execute(
+                "SELECT * FROM Run WHERE id=? AND task_id=?",
+                (run_id, task_id)).fetchone()
+            if task is None or run is None:
+                raise ValueError("task/run not found for baseline acceptance")
+            latest = self.conn.execute(
+                "SELECT id FROM Run WHERE task_id=? ORDER BY id DESC LIMIT 1",
+                (task_id,)).fetchone()
+            if latest is None or latest["id"] != run_id:
+                raise ValueError("only the latest run warning can be accepted")
+            warnings = json.loads(run["warnings_json"] or "[]")
+            if warning not in warnings:
+                raise ValueError("baseline warning is not active on this run")
+            document = json.loads(run["baseline_evidence_json"] or "null")
+            if (not isinstance(document, dict) or document.get("evaluated") is not True
+                    or len(document.get("snapshots") or []) != 1):
+                raise ValueError("baseline acceptance requires one evaluated snapshot")
+            evidence = document["snapshots"][0]
+            accepted_at = now()
+            fields = baseline.accepted_fields(warning, evidence, accepted_at)
+            self._update_baseline_fields(task_id, fields, accepted_at)
+            remaining = [item for item in baseline.WARNING_ORDER
+                         if item in warnings and item != warning]
+            self.conn.execute(
+                "UPDATE Run SET warnings_json=? WHERE id=?",
+                (json.dumps(remaining), run_id))
+            cursor = self.conn.execute(
+                """INSERT INTO BaselineEvent (task_id, run_id, warning, created_at)
+                   VALUES (?, ?, ?, ?)""",
+                (task_id, run_id, warning, accepted_at))
+            return {
+                "fields": fields,
+                "warnings": remaining,
+                "event_id": cursor.lastrowid,
+            }
+
+    def list_baseline_events(self, task_id):
+        with self._lock:
+            return self.conn.execute(
+                """SELECT * FROM BaselineEvent WHERE task_id=? ORDER BY id""",
+                (task_id,)).fetchall()
 
     def set_run_vnc_password(self, run_id, password) -> None:
         """Store one live run's RFB password outside general Run rows."""

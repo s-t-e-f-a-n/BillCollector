@@ -7,6 +7,7 @@ import time
 
 from playwright.sync_api import Error as PlaywrightError
 
+from . import baseline
 from . import collection
 from .archives import pdf_download
 from .collection import CollectionError
@@ -258,7 +259,8 @@ def _verify_member(filename, invoice):
         raise CollectionError("ZIP member does not prove the selected invoice")
 
 
-def collect_filtered_rows(page, context, save_download, options, known_keys):
+def collect_filtered_rows(page, context, save_download, options, known_keys,
+                          *, evidence_callback=None):
     """Preflight all offered rows, then submit only pending, proved rows."""
     validate_options(options)
     deadline = time.monotonic() + options["timeout_ms"] / 1000
@@ -275,6 +277,11 @@ def collect_filtered_rows(page, context, save_download, options, known_keys):
         page.evaluate("selectors => selectors.forEach(s => document.querySelector(s))",
                       list(selectors(options)))
         invoices = _rows(page, options)
+        if evidence_callback is not None:
+            labels = [invoice.key for invoice in invoices]
+            snapshot = baseline.capture(
+                page.locator(options["rows"]["selector"]), labels)
+            evidence_callback(baseline.public_evidence(snapshot))
         fields = options["filters"]
         initial = [_control(page, field["selector"], field["control"]).input_value(timeout=remaining())
                    for field in fields]

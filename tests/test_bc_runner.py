@@ -13,6 +13,7 @@ import sys
 import tempfile
 import threading
 import time
+import types
 import unittest
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -1607,6 +1608,249 @@ class VerifiedResumeTests(unittest.TestCase):
         self.assertIsNone(outcome)
         self.assertEqual(seen, ["Old 1", "New 2"])
         self.assertIsNone(ctx._verified_resume)
+
+
+def _install_fake_documents(monkeypatch):
+    module = types.ModuleType('billcollector.documents')
+
+    class DateParseError(Exception):
+        def __init__(self, row_index):
+            self.row_index = row_index
+            super().__init__('synthetic-secret')
+
+    class CandidatesBelowMinimum(Exception):
+        def __init__(self, observed, minimum):
+            self.observed = observed
+            self.minimum = minimum
+            super().__init__('synthetic-secret')
+
+    module.DateParseError = DateParseError
+    module.CandidatesBelowMinimum = CandidatesBelowMinimum
+    monkeypatch.setitem(sys.modules, 'billcollector.documents', module)
+    return module
+
+
+@pytest.mark.parametrize('wrapped', [False, True])
+def test_download_documents_dispatch_uses_the_pinned_collector(monkeypatch, wrapped):
+    module = _install_fake_documents(monkeypatch)
+    observation = {'direction': 'desc', 'anomalies': [], 'window': ['2026-01-01', '2026-01-31']}
+    calls = []
+
+    def collect(page, context, save_download, options, known_keys, *, evidence_callback=None):
+        calls.append({
+            'page': page,
+            'context': context,
+            'save_download': save_download,
+            'options': options,
+            'known_keys': known_keys,
+            'evidence_callback': evidence_callback,
+        })
+        evidence_callback({'date_order': observation} if wrapped else observation)
+        return []
+
+    module.collect_documents = collect
+    page = object()
+    context = object()
+    db = mock.Mock()
+    db.known_source_keys.return_value = {
+        'data-bc-invoice-key=known',
+        'another-namespace=ignored',
+    }
+    ctx = types.SimpleNamespace(
+        page=page,
+        context=context,
+        db=db,
+        task={'id': 4},
+        run_id=9,
+        files_downloaded=[],
+    )
+    options = {'documents': {}, 'intent': {'strategy': 'all_unseen'}}
+    actions = runner._collection_actions(ctx, {'step': 3})
+    assert actions['download_documents'](page, options) == []
+    assert len(calls) == 1
+    call = calls[0]
+    assert call['page'] is page and call['context'] is context
+    assert callable(call['save_download'])
+    assert call['options'] is options
+    assert call['known_keys'] == {'known'}
+    assert callable(call['evidence_callback'])
+    assert ctx.collection_evidence == [{'date_order': observation}]
+    assert ctx.collection_actions_ran == 1
+    assert ctx.all_items_known is True
+
+
+def test_download_documents_is_a_bounded_terminal_action():
+    step = {'step': 3, 'methods': [
+        {'method': 'download_documents', 'arguments': [{}]},
+    ]}
+    payload = json.loads(transform_step_to_json(step))
+    assert payload['locators'] == []
+    assert payload['actions'] == [{
+        'action': 'download_documents',
+        'arguments': {},
+    }]
+    assert 'download_documents' in runner._COLLECTION_METHODS
+
+
+@pytest.mark.parametrize(('kind', 'reason', 'detail'), [
+    ('date', 'date_parse_failed', 'row 7'),
+    ('candidates', 'candidates_below_minimum', 'observed 0 minimum 2'),
+])
+def test_document_guard_failures_are_sanitized_and_never_pause_or_retry(
+        monkeypatch, kind, reason, detail):
+    module = _install_fake_documents(monkeypatch)
+    if kind == 'date':
+        error = module.DateParseError(7)
+    else:
+        error = module.CandidatesBelowMinimum(0, 2)
+    action = mock.Mock(side_effect=error)
+    page = mock.Mock()
+    page.evaluate.return_value = []
+    ctx = types.SimpleNamespace(
+        bcs=types.SimpleNamespace(page=page, service='synthetic'),
+        page=page,
+        debug=False,
+        run_id=1,
+    )
+    step = {'step': 3, 'methods': [
+        {'method': 'download_documents', 'arguments': [{}]},
+    ]}
+    pause = mock.Mock(side_effect=AssertionError('repair pause must not be used'))
+    probe = mock.Mock(side_effect=AssertionError('locator repair must not be used'))
+    monkeypatch.setattr(runner.collection, 'validate_collection_chain', lambda _methods: None)
+    monkeypatch.setattr(
+        runner.collection, 'validate_terminal_action', lambda *_args: None)
+    monkeypatch.setattr(
+        runner, '_collection_actions', lambda *_args: {'download_documents': action})
+    monkeypatch.setattr(runner, '_record_step', lambda *_args: None)
+    monkeypatch.setattr(runner, 'pause_loop', pause)
+    monkeypatch.setattr(runner, 'probe', probe)
+    with pytest.raises(runner.StepAbortError) as caught:
+        runner._execute_step_with_pause(ctx, step, 'synthetic')
+    assert action.call_count == 1
+    pause.assert_not_called()
+    probe.assert_not_called()
+    message = str(caught.value)
+    assert reason in message and detail in message
+    assert 'download_documents' in message
+    assert 'synthetic-secret' not in message
+    assert 'synthetic-secret' not in json.dumps(caught.value.page_state.error_status)
+    assert runner.run_result(False, [], False) == 'failure'
+
+
+@pytest.mark.parametrize('outcome', ['new_documents', 'duplicates_only', 'proved_empty'])
+def test_clean_date_order_observation_advances_through_task_fields(monkeypatch, outcome):
+    stored = {'direction': 'asc', 'anomalies': [], 'window': ['2026-01-01', '2026-01-31']}
+    observed = {'direction': 'desc', 'anomalies': [], 'window': ['2026-02-01', '2026-02-28']}
+    advanced = {'direction': 'desc', 'anomalies': ['notice'], 'window': ['2026-02-01', '2026-02-28']}
+    calls = []
+
+    def evaluate(stored_pattern, observation, actual_outcome):
+        calls.append((stored_pattern, observation, actual_outcome))
+        return [], advanced
+
+    monkeypatch.setattr(runner.baseline, 'evaluate_date_order', evaluate, raising=False)
+    db = mock.Mock()
+    db.get_task.return_value = {'date_order_pattern_json': json.dumps(stored)}
+    ctx = types.SimpleNamespace(collection_evidence=[{'date_order': observed}])
+    ended = '2026-03-01 00:00:00'
+    document, warnings, fields = runner._baseline_finalization(
+        db, 4, ctx, outcome, ended)
+    assert calls == [(stored, observed, outcome)]
+    assert warnings == []
+    assert document['date_order'] == observed
+    assert document['snapshots'] == []
+    assert json.loads(fields['date_order_pattern_json']) == advanced
+    if outcome == 'new_documents':
+        assert fields['last_new_doc_at'] == ended
+    else:
+        assert set(fields) == {'date_order_pattern_json'}
+
+
+@pytest.mark.parametrize('outcome', ['new_documents', 'duplicates_only', 'proved_empty'])
+def test_date_order_warning_never_advances_the_pattern(monkeypatch, outcome):
+    observed = {'direction': 'asc', 'anomalies': [], 'window': ['2026-02-01', '2026-02-28']}
+    monkeypatch.setattr(
+        runner.baseline,
+        'evaluate_date_order',
+        lambda *_args: (['date_order_warning'], None),
+        raising=False,
+    )
+    db = mock.Mock()
+    db.get_task.return_value = {'date_order_pattern_json': None}
+    ctx = types.SimpleNamespace(collection_evidence=[{'date_order': observed}])
+    ended = '2026-03-01 00:00:00'
+    document, warnings, fields = runner._baseline_finalization(
+        db, 4, ctx, outcome, ended)
+    assert document['date_order'] == observed
+    assert warnings == ['date_order_warning']
+    assert fields == {}
+
+
+def test_date_order_warning_appends_without_changing_phase1_evaluation(monkeypatch):
+    snapshot = {'candidate_count': 2, 'dom_fingerprint': 'dom', 'row_list_digest': 'rows'}
+    observed = {'direction': 'desc', 'anomalies': [], 'window': ['2026-02-01', '2026-02-28']}
+    phase1_calls = []
+    order_calls = []
+
+    def evaluate_phase1(_task, evidence, _now):
+        phase1_calls.append(evidence)
+        return ['drift_warning']
+
+    def evaluate_order(stored, observation, outcome):
+        order_calls.append((stored, observation, outcome))
+        return ['date_order_warning'], None
+
+    monkeypatch.setattr(runner.baseline, 'evaluate_baseline', evaluate_phase1)
+    monkeypatch.setattr(runner.baseline, 'evaluate_date_order', evaluate_order, raising=False)
+    db = mock.Mock()
+    db.get_task.return_value = {'date_order_pattern_json': None}
+    ctx = types.SimpleNamespace(
+        collection_evidence=[snapshot, {'date_order': observed}])
+    document, warnings, fields = runner._baseline_finalization(
+        db, 4, ctx, 'duplicates_only', '2026-03-01 00:00:00')
+    assert phase1_calls == [snapshot]
+    assert order_calls == [(None, observed, 'duplicates_only')]
+    assert warnings == ['drift_warning', 'date_order_warning']
+    assert document['snapshots'] == [snapshot]
+    assert document['date_order'] == observed
+    assert fields == {}
+
+
+def test_multiple_date_order_observations_are_neutral(monkeypatch):
+    first = {'direction': 'asc', 'anomalies': [], 'window': ['2026-01-01', '2026-01-31']}
+    second = {'direction': 'desc', 'anomalies': [], 'window': ['2026-02-01', '2026-02-28']}
+    calls = []
+
+    def evaluate(_stored, observation, _outcome):
+        calls.append(observation)
+        return [], None
+
+    monkeypatch.setattr(runner.baseline, 'evaluate_date_order', evaluate, raising=False)
+    db = mock.Mock()
+    db.get_task.return_value = {'date_order_pattern_json': None}
+    ctx = types.SimpleNamespace(collection_evidence=[
+        {'date_order': first},
+        {'date_order': second},
+    ])
+    document, warnings, fields = runner._baseline_finalization(
+        db, 4, ctx, 'duplicates_only', '2026-03-01 00:00:00')
+    assert calls == [None]
+    assert document['date_order'] is None
+    assert warnings == [] and fields == {}
+
+
+def test_legacy_finalization_does_not_require_date_order_api():
+    db = mock.Mock()
+    document, warnings, fields = runner._baseline_finalization(
+        db, 4, types.SimpleNamespace(), 'duplicates_only', '2026-03-01 00:00:00')
+    assert document == {
+        'evaluated': False,
+        'reason': 'no_bounded_collection',
+        'snapshots': [],
+    }
+    assert warnings == [] and fields == {}
+    db.get_task.assert_not_called()
 
 
 if __name__ == "__main__":

@@ -1,5 +1,6 @@
 import json
 import sqlite3
+import sys
 from datetime import datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -30,6 +31,53 @@ def task(**overrides):
     }
     value.update(overrides)
     return value
+
+
+def order_pattern(direction="desc", anomalies=None, window=None):
+    return {
+        "direction": direction,
+        "anomalies": list(anomalies or ["News and notices"]),
+        "window": list(window or ["2026-10-01", "2026-12-01"]),
+    }
+
+
+def compare_order_patterns(stored, observed):
+    differences = []
+    if (stored["direction"] != "mixed" and observed["direction"] != "mixed"
+            and stored["direction"] != observed["direction"]):
+        differences.append("direction_flip")
+    if sorted(stored["anomalies"]) != sorted(observed["anomalies"]):
+        differences.append("anomaly_delta")
+    if observed["window"][0] < stored["window"][0]:
+        differences.append("out_of_window")
+    return differences
+
+
+def install_order_comparator(monkeypatch, comparator=compare_order_patterns):
+    monkeypatch.setitem(
+        sys.modules, "billcollector.documents",
+        SimpleNamespace(compare_order_pattern=comparator))
+
+
+def finalize_order_run(db, task_id, observation, outcome="duplicates_only"):
+    task_row = db.get_task(task_id)
+    stored_json = task_row["date_order_pattern_json"]
+    stored = json.loads(stored_json) if stored_json else None
+    warnings, pattern = baseline.evaluate_date_order(stored, observation, outcome)
+    document = baseline.evidence_document([evidence()])
+    document["date_order"] = observation
+    fields = {} if pattern is None else {"date_order_pattern_json": pattern}
+    run_id = db.create_run(task_id)
+    db.finalize_run_baseline(
+        run_id, task_id, result="success", ended_at="2026-02-01 00:00:00",
+        collection_outcome=outcome, date_from=None,
+        evidence_document=document, warnings=warnings, task_fields=fields)
+    return run_id
+
+
+def stored_order_pattern(db, task_id):
+    value = db.get_task(task_id)["date_order_pattern_json"]
+    return json.loads(value) if value else None
 
 
 def test_row_digest_normalizes_unicode_whitespace_and_order():
@@ -103,6 +151,177 @@ def test_advancement_only_advances_allowed_fields():
     }
     assert baseline.advancement("duplicates_only", evidence(), [], ended) == {}
     assert baseline.advancement("duplicates_only", evidence(), ["stale"], ended) == {}
+
+
+def test_date_order_warning_join_aspect_contract():
+    assert baseline.DATE_ORDER_WARNING == "date_order_warning"
+    assert baseline.DATE_ORDER_WARNING in baseline.WARNING_ORDER
+    assert baseline.ACCEPT_FIELDS[baseline.DATE_ORDER_WARNING] == (
+        "date_order_pattern_json",)
+    assert baseline.ACCEPT_EVIDENCE_FIELDS[baseline.DATE_ORDER_WARNING] == {
+        "date_order_pattern_json": "date_order"
+    }
+
+
+@pytest.mark.parametrize("outcome", ["new_documents", "duplicates_only", "proved_empty"])
+def test_date_order_initializes_on_every_healthy_outcome(outcome):
+    observed = order_pattern()
+    assert baseline.evaluate_date_order(None, observed, outcome) == ([], observed)
+
+
+@pytest.mark.parametrize("outcome", ["failed", "partial", "cancelled"])
+def test_date_order_ignores_unhealthy_outcomes(outcome):
+    assert baseline.evaluate_date_order(None, order_pattern(), outcome) == ([], None)
+    assert baseline.evaluate_date_order(order_pattern(), order_pattern(), outcome) == ([], None)
+
+
+def test_date_order_is_neutral_without_an_observation():
+    assert baseline.evaluate_date_order(
+        order_pattern(), None, "duplicates_only") == ([], None)
+
+
+def test_date_order_handles_malformed_patterns_without_aborting():
+    observed = order_pattern()
+    malformed_stored = {**order_pattern(), "anomalies": None}
+    malformed_observed = {**order_pattern(), "anomalies": None}
+    assert baseline.evaluate_date_order(
+        malformed_stored, observed, "duplicates_only") == ([], observed)
+    assert baseline.evaluate_date_order(
+        order_pattern(), malformed_observed, "duplicates_only") == ([], None)
+
+
+@pytest.mark.parametrize("outcome", ["new_documents", "duplicates_only", "proved_empty"])
+def test_date_order_clean_run_advances_the_observation(monkeypatch, outcome):
+    install_order_comparator(monkeypatch, lambda _stored, _observed: [])
+    stored = order_pattern()
+    observed = order_pattern(window=["2026-10-01", "2027-01-01"])
+    assert baseline.evaluate_date_order(stored, observed, outcome) == ([], observed)
+
+
+@pytest.mark.parametrize("differences", [
+    ["direction_flip"],
+    ["anomaly_delta"],
+    ["out_of_window"],
+    ["direction_flip", "anomaly_delta", "out_of_window"],
+])
+def test_date_order_warning_never_advances(monkeypatch, differences):
+    install_order_comparator(monkeypatch, lambda _stored, _observed: differences)
+    assert baseline.evaluate_date_order(
+        order_pattern(), order_pattern(direction="asc"), "new_documents"
+    ) == ([baseline.DATE_ORDER_WARNING], None)
+
+
+def test_date_order_persistence_sequence(tmp_path, monkeypatch):
+    install_order_comparator(monkeypatch)
+    db = Database(tmp_path / "date-order.sqlite")
+    task_id = db.create_task("svc", "user")
+    original = order_pattern()
+    flipped = order_pattern(direction="asc")
+
+    initialize_run = finalize_order_run(db, task_id, original)
+    assert json.loads(db.get_run(initialize_run)["warnings_json"]) == []
+    assert stored_order_pattern(db, task_id) == original
+
+    db.update_task(
+        task_id, last_candidate_count=7, last_dom_fingerprint="keep-dom",
+        row_list_digest="keep-rows", last_new_doc_at="2020-01-01 00:00:00")
+    first_flip = finalize_order_run(db, task_id, flipped)
+    assert json.loads(db.get_run(first_flip)["warnings_json"]) == [
+        baseline.DATE_ORDER_WARNING]
+    assert stored_order_pattern(db, task_id) == original
+
+    repeated_flip = finalize_order_run(db, task_id, flipped)
+    assert json.loads(db.get_run(repeated_flip)["warnings_json"]) == [
+        baseline.DATE_ORDER_WARNING]
+    assert stored_order_pattern(db, task_id) == original
+
+    accepted = db.accept_baseline_warning(
+        task_id, repeated_flip, baseline.DATE_ORDER_WARNING)
+    assert accepted["warnings"] == []
+    assert json.loads(db.get_run(repeated_flip)["warnings_json"]) == []
+    assert stored_order_pattern(db, task_id) == flipped
+    task_row = db.get_task(task_id)
+    assert task_row["last_candidate_count"] == 7
+    assert task_row["last_dom_fingerprint"] == "keep-dom"
+    assert task_row["row_list_digest"] == "keep-rows"
+    assert task_row["last_new_doc_at"] == "2020-01-01 00:00:00"
+    events = db.list_baseline_events(task_id)
+    assert len(events) == 1
+    assert events[0]["warning"] == baseline.DATE_ORDER_WARNING
+    assert events[0]["run_id"] == repeated_flip
+    assert baseline.evaluate_date_order(flipped, flipped, "duplicates_only") == (
+        [], flipped)
+
+    flip_back = finalize_order_run(db, task_id, original)
+    assert json.loads(db.get_run(flip_back)["warnings_json"]) == [
+        baseline.DATE_ORDER_WARNING]
+    assert stored_order_pattern(db, task_id) == flipped
+
+    transient_revert = finalize_order_run(db, task_id, flipped)
+    assert json.loads(db.get_run(transient_revert)["warnings_json"]) == []
+    assert stored_order_pattern(db, task_id) == flipped
+    assert len(db.list_baseline_events(task_id)) == 1
+
+    addition = order_pattern(
+        direction="asc", window=["2026-10-01", "2027-01-01"])
+    new_month = finalize_order_run(db, task_id, addition)
+    assert json.loads(db.get_run(new_month)["warnings_json"]) == []
+    assert stored_order_pattern(db, task_id) == addition
+    assert len(db.list_baseline_events(task_id)) == 1
+    db.close()
+
+
+def test_date_order_accept_requires_top_level_evidence_and_latest_run(tmp_path):
+    db = Database(tmp_path / "date-order-accept.sqlite")
+    task_id = db.create_task("svc", "user")
+    run_id = db.create_run(task_id)
+    document = baseline.evidence_document([evidence()])
+    db.finalize_run_baseline(
+        run_id, task_id, result="success", ended_at="2026-02-01 00:00:00",
+        collection_outcome="duplicates_only", date_from=None,
+        evidence_document=document, warnings=[baseline.DATE_ORDER_WARNING],
+        task_fields={})
+    with pytest.raises(ValueError, match="date_order"):
+        db.accept_baseline_warning(task_id, run_id, baseline.DATE_ORDER_WARNING)
+    assert json.loads(db.get_run(run_id)["warnings_json"]) == [
+        baseline.DATE_ORDER_WARNING]
+    assert db.list_baseline_events(task_id) == []
+
+    document["date_order"] = order_pattern(direction="asc")
+    db.update_run(run_id, baseline_evidence_json=json.dumps(document))
+    db.create_run(task_id)
+    with pytest.raises(ValueError, match="latest"):
+        db.accept_baseline_warning(task_id, run_id, baseline.DATE_ORDER_WARNING)
+    assert db.list_baseline_events(task_id) == []
+    db.close()
+
+
+@pytest.mark.parametrize("snapshot_count", [0, 2])
+def test_date_order_accept_is_independent_of_phase1_snapshot_count(
+        tmp_path, snapshot_count):
+    db = Database(tmp_path / f"date-order-accept-{snapshot_count}.sqlite")
+    task_id = db.create_task("svc", "user")
+    run_id = db.create_run(task_id)
+    document = baseline.evidence_document(
+        [evidence() for _index in range(snapshot_count)])
+    observed = order_pattern(direction="asc")
+    document["date_order"] = observed
+    db.finalize_run_baseline(
+        run_id, task_id, result="success", ended_at="2026-02-01 00:00:00",
+        collection_outcome="duplicates_only", date_from=None,
+        evidence_document=document,
+        warnings=["drift_warning", baseline.DATE_ORDER_WARNING],
+        task_fields={})
+
+    result = db.accept_baseline_warning(
+        task_id, run_id, baseline.DATE_ORDER_WARNING)
+    assert result["warnings"] == ["drift_warning"]
+    assert stored_order_pattern(db, task_id) == observed
+    assert len(db.list_baseline_events(task_id)) == 1
+    with pytest.raises(ValueError, match="one evaluated snapshot"):
+        db.accept_baseline_warning(task_id, run_id, "drift_warning")
+    assert len(db.list_baseline_events(task_id)) == 1
+    db.close()
 
 
 def test_evidence_document_marks_neutral_snapshot_counts():
@@ -254,9 +473,32 @@ def test_ui_baseline_status_and_malformed_json():
     assert baseline_ui.status({"warnings_json": '["drift_warning"]',
                                "baseline_evidence_json": None}) == (
                                    "drift_warning", "orange")
+    assert baseline_ui.status({"warnings_json": '["date_order_warning"]',
+                               "baseline_evidence_json": None}) == (
+                                   "date_order_warning", "orange")
+    clean_order = {
+        "warnings_json": "[]",
+        "collection_outcome": "duplicates_only",
+        "baseline_evidence_json": json.dumps({
+            "evaluated": False,
+            "reason": "no_bounded_collection",
+            "snapshots": [],
+            "date_order": order_pattern(),
+        }),
+    }
+    assert baseline_ui.status(clean_order) == ("duplicates_only", "green")
+    assert baseline_ui.note(clean_order) == "Phase 1 baseline not evaluated"
     neutral = {"warnings_json": "[]",
                "baseline_evidence_json": json.dumps({"evaluated": False})}
     assert baseline_ui.status(neutral) == ("baseline not evaluated", "grey")
+    neutral_order = {
+        "warnings_json": "[]",
+        "baseline_evidence_json": json.dumps({
+            "evaluated": False, "snapshots": [], "date_order": None,
+        }),
+    }
+    assert baseline_ui.status(neutral_order) == ("baseline not evaluated", "grey")
+    assert baseline_ui.note(neutral_order) == "baseline not evaluated"
     assert baseline_ui.warnings({"warnings_json": "not-json"}) == []
     assert baseline_ui.evidence({"baseline_evidence_json": "not-json"}) is None
 

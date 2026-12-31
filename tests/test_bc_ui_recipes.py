@@ -3016,5 +3016,55 @@ async def test_retry_login_editor_change_requires_new_dialog(
     assert seed["path"].read_text(encoding="utf-8") == original
 
 
+def _document_warning_recipe(date, sort_by='date'):
+    intent = {'strategy': 'all_unseen'}
+    if sort_by is not None:
+        intent['sort_by'] = sort_by
+    options = {
+        'documents': {
+            'container': 'table.invoices tbody tr',
+            'fields': {'date': date, 'link': 'a.invoice-download'},
+        },
+        'intent': intent,
+    }
+    return {'services': [{'serviceName': 'svc', 'steps': [{
+        'step': 7,
+        'methods': [{'method': 'download_documents', 'arguments': [options]}],
+    }]}]}
+
+
+def test_date_sorting_without_explicit_format_has_the_approved_warning():
+    warnings = ui_recipes._semantic_warnings(_document_warning_recipe({
+        'selector': 'td.date',
+    }))
+    expected = (
+        'rows whose day and month are both ≤ 12 (e.g. `03/04/2027`) fail closed '
+        'at runtime (`date_parse_failed`); unambiguous numerics are inferred (D2). '
+        'Set `documents.fields.date.format` for strict behavior'
+    )
+    assert warnings == [f'Step 7: {expected}']
+
+
+def test_default_date_sorting_without_explicit_format_has_the_same_warning():
+    implicit = ui_recipes._semantic_warnings(_document_warning_recipe(
+        {'selector': 'td.date'}, sort_by=None))
+    explicit = ui_recipes._semantic_warnings(_document_warning_recipe(
+        {'selector': 'td.date'}))
+    assert len(implicit) == 1
+    assert implicit == explicit
+
+
+def test_date_sorting_with_explicit_format_has_no_ambiguity_warning():
+    assert ui_recipes._semantic_warnings(_document_warning_recipe({
+        'selector': 'td.date',
+        'format': 'DD/MM/YYYY',
+    })) == []
+
+
+def test_non_date_sorting_intent_has_no_ambiguity_warning():
+    assert ui_recipes._semantic_warnings(_document_warning_recipe(
+        {'selector': 'td.date'}, sort_by='id')) == []
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))

@@ -22,7 +22,7 @@ import pytest
 import yaml
 from playwright.sync_api import sync_playwright
 
-from billcollector import config, pause, runner  # noqa: E402
+from billcollector import config, pacing, pause, runner  # noqa: E402
 from billcollector.control import ControlClient, ControlError  # noqa: E402
 from billcollector.db import Database, SCHEMA  # noqa: E402
 from billcollector.interrupt import RunInterrupted
@@ -1433,3 +1433,81 @@ def test_optional_login_phases_follow_actual_session(input_login, path, delay_ms
     task = ctx.db.get_task(ctx.task["id"])
     assert task["login_failures"] == 0
     assert task["login_pending_run_id"] is None
+
+
+class _PacingClock:
+    def __init__(self):
+        self.now = 1_000_000
+        self.sleeps = []
+
+    def __call__(self):
+        return self.now
+
+    def sleep(self, milliseconds):
+        self.sleeps.append(milliseconds)
+        self.now += milliseconds
+
+
+class _NoPacer:
+    def wait(self, *_args):
+        raise AssertionError("pacing must be bypassed")
+
+
+def test_login_pacing_bypasses_non_candidates_and_stored_sessions(browser_ctx, portal):
+    ctx = browser_ctx
+    ctx._request_pacer = _NoPacer()
+    portal.accept_submissions = True
+    runner._execute_login(ctx, login_step())
+    assert portal.submissions == 1
+
+    portal.success = True
+    ctx.page.goto(portal.url)
+    ctx.bourse_direct_candidate = object()
+    runner._execute_login(ctx, login_step())
+    assert portal.submissions == 1
+
+
+def test_candidate_login_shares_persistent_clock_across_runs(browser_ctx, portal):
+    ctx = browser_ctx
+    clock = _PacingClock()
+    ctx.bourse_direct_candidate = object()
+    ctx._request_pacer = pacing.RequestPacer(ctx.db, clock=clock, sleeper=clock.sleep)
+    step = login_step()
+    step["methods"][0]["arguments"][1]["timeout_ms"] = 70_000
+    portal.accept_submissions = True
+
+    runner._execute_login(ctx, step)
+    assert portal.submissions == 1
+    assert clock.sleeps == [60_000]
+
+    task = ctx.db.create_task("mock", "other", enabled=True)
+    ctx.task = ctx.db.get_task(task)
+    ctx.run_id = ctx.db.create_run(task)
+    ctx.native_login_proven = False
+    ctx._request_pacer = pacing.RequestPacer(ctx.db, clock=clock, sleeper=clock.sleep)
+    portal.success = False
+    ctx.page.goto(portal.url)
+    runner._execute_login(ctx, step)
+
+    assert portal.submissions == 2
+    assert clock.sleeps == [60_000, 60_000]
+    assert ctx.db.get_request_clock("bourse_direct", "login") == 1_120_000
+
+
+def test_candidate_login_deadline_never_submits(browser_ctx, portal):
+    ctx = browser_ctx
+    clock = _PacingClock()
+    ctx.bourse_direct_candidate = object()
+    ctx._request_pacer = pacing.RequestPacer(ctx.db, clock=clock, sleeper=clock.sleep)
+    portal.accept_submissions = True
+
+    with mock.patch.object(runner, "pause_loop", return_value="cancel"):
+        with pytest.raises(runner.PauseOutcomeAbort):
+            runner._execute_login(ctx, login_step())
+
+    assert portal.submissions == 0
+    assert len(clock.sleeps) == 1
+    assert 0 < clock.sleeps[0] <= 500
+    task = ctx.db.get_task(ctx.task["id"])
+    assert task["login_pending_run_id"] is None
+    assert task["login_failures"] == 0

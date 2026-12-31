@@ -14,7 +14,7 @@ import pytest
 import yaml
 from pypdf import PdfWriter
 
-from billcollector import config, downloads, recipes, runner
+from billcollector import config, downloads, pacing, recipes, runner
 from billcollector.db import Database
 from billcollector.variables import DateContext
 
@@ -210,6 +210,21 @@ def lab(tmp_path, monkeypatch):
     path.write_text(source_text)
     monkeypatch.setattr(config, 'DB_FILE', db_path)
     monkeypatch.setattr(config, 'RUN_DIR', tmp_path / 'runs')
+    clock = {'now': 1_000_000, 'sleeps': []}
+
+    def clock_fn():
+        return clock['now']
+
+    def fake_sleep(milliseconds):
+        clock['sleeps'].append(milliseconds)
+        clock['now'] += milliseconds
+
+    real_pacer = pacing.RequestPacer
+
+    def make_pacer(database, *, clock=None, sleeper=None):
+        return real_pacer(database, clock=clock_fn, sleeper=fake_sleep)
+
+    monkeypatch.setattr(pacing, 'RequestPacer', make_pacer)
     monkeypatch.setattr(config, 'PROFILE_ROOT', tmp_path / 'profiles')
     monkeypatch.setattr(config, 'DOWNLOAD_DIR', tmp_path / 'downloads')
     monkeypatch.setattr(config, 'LOG_DIR', tmp_path / 'logs')
@@ -266,7 +281,7 @@ def lab(tmp_path, monkeypatch):
         finally:
             db.close()
 
-    state.update(run=run, path=path, db_path=db_path)
+    state.update(run=run, path=path, db_path=db_path, pacing_clock=clock)
     try:
         yield state
     finally:
@@ -291,6 +306,22 @@ def test_actual_yaml_password_totp_repeat_correction(lab):
         assert row['sha256'] == hashlib.sha256(body).hexdigest()
         if row['duplicate_of_id'] is None:
             assert Path(row['saved_path']).read_bytes() == body
+
+
+def test_actual_yaml_uses_shared_login_and_document_slots(lab, monkeypatch):
+    monkeypatch.setenv(pacing.ENV_KEYS['document'], '7')
+    result, _rows, _runs = lab['run']()
+    sleeps = lab['pacing_clock']['sleeps']
+    assert result == 0
+    assert sleeps[:4] == [60_000, 60_000, 60_000, 60_000]
+    assert len(sleeps) > 4
+    assert all(milliseconds == 7_000 for milliseconds in sleeps[4:])
+    db = Database(lab['db_path'])
+    try:
+        assert db.get_request_clock('bourse_direct', 'login') == 1_240_000
+        assert db.get_request_clock('bourse_direct', 'document') > 1_240_000
+    finally:
+        db.close()
 
 
 def test_actual_yaml_offers_full_statement_history_and_preserves_notices(lab):

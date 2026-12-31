@@ -8,7 +8,7 @@ from unittest import mock
 
 import pytest
 
-from billcollector import login, login_recovery, recipe_yaml, recipes
+from billcollector import login, login_recovery, pacing, recipe_yaml, recipes
 from billcollector.db import Database
 
 _SPEC = importlib.util.spec_from_file_location(
@@ -304,6 +304,78 @@ def test_retry_proof_before_dispatch_skips_submit(self):
     assert response["retry_used"] is True
     assert [step["step"] for step, _parent in self.retry_calls] == [3, 4]
     assert self.db.get_task(self.task_id)["login_failures"] == 0
+
+
+class _RecoveryPacer:
+    def __init__(self, error=None):
+        self.calls = []
+        self.error = error
+
+    def wait(self, kind, interval_ms, timeout_ms):
+        self.calls.append((kind, interval_ms, timeout_ms))
+        if self.error is not None:
+            raise self.error
+
+
+class _NoRecoveryPacer:
+    def wait(self, *_args):
+        raise AssertionError("pacing must be bypassed")
+
+
+def test_verify_mode_bypasses_candidate_pacing(self):
+    self.ctx.bourse_direct_candidate = object()
+    self.ctx._request_pacer = _NoRecoveryPacer()
+    response = login_recovery.resume_login(self.ctx, self._hash(), "verify")
+    assert response["verified"] is True
+    assert self.retry_calls == []
+
+
+def test_retry_existing_session_bypasses_candidate_pacing(self):
+    self.ctx.bourse_direct_candidate = object()
+    self.ctx._request_pacer = _NoRecoveryPacer()
+    response = login_recovery.resume_login(self.ctx, self._hash(), "retry")
+    assert response["verified"] is True
+    assert response["submitted"] is False
+    assert self.retry_calls == []
+
+
+def test_retry_candidate_paces_only_the_submit(self):
+    events = []
+    original_executor = self.ctx._login_retry_executor
+
+    def executor(step, parent):
+        events.append(step["step"])
+        return original_executor(step, parent)
+
+    class Pacer:
+        def wait(self, kind, interval_ms, timeout_ms):
+            events.append("pace")
+            assert kind == "login"
+            assert interval_ms == 60_000
+
+    self.ctx._login_retry_executor = executor
+    self.ctx.bourse_direct_candidate = object()
+    self.ctx._request_pacer = Pacer()
+    self.proof_results = [False, False, False, True]
+    response = login_recovery.resume_login(self.ctx, self._hash(), "retry")
+    assert response["verified"] is True
+    assert response["submitted"] is True
+    assert events == [3, 4, "pace", 5]
+
+
+def test_retry_pacing_deadline_settles_without_submit(self):
+    self._set_max_failures(3)
+    pacer = _RecoveryPacer(pacing.RequestPacingTimeout())
+    self.ctx.bourse_direct_candidate = object()
+    self.ctx._request_pacer = pacer
+    self.proof_results = [False, False, False]
+    response = login_recovery.resume_login(self.ctx, self._hash(), "retry")
+    assert response["verified"] is False
+    assert [step["step"] for step, _parent in self.retry_calls] == [3, 4]
+    assert len(pacer.calls) == 1
+    task = self.db.get_task(self.task_id)
+    assert task["login_pending_run_id"] is None
+    assert task["login_failures"] == 1
 
 
 @pytest.fixture

@@ -17,12 +17,24 @@ from playwright.sync_api import sync_playwright
 from pypdf import PdfWriter
 
 from billcollector import bourse_direct_boundary as boundary
-from billcollector import config, downloads, runner
+from billcollector import config, downloads, pacing, runner
 from billcollector.db import Database
 from billcollector.recipes import load_recipe, save_recipe, validate_recipe
 from billcollector.variables import DateContext
 
 OPTIONS = {'account_type': 'PEA', 'max_months': 3, 'max_items': 4, 'timeout_ms': 30000}
+
+
+class _RecordingPacer:
+    def __init__(self, error=None):
+        self.calls = []
+        self.error = error
+
+    def wait(self, kind, interval_ms, timeout_ms):
+        self.calls.append((kind, interval_ms, timeout_ms))
+        if self.error is not None:
+            raise self.error
+
 CHAINS = {'listing': [
     {'method': 'locator', 'arguments': [{'selector': '#listing'}]},
     {'method': 'inner_text'}],
@@ -324,6 +336,7 @@ def browser_ctx(catalog, portal, tmp_path, monkeypatch):
         ctx.page, ctx.context, ctx.bcs.page = page, context, page
         ctx.bcs.date_context = DateContext(date(2026, 1, 15), date(2025, 11, 15))
         ctx.bourse_direct_candidate = boundary.prepare(recipe(url))
+        ctx._request_pacer = _RecordingPacer()
         monkeypatch.setattr(runner, 'pause_loop', Mock(side_effect=AssertionError('unexpected pause')))
         # Exercise the actual native stored-session proof before collection.
         runner._execute_login(ctx, recipe(url)['services'][0]['steps'][1])
@@ -611,3 +624,69 @@ def test_statement_guard_rejects_ambiguous_frames_before_submission(browser_ctx)
     with pytest.raises(runner.StepAbortError, match='inspect before resuming'):
         runner._execute_step(ctx, step)
     assert not state['posts']
+
+
+def test_read_pacing_distinguishes_notice_pdf_and_statement_html(browser_ctx):
+    ctx, _state = browser_ctx
+    pacer = _RecordingPacer()
+    ctx._request_pacer = pacer
+    api = boundary.Acquisition(ctx, ctx.bourse_direct_candidate, OPTIONS, Mock())
+    base = ctx.page.url
+
+    api.read(base + '/notice1')
+    api.read(base + '/original1', pdf=True)
+    api.read(base + '/notice2', paced=True)
+
+    assert [call[0] for call in pacer.calls] == ['document', 'document']
+    assert all(call[1] == 5_000 for call in pacer.calls)
+
+
+@pytest.mark.parametrize('statements, expected_calls', [(False, 2), (True, 6)])
+def test_adapter_dispatches_use_document_pacer(browser_ctx, statements, expected_calls):
+    ctx, _state = browser_ctx
+    pacer = _RecordingPacer()
+    ctx._request_pacer = pacer
+    step = recipe()['services'][0]['steps'][-1]
+    step['methods'][0]['arguments'][0]['collect_statements'] = statements
+
+    runner._execute_step(ctx, step)
+
+    assert len(pacer.calls) == expected_calls
+    assert all(call[0] == 'document' and call[1] == 5_000 for call in pacer.calls)
+
+
+def test_read_pacing_deadline_dispatches_nothing(browser_ctx):
+    ctx, state = browser_ctx
+    ctx._request_pacer = _RecordingPacer(pacing.RequestPacingTimeout())
+    api = boundary.Acquisition(ctx, ctx.bourse_direct_candidate, OPTIONS, Mock())
+    before = len(state['requests'])
+
+    with pytest.raises(pacing.RequestPacingTimeout):
+        api.read(ctx.page.url + '/original1', pdf=True)
+
+    assert len(state['requests']) == before
+
+
+def test_statement_pacing_deadline_preserves_no_replay_marker(browser_ctx):
+    ctx, state = browser_ctx
+    ctx._request_pacer = _RecordingPacer(pacing.RequestPacingTimeout())
+    options = dict(OPTIONS, collect_statements=True)
+    api = boundary.Acquisition(ctx, ctx.bourse_direct_candidate, options, Mock())
+    api.offered(1, statements=True)
+    before = len(state['posts'])
+
+    with pytest.raises(pacing.RequestPacingTimeout):
+        api.submit_statement_period(
+            'statement_period', ctx.page.url + '/statements', account='789', period='1')
+
+    assert len(state['posts']) == before
+    assert api._submitted_periods == set()
+
+
+def test_tracked_adapter_marks_statement_but_not_notice_dispatches():
+    source = (Path(__file__).parents[1] / 'apps/recipes_playwright/'
+              / 'bourse_direct_adapter.py').read_text(encoding='utf-8')
+    assert 'api.call("submit_statement_account", paced=True)' in source
+    assert 'api.read(target, paced=True)' in source
+    assert 'api.read(notice_url)' in source
+    assert 'api.read(notice_url, paced=True)' not in source

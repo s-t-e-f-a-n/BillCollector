@@ -99,11 +99,17 @@ class Credentials:
 class CredentialProvider(Protocol):
     """Provider-neutral credential access with a closed public status contract.
 
-    ``check_status()`` and ``check_connection()`` return only ``(True,
-    "ready")``, ``(True, "locked")``, or ``(False, None)``. Invalid or unknown
-    responses raise ``CredentialProviderError`` and fail closed as status-check
-    failures. Prechecked ``status`` passed to ``task_readiness()`` uses the same
-    canonical vocabulary.
+    Normal ``check_status()`` and ``check_connection()`` results return only
+    ``(True, "ready")``, ``(True, "locked")``, or ``(False, None)`` for an
+    unconfigured provider or normal failed status result. Any other returned
+    result is a contract violation. Transport/protocol failures and invalid or
+    unknown responses raise bounded, sanitized ``CredentialProviderError`` and
+    fail closed; exceptions are not a fourth status. An interactive
+    ``check_connection()`` may also use that error path for actionable partial
+    configuration: Yily with URL/environment but no host token raises there,
+    while ``check_status()`` returns ``(False, None)`` for the same effective
+    configuration. Prechecked ``status`` passed to ``task_readiness()`` uses
+    the same canonical vocabulary.
     """
 
     key: str

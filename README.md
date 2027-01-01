@@ -39,7 +39,7 @@ Prerequisites (details in [doc/PREREQUISITES.md](doc/PREREQUISITES.md)):
 - A self-hosted Vaultwarden (or Bitwarden) vault with its `bw serve` API, unlocked.
 - Optionally, public HTTPS for account management: Duck DNS + Nginx Proxy Manager + Let's Encrypt.
 
-Vaultwarden is currently the only registered credential-provider adapter. The generic contract preserves its existing configuration and exact task identity while allowing future providers to be added without rewriting runner or UI call sites.
+Vaultwarden remains the default and Yily is the optional registered credential-provider adapter. The generic contract preserves its existing configuration and exact task identity while allowing future providers to be added without rewriting runner or UI call sites. Onboarding and Settings explain missing host tokens and sanitized Yily connection failures without exposing credentials.
 
 Chromium's sandbox is required by the daemon: the reference Compose service includes a pinned seccomp profile (see [doc/CHROMIUM_SANDBOX.md](doc/CHROMIUM_SANDBOX.md)).
 

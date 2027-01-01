@@ -474,6 +474,8 @@ definitions:
               maximum: 600000
             incremental:
               type: boolean
+            allow_empty:
+              type: boolean
             event_window_ms:
               type: integer
               minimum: 1

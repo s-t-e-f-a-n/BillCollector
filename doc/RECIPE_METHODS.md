@@ -69,7 +69,7 @@ The supported Playwright surface is **closed** (R1 safety contract,
 method a recipe names must be in the allowlist below; everything else
 (`evaluate`, `route`, `keyboard`, `mouse`, `request`, `drag_to`,
 `dblclick`, `tap`, `hover`, `dispatch_event`, `set_checked`, `check`,
-`uncheck`, `select_option`, `type`, `screenshot`, `video`,
+`uncheck`, `type`, `screenshot`, `video`,
 `wait_for_selector`, `set_viewport`, ...) is rejected. The chain still
 starts on a `Page` and moves onto the type a chain call returns
 (`Locator`, `Frame`, `FrameLocator`, `ElementHandle`) - a locator chain
@@ -91,8 +91,10 @@ as `evaluate` re-opened the whole sync API.
 | Locators | `locator`, `get_by_role`, `get_by_label`, `get_by_text`, `get_by_title`, `get_by_placeholder`, `get_by_test_id`, `get_by_id` (single string `id` argument; most stable rung, emitted first by the trainer) |
 | Chain-continuing | `first`, `last`, `nth`, `filter`, `get`, `content_frame`, `frame_locator` (a step's `methods:` list may chain a disambiguation rung such as `get_by_role` -> `filter(has_text=...)` -> `first`, as emitted by the trainer) |
 | Read-only | `count`, `is_visible`, `inner_text`, `text_content`, `get_attribute`, `input_value` |
-| Actions | `click`, `fill`, `press` (the `press` key is restricted to `Enter`, `Tab` and exact `{{OTP}}`) |
+| Actions | `click`, `fill`, `press` (the `press` key is restricted to `Enter`, `Tab` and exact `{{OTP}}`), `select_option` (one dropdown entry by its visible `label`, plus an optional `timeout`; `value`, `index`, `element`, `force` and `no_wait_after` are refused, and the label is scanned by the control-word blocklist) |
 | Page-level | `goto`, `close` |
+
+`select_option` returns the selected values and ends the chain. It is allowed in ordinary top-level steps and nested `expect_download` steps; phased login keeps its narrower terminal-action contract and refuses it.
 
 Eleven method names are **reserved**: the runner intercepts them before
 Playwright dispatch and they are never passed to the browser API:
@@ -114,13 +116,13 @@ methods cannot continue a recipe chain.
 ### The control-word blocklist
 
 The targeting argument values of the locator methods (the `text`,
-`name`, `label`, `title`, `placeholder`, `test_id` and `selector`
-arguments, anywhere in the recipe - top-level steps, nested
-`expect_download` steps, login phases/submits) and the
-`bind_invoice_keys` step's `locator.selector` (a targeting string nested
-in its argument object - the closed-surface guarantee scans all targeting
-selectors) are scanned for dangerous control words: a locator target
-must not name a control the daemon should not operate. Matching is case-insensitive whole-word
+`name`, `label`, `title`, `placeholder`, `test_id`, `selector` and
+`selector_or_locator` arguments, anywhere in the recipe - top-level steps,
+nested `expect_download` steps, login phases/submits), the `select_option`
+`label` argument, and the `bind_invoice_keys` step's `locator.selector` (a
+targeting string nested in its argument object - the closed-surface
+guarantee scans all targeting selectors) are scanned for dangerous control
+words: a locator target must not name a control the daemon should not operate. Matching is case-insensitive whole-word
 (word boundaries), so document nouns pass (`Zahlung`, `Überweisung`,
 `payment`) while imperative/commitment controls are caught (`Zahlen`,
 `Überweisen`, `pay`); a selector such as `a[data-action="pay"]` is
@@ -166,8 +168,8 @@ pdf-inside check in `archives.py`, the `bourse_direct` boundary's
 | Layer | Where | Catches |
 |---|---|---|
 | Schema | `recipe-pw-schema.yaml`, the closed `playwrightMethod.method` enum | a method name outside the closed surface, at parse time (machine-checkable by the catalog CI) |
-| Python gate | `validate_safety_method_surface` + `validate_control_words` (`recipe_safety.py`), wired into `validate_recipe` (`recipes.py`) as the safety contract, error prefix `invalid safety contract: ` | a non-allowlisted method, a `press` key outside `Enter`, `Tab` or exact `{{OTP}}`, a locator target naming a blocklisted word - on every save, load and run-start (it holds on the doctor path too) |
-| Runtime | the runner dispatch check (`runner.py`, before the `getattr` dispatch) and the `track_download` document-extension chokepoint (`downloads.py`) | a recipe that bypassed validation between gate and execution, and a download with a non-allowlisted extension |
+| Python gate | `validate_safety_method_surface` + `validate_control_words` (`recipe_safety.py`), wired into `validate_recipe` (`recipes.py`) as the safety contract, error prefix `invalid safety contract: ` | a non-allowlisted method, a `press` key outside `Enter`, `Tab` or exact `{{OTP}}`, an invalid `select_option` argument shape, a locator or dropdown target naming a blocklisted word - on every save, load and run-start (it holds on the doctor path too) |
+| Runtime | the daemon and legacy runner dispatch checks (`runner.py` and `BillCollectorServices_pw.py`, before the `getattr` dispatch) and the `track_download` document-extension chokepoint (`downloads.py`) | a recipe that bypassed validation between gate and execution, an invalid runtime `select_option` argument shape, and a download with a non-allowlisted extension |
 
 The guarantee these layers give is **mechanical**: a closed method
 surface (no arbitrary JS, no raw keyboard/mouse, no network
@@ -197,12 +199,11 @@ this engine; until then the recipes-repo CI gate keeps a temporary,
 per-entry exemption for exactly these three (each with its removal
 trigger) and the exemption is deleted when the rewrite lands.
 
-The shipped and test recipes use only `click`, `fill`, `first`, `goto`,
-`locator` and `press` outside the reserved names (compatibility
-baseline, section 5) - all in the allowlist. The repo-wide safety test
-(`tests/test_recipe_safety.py`) re-checks that the non-reserved methods
-used across the local recipes stay a subset of the allowlist (drift
-detector).
+Compatibility fixtures intentionally use a small method subset (baseline,
+section 5); the closed allowlist above, not that subset, is authoritative for
+recipe authors. The repo-wide safety test (`tests/test_recipe_safety.py`)
+re-checks that the non-reserved methods used across the local recipes stay a
+subset of the allowlist (drift detector).
 
 ## 3. Reserved methods
 
@@ -280,9 +281,15 @@ under `expect_download` or in login phases.
 
 ### `click_until_absent` (bounded collection, PR #19)
 
-Chain shape is exactly two methods: one page locator, then the action.
-The locator must be one of: `locator`, `get_by_role`, `get_by_label`,
-`get_by_text`, `get_by_title`, `get_by_placeholder`, `get_by_test_id`.
+Chain shape is two methods (one page locator, then the action), or three when
+one leading `frame_locator` selects the frame. The locator must be one of:
+`locator`, `get_by_role`, `get_by_label`, `get_by_text`, `get_by_title`,
+`get_by_placeholder`, `get_by_test_id`. When the listing is in an iframe, put
+one `frame_locator` (argument `selector`) before the locator.
+`progress_selector` is then resolved in that frame. Inside a frame, Playwright
+names the argument of `locator` `selector_or_locator`. `download_all` accepts
+the same prefix; the other collection actions and the legacy batch runner do
+not.
 
 Arguments: exactly one object:
 
@@ -489,8 +496,9 @@ rows and one publication.
 
 ### `download_all` (bounded collection, PR #19)
 
-Chain shape is exactly two methods: one page locator from the same seven
-methods, then the action.
+Chain shape is two methods (one page locator from the same seven methods,
+then the action), or three with one leading `frame_locator` using the same
+prefix as `click_until_absent`. The page remains the download owner.
 
 Arguments: exactly one object:
 
@@ -712,7 +720,11 @@ private-network opt-in. The `doc/SAFE_LOGIN.md` candidate uses HTTPS.
   control-word blocklist, the document extensions) is a contract
   change: revise the constants in `recipe_safety.py`, the schema enum,
   this document and the repo-wide safety test in one change.
+- Recipes using iframe collection or `select_option` require
+  `RECIPE_SCHEMA_VERSION` 2 (`Recipe-Schema: 2` in contribution and catalog
+  metadata) and an engine release containing that contract.
 - Adding a reserved method is a contract change: extend this document,
   the schema, the dispatch loop and `validate_recipe` in one change.
-- This document describes the daemon runner only; the historical batch
-  runner is unchanged by it.
+- This document describes the daemon runner; historical batch differences,
+  including iframe preflight refusal and the runtime `select_option` shape
+  check, are called out where relevant.

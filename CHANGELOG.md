@@ -56,6 +56,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Early Socket.IO disconnects now return HTTP 499 or close the WebSocket with
+  code 1000 across Engine.IO versions; ordinary requests retain their ASGI events.
 - Canonicalized public credential-provider status as `ready`/`locked`, fixing healthy Yily providers being reported as locked before automatic or manual credential fetch. Vaultwarden translates at its adapter and legacy boundaries, prechecked readiness avoids a second status request, and existing UI and deprecated-batch vocabulary remains unchanged (#88).
 - Yily connection checks now explain a missing host read token and map rejected-token, denied-access, and unknown-environment responses without exposing tokens, URLs, or response bodies; interactive partial-configuration errors are documented while status monitoring keeps its canonical tuple results (PR #106, issue #88).
 - Catalog evidence staleness now uses the daemon's local calendar date, matching `Run.started_at` and removing the local/UTC midnight boundary flake.

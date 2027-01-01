@@ -31,6 +31,8 @@ YILY_MAX_RESPONSE_BYTES = 1024 * 1024
 YILY_RETRY_BACKOFF = 0.1
 _FIELDS = ("USERNAME", "PASSWORD", "URI", "TOTP_SECRET",
            "TOTP_ALGORITHM", "TOTP_DIGITS", "TOTP_PERIOD")
+_TOKEN_MISSING = ("YILY_READ_TOKEN is not set on the server: add it to "
+                  "apps/.env and restart BillCollector")
 _VARIABLE_RE = re.compile(r"BC1_[0-9A-F]{64}_[A-Z0-9_]+\Z", re.ASCII)
 _ALGORITHMS = {"SHA1": hashlib.sha1, "SHA256": hashlib.sha256,
                "SHA512": hashlib.sha512}
@@ -266,6 +268,9 @@ class YilyProvider:
                 hints[key] = f"Empty: using the {env_name} environment value."
             elif not stored[key]:
                 hints[key] = f"Empty: no {env_name} environment value set."
+        if not config.yily_token():
+            # The PAT is host-only, so no input field can hint at it.
+            hints["yily_environment_id"] += f" {_TOKEN_MISSING}."
         return hints
 
     def save_settings(self, values: Mapping[str, str]) -> None:
@@ -281,7 +286,7 @@ class YilyProvider:
     def _connection(base_url: str, environment_id: str, token: str,
                     deadline: float | None = None):
         if not token:
-            raise CredentialProviderError("Yily read token is not configured")
+            raise CredentialProviderError(_TOKEN_MISSING)
         try:
             _client_obj, sdk_config = _client(base_url, environment_id, token)
             parsed = urlsplit(sdk_config.base_url)
@@ -300,7 +305,13 @@ class YilyProvider:
                                      and _literal_loopback(parsed.hostname)))
             response = _RetryTransport().send(request)
             if response.status_code != 200:
-                raise CredentialProviderError("Yily connection check failed")
+                reason = {
+                    401: "Yily rejected the read token",
+                    403: "the read token has no access to this environment",
+                    404: "Yily environment not found",
+                }.get(response.status_code,
+                      f"Yily answered HTTP {response.status_code}")
+                raise CredentialProviderError(reason)
             body = json.loads(response.body.decode("utf-8"))
             if not isinstance(body, dict) or not isinstance(body.get("data"), dict):
                 raise CredentialProviderError("invalid Yily connection response")
@@ -321,10 +332,10 @@ class YilyProvider:
                          deadline: float | None = None):
         url = str(values.get("yily_api_url") or "").strip()
         environment_id = str(values.get("yily_environment_id") or "").strip()
-        token = config.yily_token()
-        if not url or not environment_id or not token:
+        if not url or not environment_id:
             return False, None
-        return self._connection(url, environment_id, token, deadline)
+        return self._connection(url, environment_id, config.yily_token(),
+                                deadline)
 
     def task_variable_names(self, service: str,
                             user: str) -> Mapping[str, str]:

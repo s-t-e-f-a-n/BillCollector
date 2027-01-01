@@ -2011,7 +2011,7 @@ async def test_contribute_dialog_includes_version_and_verified_at_trailers(
     user.find(marker="recipe-contribute-btn").click()
     (summary,) = user.find(marker="recipe-contribute-summary").elements
     assert "BillCollector-Version: v0.9-6-g7d1f848" in summary.value
-    assert "Recipe-Schema: 1" in summary.value
+    assert "Recipe-Schema: 2" in summary.value
     assert "Verified-At:" in summary.value
 
 

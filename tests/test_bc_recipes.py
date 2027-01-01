@@ -905,5 +905,15 @@ def test_download_documents_ends_the_locator_chain():
     assert recipes._locator_prefix_len({'methods': [download]}) == 0
 
 
+def test_select_option_ends_the_locator_chain():
+    select = {'method': 'select_option', 'arguments': [{'label': 'Documents'}]}
+    step = {'methods': [
+        {'method': 'locator', 'arguments': [{'selector': 'select'}]},
+        select,
+    ]}
+    assert recipes._locator_prefix_len(step) == 1
+    assert recipes._locator_prefix_len({'methods': [select]}) == 0
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))

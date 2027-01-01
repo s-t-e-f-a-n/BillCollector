@@ -20,7 +20,7 @@ import requests
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "apps"))
 
-from billcollector import catalog, config  # noqa: E402
+from billcollector import catalog, config, recipes  # noqa: E402
 from billcollector.db import Database  # noqa: E402
 
 pytestmark = pytest.mark.usefixtures('local_portal_policy')
@@ -751,6 +751,19 @@ def test_is_entry_compatible_and_row_state_incompatible(dirs, monkeypatch):
     assert ok2 is False
     assert "v99" in (reason2 or "")
     assert catalog.row_state(schema_entry) == "incompatible"
+
+
+def test_catalog_accepts_current_schema_and_refuses_the_next(dirs):
+    current = _entry("svc-current")
+    current["schema_version"] = recipes.RECIPE_SCHEMA_VERSION
+    ok, reason = catalog.is_entry_compatible(current, current_version="v0.9")
+    assert ok and reason is None
+
+    future = _entry("svc-future")
+    future["schema_version"] = recipes.RECIPE_SCHEMA_VERSION + 1
+    ok, reason = catalog.is_entry_compatible(future, current_version="v0.9")
+    assert not ok
+    assert f"v{recipes.RECIPE_SCHEMA_VERSION + 1}" in (reason or "")
 
 
 def test_install_refuses_incompatible_entry(db, dirs, monkeypatch):

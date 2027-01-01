@@ -1692,6 +1692,22 @@ def test_download_documents_is_a_bounded_terminal_action():
     assert 'download_documents' in runner._COLLECTION_METHODS
 
 
+def test_select_option_is_an_action_not_a_locator():
+    step = {'step': 4, 'methods': [
+        {'method': 'locator', 'arguments': [{'selector': 'select'}]},
+        {'method': 'select_option', 'arguments': [{'label': 'Documents'}]},
+    ]}
+    payload = json.loads(transform_step_to_json(step))
+    assert payload['locators'] == [{
+        'locator': 'locator',
+        'arguments': {'selector': 'select'},
+    }]
+    assert payload['actions'] == [{
+        'action': 'select_option',
+        'arguments': {'label': 'Documents'},
+    }]
+
+
 @pytest.mark.parametrize(('kind', 'reason', 'detail'), [
     ('date', 'date_parse_failed', 'row 7'),
     ('candidates', 'candidates_below_minimum', 'observed 0 minimum 2'),

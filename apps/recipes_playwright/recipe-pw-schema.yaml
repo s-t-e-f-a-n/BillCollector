@@ -344,12 +344,18 @@ definitions:
                       type: string
                       minLength: 1
                       pattern: ".*\\S.*"
+                    row_selector:
+                      type: string
+                      minLength: 1
+                      pattern: ".*\\S.*"
             key_format:
               enum: [raw, month_year]
             key_attribute:
               type: string
               minLength: 1
               pattern: ".*\\S.*"
+            allow_empty:
+              type: boolean
             require_key:
               type: boolean
             require_unique:

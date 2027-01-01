@@ -165,7 +165,7 @@ def _validate_bind_invoice_keys(arguments):
     options = arguments[0]
     if options.keys() - {'locator', 'key_from', 'key_format', 'key_attribute',
                          'require_key', 'require_unique', 'rebind_on_change',
-                         'expand', 'incomplete_if'}:
+                         'expand', 'incomplete_if', 'allow_empty'}:
         raise ValueError('bind_invoice_keys argument has an unknown key')
     locator = options.get('locator')
     if not isinstance(locator, dict) or locator.keys() - {'selector'}:
@@ -182,11 +182,15 @@ def _validate_bind_invoice_keys(arguments):
             raise ValueError('bind_invoice_keys row_cell must be a non-negative integer')
     else:
         _bind_text(key_from.get('cell_selector'), 'key_from.cell_selector')
+    if 'row_selector' in key_from:
+        if 'cell_selector' not in key_from:
+            raise ValueError('bind_invoice_keys row_selector requires cell_selector')
+        _bind_text(key_from['row_selector'], 'key_from.row_selector')
     if 'key_format' in options and options['key_format'] not in ('raw', 'month_year'):
         raise ValueError('bind_invoice_keys key_format must be raw or month_year')
     if 'key_attribute' in options:
         _bind_text(options['key_attribute'], 'key_attribute')
-    for flag in ('require_key', 'require_unique', 'rebind_on_change'):
+    for flag in ('require_key', 'require_unique', 'rebind_on_change', 'allow_empty'):
         if flag in options and not isinstance(options[flag], bool):
             raise ValueError(f'bind_invoice_keys {flag} must be a boolean')
     if 'expand' in options:

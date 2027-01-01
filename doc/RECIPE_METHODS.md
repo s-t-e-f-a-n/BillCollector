@@ -529,11 +529,12 @@ Arguments: exactly one object:
 | key | type / constraint | required |
 |---|---|---|
 | `locator` | `{selector: <non-empty CSS string>}` - the invoice controls; resolved via `page.locator`, never a user-supplied JS | yes |
-| `key_from` | exactly one of `{row_cell: <int >= 0>}` or `{cell_selector: <non-empty CSS string>}` | yes |
+| `key_from` | exactly one of `{row_cell: <int >= 0>}` or `{cell_selector: <non-empty CSS string>}`; `cell_selector` accepts an optional `row_selector` (non-empty CSS string, default `li`) | yes |
 | `key_format` | enum `raw` (default) / `month_year` | no |
 | `key_attribute` | non-empty string; default `data-bc-invoice-key`; must match the following `download_all`'s `key_attribute` | no |
 | `require_key` | boolean (default `true`) | no |
 | `require_unique` | boolean (default `true`) | no |
+| `allow_empty` | boolean (default `false`); zero matched controls bind nothing instead of failing | no |
 | `rebind_on_change` | boolean (default `false`) | no |
 | `expand` | `{selector, class_from, class_to}` - all non-empty strings | no |
 | `incomplete_if` | `{selector: <non-empty string>}` | no |
@@ -542,12 +543,13 @@ Semantics: the fixed-core JS (hardcoded in `collection.py`; the YAML
 values reach the page only as evaluate *arguments*, never interpolated)
 first applies the optional `expand` (`classList.replace(class_from,
 class_to)` over all matches), then fails closed on zero matched controls
-(a bind with nothing to bind is meaningless) or an `incomplete_if` match
+(a bind with nothing to bind is meaningless, unless `allow_empty` is set) or an `incomplete_if` match
 (a pagination-incomplete guard); it derives one key per control -
 `row_cell`: the trimmed text of the Nth cell of the closest `tr`/`li`
 row (`tr` via `row.cells[N]`, `li` via its direct `span.col` children);
 `cell_selector`: the concatenation of the direct text-node children of
-the first descendant matching the selector within the closest `li` - and
+the first descendant matching the selector within the closest `li` (or the
+closest `row_selector` match, for listings built from cards) - and
 formats it (`raw`: trimmed text; `month_year`: NFD accent-strip + trim +
 lowercase + the accent-free French month-name table -> `YYYY-MM`, a
 missing/unknown month is no key), sets it as the `key_attribute` DOM

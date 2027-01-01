@@ -47,6 +47,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - AI assistance Settings with endpoint/model/timeout, environment-or-vault key sourcing, exact `BillCollector LLM` custom-field lookup, and no API keys stored in SQLite or logs (#91).
 - Single-phase legacy-login adaptation with sanitized analysis, deterministic phased-block assembly, hash-checked proposal artifacts, a dedicated two-state marker review page, and next-run-only activation (#92).
 - Optional multimodal recipe repair with exact local/LAN address validation, pinned HTTP/HTTPS transport, proxy and redirect refusal, and screenshot evidence labels with text/DOM fallback (#91).
+- `bind_invoice_keys` gains an optional `key_from.row_selector` (the element that holds one invoice in card-style listings, default `li`) and an optional `allow_empty` (an empty listing binds nothing instead of failing, default `false`), so recipes can collect invoices shown as cards (PR #111).
 
 ### Changed
 
@@ -65,6 +66,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - VNC session auth files now store the displayed per-run session password instead of the literal string `%stdin`, which left VNC sessions protected by a public constant rather than the displayed password (#109).
 - Manual sessions keep their pages loading: the session egress pump now dispatches the queued Playwright events instead of reading a cached page property, so the CDP route barrier's handler runs while the runner holds the session and browser requests are no longer held on "loading" (PR #107).
 - Manual trace capture now attaches through the session's existing Playwright instance instead of starting a second one in the same thread, which Playwright refuses — Start capture works again, and stopping capture closes only its own CDP connection, leaving the session's egress barrier and browser running (PR #108).
+- The recipe schema now accepts `allow_empty` for `download_all`, which the engine and recipe documentation already supported (PR #111).
 
 ### Security
 

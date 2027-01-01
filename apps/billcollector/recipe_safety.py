@@ -31,7 +31,7 @@ from .methods import _RESERVED as RESERVED_METHODS
 # The non-reserved methods a recipe may name (R1, plan section 2.1):
 # the baseline the shipped recipes use plus a curated read-only set.
 # Everything else (evaluate, route, keyboard, mouse, request, drag_to,
-# dblclick, hover, dispatch_event, set_checked, select_option, type,
+# dblclick, hover, dispatch_event, set_checked, type,
 # screenshot, ...) is rejected by the safety contract. A Playwright
 # version bump does not auto-expand the surface: the allowlist is
 # name-based, not derived from the installed package.
@@ -45,7 +45,7 @@ SAFETY_METHOD_ALLOWLIST = frozenset({
     'count', 'is_visible', 'inner_text', 'text_content', 'get_attribute',
     'input_value',
     # actions
-    'click', 'fill', 'press',
+    'click', 'fill', 'press', 'select_option',
     # page-level
     'goto', 'close',
 })
@@ -72,8 +72,13 @@ LOCATOR_METHODS = frozenset({
 # The argument keys of LOCATOR_METHODS that carry a targeting string.
 LOCATOR_TARGET_KEYS = frozenset({
     'text', 'name', 'label', 'title', 'placeholder', 'test_id', 'selector',
-    'id',
+    'selector_or_locator', 'id',
 })
+
+# The arguments select_option may carry: one entry, by its visible label, so
+# the control-word blocklist reads what the user would see. Hidden values and
+# positions are refused.
+SELECT_OPTION_KEYS = frozenset({'label', 'timeout'})
 
 # Imperative/commitment control words in the provider languages (DE/EN/
 # FR). Matching is case-insensitive whole-word: document nouns pass
@@ -167,12 +172,27 @@ def _press_keys(entry):
     return keys
 
 
+def check_select_option(arguments):
+    """select_option picks exactly one entry by its visible label."""
+    options = {}
+    for argument in arguments if isinstance(arguments, list) else [None]:
+        if not isinstance(argument, dict):
+            raise ValueError('select_option requires a label argument')
+        options.update(argument)
+    label = options.get('label')
+    if (options.keys() - SELECT_OPTION_KEYS
+            or not isinstance(label, str) or not label.strip()):
+        raise ValueError(
+            'select_option accepts only one non-empty label and a timeout')
+
+
 def validate_safety_method_surface(recipe):
     """The closed method surface (R1): every non-reserved method a recipe
-    names must be in ``SAFETY_METHOD_ALLOWLIST`` and press may only send
-    the allowed keys. Reserved methods keep their own contracts and pass
-    through. Raises ``ValueError`` with a structured location (service,
-    step, method); diagnostics never contain argument values."""
+    names must be in ``SAFETY_METHOD_ALLOWLIST``, press may only send
+    the allowed keys and select_option may only name a visible label.
+    Reserved methods keep their own contracts and pass through. Raises
+    ``ValueError`` with a structured location (service, step, method);
+    diagnostics never contain argument values."""
     for service_name, step_number, entry in _method_entries(recipe):
         name = entry.get('method')
         if not isinstance(name, str) or name in RESERVED_METHODS:
@@ -186,6 +206,11 @@ def validate_safety_method_surface(recipe):
                 if key not in PRESS_KEY_ALLOWLIST:
                     raise ValueError(
                         f'{location}: press key outside the allowed set')
+        if name == 'select_option':
+            try:
+                check_select_option(entry.get('arguments'))
+            except ValueError as error:
+                raise ValueError(f'{location}: {error}') from None
 
 
 def _refuse_control_word(service_name, step_number, name, key, value):
@@ -221,7 +246,8 @@ def _document_selectors(options):
 
 def validate_control_words(recipe):
     """The control-word blocklist (R1): the targeting argument values of
-    the locator methods must not name a dangerous control. Matching is
+    the locator methods, and the label select_option picks, must not name
+    a dangerous control. Matching is
     case-insensitive whole-word; the diagnostic names the argument key
     and the matched word, never the full argument value. The
     bind_invoice_keys locator.selector is a targeting string nested in
@@ -262,7 +288,7 @@ def validate_control_words(recipe):
                     _refuse_control_word(service_name, step_number, name,
                                          'locator.selector', selector)
             continue
-        if name not in LOCATOR_METHODS:
+        if name not in LOCATOR_METHODS and name != 'select_option':
             continue
         for arg in arguments:
             if not isinstance(arg, dict):

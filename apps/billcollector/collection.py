@@ -36,6 +36,10 @@ COLLECTION_ACTION_METHODS = frozenset({
     "download_documents",
 })
 
+# The actions whose locator may live in an iframe: an optional leading
+# frame_locator selects the frame, and the page stays the download owner.
+FRAME_COLLECTION_METHODS = frozenset({"click_until_absent", "download_all"})
+
 logger = logging.getLogger(__name__)
 
 _READ_KEYS = """(elements, attribute) => elements.map(
@@ -182,18 +186,40 @@ class PaginationResult:
     visible_items: int
 
 
+def _frame_entry(methods):
+    """Return the leading ``frame_locator`` entry of a chain, if any."""
+    first = methods[0] if methods else None
+    if isinstance(first, dict) and first.get("method") == "frame_locator":
+        return first
+    return None
+
+
+def collection_root(page, methods):
+    """Return the page, or the frame the chain's locator is resolved in."""
+    entry = _frame_entry(methods)
+    if entry is None:
+        return page
+    selector = {key: value for argument in entry.get("arguments") or []
+                for key, value in argument.items()}["selector"]
+    return page.frame_locator(selector)
+
+
 def validate_terminal_action(methods, index, name):
-    """Require exactly one page locator followed by one collection action."""
+    """Require one locator, optionally in one iframe, then one action."""
     if name in ('bourse_direct', 'bind_invoice_keys', 'download_filtered_rows', 'download_dialog_rows',
                 'download_documents'):
         if len(methods) != 1 or index != 0:
             raise CollectionError(f"{name} requires one standalone method")
         return
-    if len(methods) != 2 or index != 1:
+    offset = 1 if (name in FRAME_COLLECTION_METHODS
+                   and _frame_entry(methods) is not None) else 0
+    if len(methods) != 2 + offset or index != 1 + offset:
         raise CollectionError(
             f"{name} requires exactly one locator method followed by the action"
         )
-    locator_method = methods[0].get("method") if isinstance(methods[0], dict) else None
+    locator_entry = methods[offset]
+    locator_method = (locator_entry.get("method")
+                      if isinstance(locator_entry, dict) else None)
     if locator_method not in COLLECTION_LOCATOR_METHODS:
         raise CollectionError(
             f"{name} requires a page locator; found {locator_method}"
@@ -244,13 +270,14 @@ def _visible_count(locator):
     return int(locator.evaluate_all(_VISIBLE_COUNT))
 
 
-def click_until_absent(page, control, options):
+def click_until_absent(page, control, options, *, root=None):
     """Click a live pager until it is absent or hidden.
 
     ``progress_selector`` identifies rows whose visible count must increase
     after every click.  A visible disabled control is not completion:
     Playwright waits for actionability up to ``timeout_ms``.  ``max_clicks``
-    is a hard budget for this invocation.
+    is a hard budget for this invocation.  ``root`` is the frame that holds
+    the rows when they are in an iframe; the default is the page.
     """
     options = _options(
         options,
@@ -263,7 +290,7 @@ def click_until_absent(page, control, options):
         options, "max_clicks", maximum=MAX_PAGINATION_CLICKS
     )
     timeout_ms = _positive_int(options, "timeout_ms", maximum=120_000)
-    progress = page.locator(selector)
+    progress = (page if root is None else root).locator(selector)
     clicks = 0
     total_deadline = time.monotonic() + timeout_ms / 1000
 

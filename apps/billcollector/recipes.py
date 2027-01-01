@@ -36,7 +36,7 @@ from .variables import validate_variable_recipe
 
 #: Integer recipe contract version; bump only when a recipe uses runner
 #: capabilities that older BillCollector instances cannot execute.
-RECIPE_SCHEMA_VERSION = 1
+RECIPE_SCHEMA_VERSION = 2
 
 
 def recipe_file_sha256(path) -> str | None:
@@ -307,7 +307,7 @@ def parse_steps(data) -> list:
 # chain, because the candidate is the full locator of the real element
 # and replaces the whole chain (decision 7).
 _CHAIN_END_METHODS = frozenset({
-    "click", "fill", "press", "goto", "close",
+    "click", "fill", "press", "select_option", "goto", "close",
     "expect_download", "wait_user", "login", "click_until_absent", "download_all",
     "download_filtered_rows", "download_dialog_rows", "download_documents",
 })

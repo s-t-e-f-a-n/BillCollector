@@ -2100,7 +2100,7 @@ def transform_step_to_json(step):
 
         # Categorize as locator or action (just a simple heuristic based on action names)
         if method_name in [
-            "click", "fill", "expect_download", "goto", "close",
+            "click", "fill", "select_option", "expect_download", "goto", "close",
             "content_frame", "first", "click_until_absent", "download_all",
             "replacement_calendar", "bourse_direct", "bind_invoice_keys", "download_filtered_rows",
             "download_dialog_rows", "download_documents",
@@ -2270,6 +2270,8 @@ def _process_step(bcs, step, collection_actions=None):
                     recipe_safety.ensure_credential_target(
                         previous_result, getattr(bcs, 'credential_uris', ()), bcs.page)
                 processed_args = [process_argument(arg, bcs) for arg in arguments]
+                if method_name == 'select_option':
+                    recipe_safety.check_select_option(processed_args)
                 if method_name == 'goto':
                     for argument in processed_args:
                         if isinstance(argument, dict) and 'url' in argument:
@@ -2353,7 +2355,10 @@ def _collection_actions(ctx, step=None):
         ctx.collection_actions_proven = 0
 
     def paginate(locator, options):
-        return collection.click_until_absent(ctx.page, locator, options)
+        return collection.click_until_absent(
+            ctx.page, locator, options,
+            root=collection.collection_root(
+                ctx.page, (step or {}).get("methods") or []))
 
     step_identity = step.get("notice_identity") if step else None
 

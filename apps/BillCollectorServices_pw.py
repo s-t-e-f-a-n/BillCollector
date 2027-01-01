@@ -222,6 +222,16 @@ def perform_actions(bcs):
     files_downloaded = []
     aborted = False
 
+    for service in bcs.yml.get("services", []):
+        for step in service.get("steps", []):
+            methods = step.get("methods") or []
+            if (len(methods) == 3
+                    and all(isinstance(entry, dict) for entry in methods)
+                    and methods[0].get("method") == "frame_locator"
+                    and methods[2].get("method") in collection.FRAME_COLLECTION_METHODS):
+                logger.error("iframe collection is unavailable in the legacy batch runner")
+                return files_downloaded, True
+
     if "download_dialog_rows" in recipe_safety.recipe_method_names(bcs.yml):
         logger.error("download_dialog_rows is unavailable in the legacy batch runner")
         return files_downloaded, True
@@ -433,7 +443,7 @@ def process_step(bcs, step, collection_actions=None):
 
             # Categorize as locator or action (just a simple heuristic based on action names)
             if method_name in [
-                "click", "fill", "expect_download", "goto", "close",
+                "click", "fill", "select_option", "expect_download", "goto", "close",
                 "content_frame", "first", "click_until_absent",
                 "download_all",
             ]:
@@ -501,6 +511,11 @@ def process_step(bcs, step, collection_actions=None):
 
         if method_name == "download_dialog_rows":
             raise StepAbortError("download_dialog_rows is unavailable in the legacy batch runner", page_state)
+        if (method_name in collection.FRAME_COLLECTION_METHODS
+                and methods[0].get("method") == "frame_locator"):
+            raise StepAbortError(
+                f"{method_name} in an iframe is unavailable in the legacy batch runner",
+                page_state)
 
         # Special handling for "expect_download".
         if method_name == "expect_download":
@@ -555,6 +570,8 @@ def process_step(bcs, step, collection_actions=None):
                     recipe_safety.ensure_credential_target(
                         previous_result, bcs.credential_uris, bcs.page)
                 processed_args = [process_argument(arg, bcs) for arg in arguments]
+                if method_name == "select_option":
+                    recipe_safety.check_select_option(processed_args)
                 if method_name == "goto":
                     for argument in processed_args:
                         if isinstance(argument, dict) and "url" in argument:

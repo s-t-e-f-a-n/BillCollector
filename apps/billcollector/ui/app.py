@@ -82,48 +82,35 @@ nicegui_app.config.vue_config_script += (
     "\napp.config.globalProperties.CustomEvent = CustomEvent;\n"
 )
 
-# --- Socket.IO client-disconnect tolerance (python-engineio bug) -------------
-#
-# The engineio ASGI driver (``engineio/async_drivers/asgi.py``,
-# ``translate_request``) returns an *empty* environ when the first ASGI
-# event is neither ``http.request`` nor ``websocket.connect`` - i.e. when
-# the client went away before its request was delivered (an aborted
-# preconnect, a reload that kills an in-flight poll, a WSL2
-# localhost-forward drop; uvicorn's ``receive`` then yields
-# ``http.disconnect`` first). Its only caller (``engineio/async_server.py``,
-# ``AsyncServer.handle_request``) then indexes
-# ``environ['REQUEST_METHOD']`` unconditionally: the unhandled ``KeyError``
-# unwinds through the whole middleware stack (including the auth
-# BaseHTTPMiddleware) and is logged as a 500 "Exception in ASGI
-# application" although no client is left to answer. python-engineio 4.14.0
-# (latest) still ships this, so the workaround is a wrapper, not a pin.
-#
-# The wrapper must *send a response* on that path: the mount sits below
-# BaseHTTPMiddleware layers, whose ``call_next`` turns "the wrapped app
-# sent nothing" into ``RuntimeError("No response returned.")`` - swapping
-# one traceback for an equally noisy one. 499 (client closed request) is
-# the honest status; uvicorn drops writes to an already-closed transport,
-# so nothing reaches the wire.
+# --- Socket.IO client-disconnect tolerance -----------------------------------
+# Engine.IO 4.14 raises KeyError('REQUEST_METHOD') for a disconnect before
+# the first request event; 4.16 returns without sending anything instead.
+# Starlette's HTTP middleware still needs a response from the mounted app
+# (otherwise it raises RuntimeError("No response returned.")). Handle the
+# disconnect here and replay the first event for ordinary requests.
 _sio = _nicegui_core.sio
 if not getattr(_sio, "_billcollector_disconnect_tolerant", False):
     _orig_handle_request = _sio.handle_request
 
-    async def _tolerant_handle_request(*args, **kwargs):
-        try:
-            return await _orig_handle_request(*args, **kwargs)
-        except KeyError as exc:
-            if exc.args != ("REQUEST_METHOD",) or len(args) < 3 \
-                    or not isinstance(args[0], dict):
-                raise
-            scope, send = args[0], args[2]
-            if scope.get("type") == "http":
-                await send({"type": "http.response.start", "status": 499,
-                            "headers": []})
-                await send({"type": "http.response.body", "body": b""})
-            elif scope.get("type") == "websocket":
-                await send({"type": "websocket.close", "code": 1000})
-            else:
-                raise
+    async def _tolerant_handle_request(scope, receive, send):
+        first_event = await receive()
+        if scope["type"] == "http" and first_event["type"] == "http.disconnect":
+            await send({"type": "http.response.start", "status": 499,
+                        "headers": []})
+            await send({"type": "http.response.body", "body": b""})
+            return
+        if scope["type"] == "websocket" and first_event["type"] == "websocket.disconnect":
+            await send({"type": "websocket.close", "code": 1000})
+            return
+
+        async def replay_then_receive():
+            nonlocal first_event
+            if first_event is not None:
+                event, first_event = first_event, None
+                return event
+            return await receive()
+
+        return await _orig_handle_request(scope, replay_then_receive, send)
 
     _sio.handle_request = _tolerant_handle_request
     _sio._billcollector_disconnect_tolerant = True

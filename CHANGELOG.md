@@ -20,6 +20,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   atomic cross-process reservation slots, deadline-safe native/retry/document
   dispatch, a pacing-compatible 70-second shipped login-phase budget, and
   idempotent legacy file cutover (#80).
+- External Bourse Direct catalog recipe, merged as `unverified` after a
+  maintainer pinned-install spot-check; real-portal evidence remains pending
+  (#80, catalog PR #17).
 - Collection baseline/staleness evidence, non-fatal drift/redesign/stale
   warnings, and latest-warning aspect acceptance for bounded daemon collectors
   (issues #24, #50).

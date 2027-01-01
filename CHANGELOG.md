@@ -11,6 +11,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- `click_until_absent` and `download_all` accept a leading `frame_locator`, so
+  a listing inside an iframe can be collected.
+- `select_option` joins the recipe safety surface, limited to one dropdown entry
+  picked by its visible label, which the control-word blocklist scans.
 - Declarative `download_documents` with strict localized date parsing,
   deterministic parse-sort-dedupe intent strategies, candidate guards, and
   non-fatal date-order baseline warnings with aspect-specific acceptance

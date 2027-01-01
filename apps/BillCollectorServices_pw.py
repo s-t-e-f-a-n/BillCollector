@@ -501,6 +501,11 @@ def process_step(bcs, step, collection_actions=None):
 
         if method_name == "download_dialog_rows":
             raise StepAbortError("download_dialog_rows is unavailable in the legacy batch runner", page_state)
+        if (method_name in collection.FRAME_COLLECTION_METHODS
+                and methods[0].get("method") == "frame_locator"):
+            raise StepAbortError(
+                f"{method_name} in an iframe is unavailable in the legacy batch runner",
+                page_state)
 
         # Special handling for "expect_download".
         if method_name == "expect_download":

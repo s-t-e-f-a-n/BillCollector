@@ -69,7 +69,7 @@ The supported Playwright surface is **closed** (R1 safety contract,
 method a recipe names must be in the allowlist below; everything else
 (`evaluate`, `route`, `keyboard`, `mouse`, `request`, `drag_to`,
 `dblclick`, `tap`, `hover`, `dispatch_event`, `set_checked`, `check`,
-`uncheck`, `select_option`, `type`, `screenshot`, `video`,
+`uncheck`, `type`, `screenshot`, `video`,
 `wait_for_selector`, `set_viewport`, ...) is rejected. The chain still
 starts on a `Page` and moves onto the type a chain call returns
 (`Locator`, `Frame`, `FrameLocator`, `ElementHandle`) - a locator chain
@@ -91,7 +91,7 @@ as `evaluate` re-opened the whole sync API.
 | Locators | `locator`, `get_by_role`, `get_by_label`, `get_by_text`, `get_by_title`, `get_by_placeholder`, `get_by_test_id`, `get_by_id` (single string `id` argument; most stable rung, emitted first by the trainer) |
 | Chain-continuing | `first`, `last`, `nth`, `filter`, `get`, `content_frame`, `frame_locator` (a step's `methods:` list may chain a disambiguation rung such as `get_by_role` -> `filter(has_text=...)` -> `first`, as emitted by the trainer) |
 | Read-only | `count`, `is_visible`, `inner_text`, `text_content`, `get_attribute`, `input_value` |
-| Actions | `click`, `fill`, `press` (the `press` key is restricted to `Enter`, `Tab` and exact `{{OTP}}`) |
+| Actions | `click`, `fill`, `press` (the `press` key is restricted to `Enter`, `Tab` and exact `{{OTP}}`), `select_option` (one dropdown entry by its visible `label`, plus an optional `timeout`; `value` and `index` are refused, and the label is scanned by the control-word blocklist) |
 | Page-level | `goto`, `close` |
 
 Eleven method names are **reserved**: the runner intercepts them before
@@ -283,6 +283,11 @@ under `expect_download` or in login phases.
 Chain shape is exactly two methods: one page locator, then the action.
 The locator must be one of: `locator`, `get_by_role`, `get_by_label`,
 `get_by_text`, `get_by_title`, `get_by_placeholder`, `get_by_test_id`.
+When the listing is in an iframe, put one `frame_locator` (argument
+`selector`) before the locator. `progress_selector` is then resolved in
+that frame. Inside a frame, Playwright names the argument of `locator`
+`selector_or_locator`. `download_all` accepts the same prefix; the other collection
+actions and the legacy batch runner do not.
 
 Arguments: exactly one object:
 

@@ -72,7 +72,7 @@ _BIND_DERIVE = r"""(options, element) => {
             }
         }
     } else {
-        const row = element.closest('li');
+        const row = element.closest(options.key_from.row_selector || 'li');
         if (row) {
             const target = row.querySelector(options.key_from.cell_selector);
             if (target) {
@@ -118,7 +118,7 @@ _BIND_INVOICE_KEYS = (
                 options.expand.class_to);
         }
     }
-    if (elements.length === 0) {
+    if (elements.length === 0 && !options.allow_empty) {
         throw new Error('no invoice controls matched the bind locator');
     }
     if (options.incomplete_if
@@ -648,7 +648,7 @@ def bind_invoice_keys(page, options):
         names={
             "locator", "key_from", "key_format", "key_attribute",
             "require_key", "require_unique", "rebind_on_change",
-            "expand", "incomplete_if",
+            "expand", "incomplete_if", "allow_empty",
         },
     )
     locator = options.get("locator")
@@ -676,6 +676,14 @@ def bind_invoice_keys(page, options):
             raise CollectionError(
                 "key_from.cell_selector must be a non-empty string"
             )
+    if "row_selector" in key_from:
+        row_selector = key_from["row_selector"]
+        if "cell_selector" not in key_from or not isinstance(row_selector, str) \
+                or not row_selector.strip():
+            raise CollectionError(
+                "key_from.row_selector must be a non-empty string next to "
+                "cell_selector"
+            )
     key_format = options.get("key_format", "raw")
     if key_format not in ("raw", "month_year"):
         raise CollectionError("key_format must be raw or month_year")
@@ -691,6 +699,9 @@ def bind_invoice_keys(page, options):
     rebind_on_change = options.get("rebind_on_change", False)
     if not isinstance(rebind_on_change, bool):
         raise CollectionError("rebind_on_change must be a boolean")
+    allow_empty = options.get("allow_empty", False)
+    if not isinstance(allow_empty, bool):
+        raise CollectionError("allow_empty must be a boolean")
     expand = options.get("expand")
     if expand is not None:
         if not isinstance(expand, dict) \
@@ -723,6 +734,8 @@ def bind_invoice_keys(page, options):
         "expand": expand,
         "incomplete_if": incomplete_selector,
     }
+    if allow_empty:
+        js_options["allow_empty"] = True
     controls = page.locator(selector)
     try:
         entries = controls.evaluate_all(_BIND_INVOICE_KEYS, js_options)

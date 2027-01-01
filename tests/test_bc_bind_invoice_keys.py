@@ -231,6 +231,48 @@ def test_bind_then_download_all_records_source_keys(portal, tmp_path, monkeypatc
         db.close()
 
 
+@pytest.mark.parametrize("count", [0, 1, 4, 12])
+def test_card_listing_collects_every_card_once(page, portal, count):
+    # Cards without tr/li, link or unique attribute; any number of them.
+    page.goto(url(portal, "/bindportal/table"))
+    names = [f"2026-{n + 1:02d}" for n in range(count)]
+    page.set_content("<main>" + "".join(
+        f"<x-card><span class='name'>{name}</span>"
+        f"<button onclick=\"location.href="
+        f"'{url(portal, '/bindportal/download/' + name)}'\">view</button></x-card>"
+        for name in names) + "</main>")
+    bind = {
+        "locator": {"selector": "x-card button"},
+        "key_from": {"cell_selector": ".name", "row_selector": "x-card"},
+        "allow_empty": True,
+    }
+    assert collection.bind_invoice_keys(page, bind) == names
+
+    done = set()
+
+    def collect():
+        return collection.download_all(
+            page, page.context, page.locator("x-card button"),
+            lambda download, source_key=None: download.suggested_filename,
+            {"key_attribute": KEY_ATTRIBUTE, "max_items": 200,
+             "timeout_ms": 30_000, "event_window_ms": 1000,
+             "incremental": True, "allow_empty": True},
+            completed_keys=done, keyed_save=True)
+
+    assert collect() == [f"invoice_bindportal_{name}.pdf" for name in names]
+    assert done == set(names)
+    assert collect() == []
+
+
+def test_empty_listing_without_allow_empty_still_fails(page):
+    page.set_content("<main></main>")
+    with pytest.raises(collection.CollectionError, match="no invoice controls"):
+        collection.bind_invoice_keys(page, {
+            "locator": {"selector": "x-card button"},
+            "key_from": {"cell_selector": ".name", "row_selector": "x-card"},
+        })
+
+
 # ---------------------------------------------------------------------------
 # Failure matrix (C3b3d): the contract's refusals, end-to-end in the browser.
 # ---------------------------------------------------------------------------

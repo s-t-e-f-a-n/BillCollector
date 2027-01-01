@@ -61,6 +61,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Baseline tests now assert the existing CLI and manual-status contracts and enumerate Git-tracked shipped recipes, so preserved untracked runtime YAMLs do not break the shipped-recipe inventory.
 - VNC session auth files now store the displayed per-run session password instead of the literal string `%stdin`, which left VNC sessions protected by a public constant rather than the displayed password (#109).
 - Manual sessions keep their pages loading: the session egress pump now dispatches the queued Playwright events instead of reading a cached page property, so the CDP route barrier's handler runs while the runner holds the session and browser requests are no longer held on "loading" (PR #107).
+- Manual trace capture now attaches through the session's existing Playwright instance instead of starting a second one in the same thread, which Playwright refuses — Start capture works again, and stopping capture closes only its own CDP connection, leaving the session's egress barrier and browser running (PR #108).
 
 ### Security
 

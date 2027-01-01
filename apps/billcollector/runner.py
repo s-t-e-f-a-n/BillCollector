@@ -1930,6 +1930,10 @@ def _run_manual_session(task, db, run_id, display_number, debug, api_url,
                 "— test candidates, then Finish"
             )
             def tick_review():
+                try:
+                    manual_egress.pump()
+                except Exception:
+                    pass
                 return "browser_closed" if proc.poll() is not None else None
             outcome = pause_loop(
                 ctx, "proposal_review", review_prompt, None, None,

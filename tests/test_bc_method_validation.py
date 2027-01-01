@@ -422,6 +422,25 @@ def test_bind_invoice_keys_passes_the_full_gate_with_a_following_download_all():
         assert data is not None
 
 
+def test_download_all_allow_empty_passes_the_full_gate():
+    for value, expected in ((True, True), (False, True), ('yes', False)):
+        document = bind_document(
+            [bind_options()], download_key_attribute='data-bc-invoice-key')
+        entry = next(
+            method for step in document['services'][0]['steps']
+            for method in step['methods'] if method['method'] == 'download_all')
+        entry['arguments'][0]['allow_empty'] = value
+        ok, error, _ = validate_recipe(yaml.safe_dump(document))
+        assert ok is expected, f'{value!r}: {error}'
+
+
+def test_bind_invoice_keys_card_listing_passes_the_full_gate():
+    ok, error, _ = validate_recipe(yaml.safe_dump(bind_document([bind_options(
+        key_from={'cell_selector': '.name', 'row_selector': '.card'},
+        allow_empty=True)], download_key_attribute='data-bc-invoice-key')))
+    assert ok, error
+
+
 def test_bind_invoice_keys_full_options_pass_the_method_gate():
     options = bind_options(
         key_format='month_year', key_attribute='data-bc-invoice-key',
@@ -447,6 +466,9 @@ def test_bind_invoice_keys_full_options_pass_the_method_gate():
     [bind_options(**{'key_from': {'row_cell': -1}})],
     [bind_options(**{'key_from': {'row_cell': 1.5}})],
     [bind_options(**{'key_from': {'cell_selector': ' '}})],
+    [bind_options(**{'key_from': {'row_cell': 1, 'row_selector': '.card'}})],
+    [bind_options(**{'key_from': {'cell_selector': '.cell', 'row_selector': ' '}})],
+    [bind_options(**{'allow_empty': 'yes'})],
     [bind_options(**{'key_format': 'quarter'})],
     [bind_options(**{'key_attribute': '  '})],
     [bind_options(**{'require_key': 'yes'})],

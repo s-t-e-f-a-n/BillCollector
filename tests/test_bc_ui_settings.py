@@ -383,6 +383,18 @@ async def test_yily_settings_are_provider_scoped_and_task_names_are_copyable(
     assert user.notify.contains("Settings saved")
 
 
+async def test_yily_missing_token_hint_is_rendered(user, testdb, monkeypatch):
+    monkeypatch.delenv("YILY_READ_TOKEN", raising=False)
+    testdb.set_setting("credential_provider", "yily")
+    testdb.set_setting("yily_api_url", "https://yily.example.invalid")
+    testdb.set_setting("yily_environment_id", "ENV0123456789ab")
+    await _login(user, testdb)
+    await user.open("/settings")
+
+    await user.should_see("YILY_READ_TOKEN is not set")
+    await user.should_see("add it to apps/.env and restart BillCollector")
+
+
 async def test_password_change_rejects_the_old_and_accepts_the_new(
         user, testdb, monkeypatch):
     """The change form (its own action, not the single Save) writes the

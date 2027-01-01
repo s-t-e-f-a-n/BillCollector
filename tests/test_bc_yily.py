@@ -339,6 +339,41 @@ def test_metadata_errors_are_sanitized_and_unsafe_urls_are_refused():
                      TEST_TOKEN)
 
 
+@pytest.mark.parametrize(("status", "reason"), [
+    (401, "rejected the read token"),
+    (403, "no access to this environment"),
+    (404, "environment not found"),
+    (302, "HTTP 302"),
+])
+def test_connection_check_names_the_http_failure(status, reason):
+    response = yily_sdk.TransportResponse(
+        status_code=status, headers={}, body=b"private response detail")
+    with mock.patch.object(yily._RetryTransport, "send",
+                           return_value=response):
+        with pytest.raises(secrets.CredentialProviderError) as error:
+            yily.YilyProvider._connection(
+                "https://yily.example.invalid", TEST_ENVIRONMENT, TEST_TOKEN)
+    assert reason in str(error.value)
+    assert "private response detail" not in str(error.value)
+    assert TEST_TOKEN not in str(error.value)
+
+
+def test_missing_token_is_named_in_the_check_and_the_hints(monkeypatch):
+    provider = secrets.provider(_MemoryDB({}), "yily")
+    values = {"yily_api_url": "https://yily.example.invalid",
+              "yily_environment_id": TEST_ENVIRONMENT}
+    monkeypatch.delenv("YILY_READ_TOKEN", raising=False)
+    with mock.patch.object(yily._RetryTransport, "send") as send:
+        with pytest.raises(secrets.CredentialProviderError,
+                           match="YILY_READ_TOKEN is not set"):
+            provider.check_connection(values)
+    send.assert_not_called()
+    assert "YILY_READ_TOKEN" in provider.settings_hints()["yily_environment_id"]
+
+    monkeypatch.setenv("YILY_READ_TOKEN", TEST_TOKEN)
+    assert "YILY_READ_TOKEN" not in "".join(provider.settings_hints().values())
+
+
 def test_task_variable_names_are_copyable_values_in_provider_contract(monkeypatch):
     provider, _ = _provider(monkeypatch, {})
     names = provider.task_variable_names("Bank", "alice")

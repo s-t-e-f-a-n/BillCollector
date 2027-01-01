@@ -275,6 +275,18 @@ def test_unconfigured_public_status_and_connection_are_failed_not_locked(
     assert adapter.provider.check_connection({}) == (False, None)
 
 
+def test_yily_partial_configuration_has_explicit_interactive_error_contract(monkeypatch):
+    adapter = Adapter("yily", MemoryDB("yily"))
+    monkeypatch.delenv("YILY_READ_TOKEN", raising=False)
+    with mock.patch.object(yily._RetryTransport, "send") as send:
+        with pytest.raises(secrets.CredentialProviderError,
+                           match="YILY_READ_TOKEN is not set"):
+            adapter.provider.check_connection(adapter.provider.effective_settings())
+        assert adapter.provider.check_status() == (False, None)
+        assert adapter.provider.check_connection({}) == (False, None)
+    send.assert_not_called()
+
+
 class StatusProvider:
     key = "stub"
     label = "Stub"
@@ -636,6 +648,43 @@ async def test_onboarding_healthy_real_connection_uses_canonical_status(
                 else "Yily reachable and ready")
     assert user.notify.contains(expected)
     assert len(adapter.status_calls) == 1
+
+
+async def test_onboarding_check_says_when_the_yily_token_is_missing(
+        user, ui_db, onboarding, monkeypatch):
+    _configure_ui_provider(ui_db, "yily", monkeypatch)
+    monkeypatch.delenv("YILY_READ_TOKEN")
+    await _ui_login(user, ui_db)
+    await user.open("/onboarding")
+    _select_ui_provider(user, "yily")
+
+    user.find(marker="onb-vault-check").click()
+
+    assert user.notify.contains("YILY_READ_TOKEN is not set")
+
+
+@pytest.mark.parametrize(("status", "reason"), (
+    (401, "Yily rejected the read token"),
+    (403, "the read token has no access to this environment"),
+    (404, "Yily environment not found"),
+))
+async def test_onboarding_yily_http_reason_is_detailed_and_sanitized(
+        user, ui_db, onboarding, monkeypatch, status, reason):
+    _configure_ui_provider(ui_db, "yily", monkeypatch)
+    response = yily_sdk.TransportResponse(
+        status_code=status, headers={}, body=b"private response detail")
+    monkeypatch.setattr(yily._RetryTransport, "send",
+                        mock.Mock(return_value=response))
+    await _ui_login(user, ui_db)
+    await user.open("/onboarding")
+    _select_ui_provider(user, "yily")
+    user.find(marker="onb-vault-check").click()
+
+    messages = "\n".join(user.notify.messages)
+    assert reason in messages
+    assert TOKEN not in messages
+    assert "private response detail" not in messages
+    assert "https://yily.example.invalid" not in messages
 
 
 @pytest.mark.parametrize("key", ["vaultwarden", "yily"])
